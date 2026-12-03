@@ -1589,11 +1589,11 @@ class TestCaptureEdgeCases:
         sid = _new_session(client)
         real_complete = manager.complete_session
 
-        def expire_then_complete(session_id, token):
+        def expire_then_complete(session_id, token, *args):
             manager._sessions[session_id].expires_at = datetime.now(
                 timezone.utc
             ) - timedelta(seconds=1)
-            return real_complete(session_id, token)
+            return real_complete(session_id, token, *args)
 
         monkeypatch.setattr(manager, "complete_session", expire_then_complete)
         resp = _capture(client, sid, _valid_json(), "header")
@@ -1646,3 +1646,126 @@ class TestCaptureEdgeCases:
         first, second = _new_session(client), _new_session(client)
         assert _capture(client, first, token).status_code == 200
         assert _capture(client, second, token).status_code == 503
+
+
+def _payment_valid_until(valid_before: int, nonce_byte: str = "cd") -> PaymentPayload:
+    """A signed payment whose authorization lapses at ``valid_before``."""
+    payload = _valid_payload()
+    authorization = {
+        **payload.payload["authorization"],
+        "validBefore": str(valid_before),
+        "nonce": "0x" + nonce_byte * 32,
+    }
+    return _sign(
+        payload.model_copy(update={"payload": {"authorization": authorization}})
+    )
+
+
+def _lapse(manager: PaymentSessionManager, sid: str) -> None:
+    """Move a captured payment's authorization expiry into the past."""
+    manager._sessions[sid].authorization_expires_at = datetime.now(
+        timezone.utc
+    ) - timedelta(seconds=1)
+
+
+class TestAuthorizationLapse:
+    """A captured payment is dropped once its signed authorization lapses.
+
+    The payer signs for the requirement's max_timeout_seconds (60 s by
+    default), which is shorter than the session. A lapsed token cannot
+    settle, so the session goes back to pending and the payer can pay again.
+    """
+
+    def test_expiry_is_valid_before_less_margin(self, client, fake_app):
+        valid_before = int(time.time()) + 60
+        sid = _new_session(client)
+        resp = _capture(client, sid, _b64(_payment_valid_until(valid_before)), "header")
+        assert resp.status_code == 200
+        session = fake_app._payment_session_manager._sessions[sid]
+        assert session.authorization_expires_at == datetime.fromtimestamp(
+            valid_before - payment_sessions._VALID_BEFORE_MARGIN_SECONDS,
+            tz=timezone.utc,
+        )
+
+    def test_lapsed_payment_is_not_returned(self, client, fake_app):
+        manager = fake_app._payment_session_manager
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        _lapse(manager, sid)
+
+        resp = _status(client, sid, poll)
+        assert resp.status_code == 200
+        assert resp.json() == {"session_id": sid, "status": "pending"}
+        assert manager._stored_bytes == 0
+        assert manager._sessions[sid].authorization_expires_at is None
+
+    def test_fresh_payment_accepted_after_lapse(self, client, fake_app):
+        manager = fake_app._payment_session_manager
+        sid, poll = _start(client)
+        assert _capture(client, sid, _valid_json()).status_code == 200
+        _lapse(manager, sid)
+
+        fresh = _payment_valid_until(9999999999, nonce_byte="ef")
+        resp = _capture(client, sid, _b64(fresh), "signature")
+        assert resp.status_code == 200
+        assert "Payment Successful" in resp.text
+        token = base64.b64decode(_status(client, sid, poll).json()["payment_token"])
+        assert PaymentPayload.model_validate_json(token) == fresh
+        assert manager._stored_bytes == len(token)
+
+    def test_different_payment_before_lapse_still_conflicts(self, client):
+        sid = _new_session(client)
+        assert _capture(client, sid, _valid_json()).status_code == 200
+        other = _payment_valid_until(9999999999, nonce_byte="ef")
+        assert _capture(client, sid, _b64(other), "signature").status_code == 409
+
+    def test_capture_page_shows_paywall_after_lapse(self, client, fake_app):
+        sid = _new_session(client)
+        _capture(client, sid, _valid_json())
+        _lapse(fake_app._payment_session_manager, sid)
+        resp = client.get(f"/payment-capture?session_id={sid}")
+        assert resp.status_code == 402
+
+    def test_lapse_after_retrieval_restores_session_lifetime(self, client, fake_app):
+        manager = fake_app._payment_session_manager
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        assert "payment_token" in _status(client, sid, poll).json()
+        session = manager._sessions[sid]
+        assert session.token_retrieved_at is not None
+        _lapse(manager, sid)
+
+        assert _status(client, sid, poll).json()["status"] == "pending"
+        assert session.token_retrieved_at is None
+        assert session.expires_at == session.created_at + timedelta(
+            minutes=psm.SESSION_TTL_MINUTES
+        )
+
+    def test_long_poll_waits_past_a_lapsed_payment(self, fake_app):
+        manager: PaymentSessionManager = fake_app._payment_session_manager
+        session, _ = manager.create_session("c")
+        manager.complete_session(
+            session.session_id,
+            _valid_json().encode(),
+            datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        import asyncio
+
+        result = asyncio.run(
+            manager.wait_for_completion(session.session_id, timeout_seconds=1)
+        )
+        assert result is None
+        assert session.status == "pending"
+
+    def test_cleanup_releases_lapsed_token_bytes(self, fake_app):
+        manager: PaymentSessionManager = fake_app._payment_session_manager
+        session, _ = manager.create_session("c")
+        manager.complete_session(
+            session.session_id,
+            _valid_json().encode(),
+            datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        assert manager._stored_bytes > 0
+        assert manager._purge_expired(manager._sessions) == 0
+        assert manager._stored_bytes == 0
+        assert session.session_id in manager._sessions

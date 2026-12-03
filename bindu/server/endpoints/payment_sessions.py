@@ -27,6 +27,7 @@ import json
 import re
 import secrets
 import time
+from datetime import datetime, timezone
 from typing import Callable
 
 from pydantic import ValidationError
@@ -256,7 +257,9 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
         if session.is_completed():
             # The same payment again (a retry) gets the success page; a
             # different one was not recorded and must not be told otherwise.
-            # Compared as content: key order may differ between sends.
+            # Compared as content: key order may differ between sends. A
+            # session whose stored authorization has lapsed is pending again
+            # (get_session reopens it), so a fresh payment does not land here.
             if parsed == session.payment_payload:
                 return _html_response(_get_success_html, session_id, status_code=200)
             return _html_response(
@@ -287,7 +290,9 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
 
         # Store the payment (NOT consumed yet!) as its JSON form only.
         try:
-            stored = app._payment_session_manager.complete_session(session_id, token)
+            stored = app._payment_session_manager.complete_session(
+                session_id, token, _authorization_expires_at(parsed)
+            )
         except TokenStorageFull:
             logger.warning("Payment token storage full; capture refused")
             return _html_response(
@@ -470,6 +475,21 @@ def _authorization_valid(
         return verify_eoa_signature(digest, signature_data.inner_signature, payer)
     except Exception:  # malformed input of any kind is refused, never a 500
         return False
+
+
+def _authorization_expires_at(payload: PaymentPayload) -> datetime:
+    """When a validated payment's authorization stops being settleable.
+
+    The facilitator refuses an authorization with less than
+    _VALID_BEFORE_MARGIN_SECONDS left, so that is when the stored payment
+    becomes useless. Only call this on a payload _authorization_valid
+    accepted.
+    """
+    valid_before = _uint256(payload.payload["authorization"]["validBefore"])
+    assert valid_before is not None  # checked by _authorization_valid
+    return datetime.fromtimestamp(
+        valid_before - _VALID_BEFORE_MARGIN_SECONDS, tz=timezone.utc
+    )
 
 
 def _describe_parse_error(e: Exception) -> str:
