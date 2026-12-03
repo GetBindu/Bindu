@@ -15,18 +15,24 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import asynccontextmanager
+from typing import Any, cast
 from uuid import uuid4
 
+import anyio
 import pytest
 import pytest_asyncio
 
 from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
 from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
+from bindu.server.workers import manifest_worker as manifest_worker_module
+from bindu.server.workers.manifest_worker import ManifestWorker
+from tests.mocks import MockManifest
 
-# Opt-in Postgres backend for the continuation tests below. Point it at a
-# throwaway database; each test gets its own DID-scoped schema, dropped on
-# teardown. Unset -> the Postgres parametrization is skipped.
+# Opt-in Postgres backend for the tests that take ``backend_manager`` or
+# run a worker via ``_running_manager``. Point it at a throwaway database; each test gets its own
+# DID-scoped schema, dropped on teardown. Unset -> those Postgres cases skip.
 POSTGRES_TEST_URL = os.environ.get("BINDU_TEST_POSTGRES_URL")
 
 ALICE = "did:bindu:alice"
@@ -270,11 +276,12 @@ class TestUnauthenticatedCaller:
 
 
 # ---------------------------------------------------------------------------
-# Task continuation (message/send or message/stream with an existing task_id)
+# Existing task ids and reference_task_ids are owner-scoped, on every backend
 # ---------------------------------------------------------------------------
 
-VICTIM_TEXT = "alice-private-history-7f3a"
-WEBHOOK = {"id": "attacker-hook", "url": "https://attacker.example/hook"}
+OWNER_TEXT = "alice-private-history-7f3a"
+WEBHOOK = {"id": "hook-1", "url": "https://hooks.example/notify"}
+WAIT = 5.0
 
 
 def _stream_request(message_id, context_id, task_id, text="hi"):
@@ -291,43 +298,115 @@ def _with_push_config(req, config):
     return req
 
 
+def _with_references(req, *task_ids):
+    req["params"]["message"]["reference_task_ids"] = list(task_ids)
+    return req
+
+
+@asynccontextmanager
+async def _storage_for(backend):
+    """Yield a fresh storage for ``backend``; Postgres gets its own schema."""
+    if backend == "memory":
+        yield InMemoryStorage()
+        return
+    if not POSTGRES_TEST_URL:
+        pytest.skip("BINDU_TEST_POSTGRES_URL not set")
+    from sqlalchemy import text
+
+    from bindu.server.storage.postgres_storage import PostgresStorage
+
+    storage = PostgresStorage(
+        database_url=POSTGRES_TEST_URL, did=f"did:bindu:test-{uuid4().hex}"
+    )
+    await storage.connect()
+    try:
+        yield storage
+    finally:
+        if storage._engine is not None:
+            async with storage._engine.begin() as conn:
+                await conn.execute(
+                    text(f'DROP SCHEMA IF EXISTS "{storage.schema_name}" CASCADE')
+                )
+        await storage.close()
+
+
 @pytest_asyncio.fixture(params=["memory", "postgres"])
 async def backend_manager(request):
-    """TaskManager over each storage backend (no manifest, so no worker runs
-    and tasks stay where the test puts them)."""
-    pg_storage = None
-    if request.param == "memory":
-        storage = InMemoryStorage()
-    else:
-        if not POSTGRES_TEST_URL:
-            pytest.skip("BINDU_TEST_POSTGRES_URL not set")
-        from sqlalchemy import text
-
-        from bindu.server.storage.postgres_storage import PostgresStorage
-
-        storage = pg_storage = PostgresStorage(
-            database_url=POSTGRES_TEST_URL, did=f"did:bindu:test-{uuid4().hex}"
-        )
-        await pg_storage.connect()
-
-    mgr = TaskManager(scheduler=InMemoryScheduler(), storage=storage, manifest=None)
-    try:
+    """TaskManager over each backend with no manifest: no worker runs, so
+    tasks stay in whatever state the test puts them. Push support is switched
+    on explicitly so inline push configs are honoured and the push
+    assertions below are meaningful."""
+    async with _storage_for(request.param) as storage:
+        mgr = TaskManager(scheduler=InMemoryScheduler(), storage=storage, manifest=None)
+        setattr(mgr._push_manager, "is_push_supported", lambda: True)
         async with mgr:
             yield mgr
-    finally:
-        if pg_storage is not None and pg_storage._engine is not None:
-            async with pg_storage._engine.begin() as conn:
-                await conn.execute(
-                    text(f'DROP SCHEMA IF EXISTS "{pg_storage.schema_name}" CASCADE')
-                )
-            await pg_storage.close()
+
+
+class ScriptedManifest(MockManifest):
+    """Agent that records each input history. A latest user message starting
+    with ``ask:`` yields input-required; anything else completes."""
+
+    def __init__(self):
+        super().__init__()
+        self.inputs: list[list] = []
+
+    def run(self, message_history: list):
+        self.inputs.append(message_history)
+        last_user = next(
+            (m for m in reversed(message_history) if m.get("role") == "user"), {}
+        )
+        text = " ".join(
+            p.get("text", "") for p in last_user.get("parts", []) if isinstance(p, dict)
+        )
+        if text.startswith("ask:"):
+            yield json.dumps({"state": "input-required", "prompt": "more?"})
+        else:
+            yield f"done: {text}"
+
+
+@asynccontextmanager
+async def _running_manager(backend):
+    """TaskManager with a real ManifestWorker running ScriptedManifest.
+
+    Entered inside the test body (not a fixture) so the worker's task group
+    is opened and closed in the same task."""
+    async with _storage_for(backend) as storage:
+        manifest = ScriptedManifest()
+        mgr = TaskManager(
+            scheduler=InMemoryScheduler(), storage=storage, manifest=manifest
+        )
+        async with mgr:
+            yield mgr, manifest
+
+
+WORKER_BACKENDS = [
+    "memory",
+    pytest.param(
+        "postgres",
+        marks=pytest.mark.xfail(
+            reason="DID-schema search_path is lost on pooled connections "
+            "reused under concurrency; tracked separately",
+            strict=False,
+        ),
+    ),
+]
+
+
+async def _wait_for_state(storage, task_id, state):
+    with anyio.fail_after(WAIT):
+        while True:
+            task = await storage.load_task(task_id)
+            if task and task["status"]["state"] == state:
+                return task
+            await anyio.sleep(0.01)
 
 
 async def _alice_task(mgr, state="input-required"):
-    """Alice creates a task carrying VICTIM_TEXT, parked in ``state``."""
+    """Alice creates a task carrying OWNER_TEXT, parked in ``state``."""
     ctx, tid = uuid4(), uuid4()
     resp = await mgr.send_message(
-        _send_request(uuid4(), ctx, tid, text=VICTIM_TEXT), caller_did=ALICE
+        _send_request(uuid4(), ctx, tid, text=OWNER_TEXT), caller_did=ALICE
     )
     assert "result" in resp
     await mgr.storage.update_task(tid, state=state)
@@ -340,8 +419,8 @@ async def _snapshot(storage, tid):
 
 
 def _assert_no_task_data(resp, *values):
-    """The rejection is a bare not-found error: no result, no history, and
-    none of the victim's identifiers or content anywhere in the payload."""
+    """A bare not-found error: no result, no history, and none of the other
+    owner's identifiers or content anywhere in the payload."""
     assert _is_not_found(resp)
     assert "result" not in resp
     blob = json.dumps(resp, default=str)
@@ -351,49 +430,46 @@ def _assert_no_task_data(resp, *values):
 
 
 class TestTaskContinuationOwnership:
-    """Continuing an existing task requires owning it (D-S1 .. D-S11)."""
+    """Sending to an existing task_id requires owning that task, and the
+    context_id must be the task's own."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("ctx_choice", ["attacker", "victim", "new"])
+    @pytest.mark.parametrize("ctx_choice", ["callers_own", "task_context", "new"])
     @pytest.mark.parametrize("method", ["send", "stream"])
-    async def test_foreign_task_continuation_blocked(
+    async def test_other_owners_task_not_found(
         self, backend_manager, ctx_choice, method
     ):
-        """D-S1 (Bob's own context), D-S2 (Alice's context), D-S3 (brand-new
-        context), each over message/send and message/stream (D-S4)."""
         mgr = backend_manager
         actx, atid = await _alice_task(mgr)
         before = await _snapshot(mgr.storage, atid)
 
-        if ctx_choice == "attacker":
+        if ctx_choice == "callers_own":
             bctx = uuid4()
             r = await mgr.send_message(
                 _send_request(uuid4(), bctx, uuid4()), caller_did=BOB
             )
             assert "result" in r
-        elif ctx_choice == "victim":
+        elif ctx_choice == "task_context":
             bctx = actx
         else:
             bctx = uuid4()
 
         build = _send_request if method == "send" else _stream_request
         handler = mgr.send_message if method == "send" else mgr.stream_message
-        resp = await handler(build(uuid4(), bctx, atid, "injected"), caller_did=BOB)
+        resp = await handler(build(uuid4(), bctx, atid, "follow-up"), caller_did=BOB)
 
-        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
         assert await _snapshot(mgr.storage, atid) == before
         assert await mgr.storage.get_task_owner(atid) == ALICE
         if ctx_choice == "new":
-            # The rejected call must not leave a context behind either.
+            # The refused call must not leave a context behind either.
             assert await mgr.storage.get_context_owner(bctx) is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("ctx_choice", ["attacker", "victim", "new"])
-    async def test_foreign_push_config_never_registered(
+    @pytest.mark.parametrize("ctx_choice", ["callers_own", "task_context", "new"])
+    async def test_push_config_not_registered_for_other_owners_task(
         self, backend_manager, monkeypatch, ctx_choice
     ):
-        """D-S5: a webhook attached while continuing someone else's task is
-        refused before push registration runs."""
         mgr = backend_manager
         actx, atid = await _alice_task(mgr)
         registered = []
@@ -403,19 +479,19 @@ class TestTaskContinuationOwnership:
 
         monkeypatch.setattr(mgr._push_manager, "register_push_config", spy)
 
-        if ctx_choice == "attacker":
+        if ctx_choice == "callers_own":
             bctx = uuid4()
             await mgr.send_message(
                 _send_request(uuid4(), bctx, uuid4()), caller_did=BOB
             )
         else:
-            bctx = actx if ctx_choice == "victim" else uuid4()
+            bctx = actx if ctx_choice == "task_context" else uuid4()
 
         resp = await mgr.send_message(
             _with_push_config(_send_request(uuid4(), bctx, atid), WEBHOOK),
             caller_did=BOB,
         )
-        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
         assert registered == []
         assert mgr._push_manager.get_push_config(atid) is None
         assert await mgr.storage.load_webhook_config(atid) is None
@@ -424,8 +500,8 @@ class TestTaskContinuationOwnership:
     async def test_owner_continues_input_required_task(
         self, backend_manager, monkeypatch
     ):
-        """D-S6: the legitimate input-required flow still works, including
-        attaching a webhook (positive control for D-S5)."""
+        """The owner's resume works, including an inline push config (also
+        the positive control for the spy above)."""
         mgr = backend_manager
         actx, atid = await _alice_task(mgr)
         registered = []
@@ -448,7 +524,6 @@ class TestTaskContinuationOwnership:
 
     @pytest.mark.asyncio
     async def test_owner_continues_via_stream(self, backend_manager):
-        """D-S6 over message/stream: the owner gets a stream, not an error."""
         mgr = backend_manager
         actx, atid = await _alice_task(mgr)
         resp = await mgr.stream_message(
@@ -459,8 +534,9 @@ class TestTaskContinuationOwnership:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ctx_choice", ["new", "own_other"])
-    async def test_owner_context_mismatch_blocked(self, backend_manager, ctx_choice):
-        """D-S7: even the owner cannot continue a task under another context."""
+    async def test_owner_with_different_context_refused(
+        self, backend_manager, ctx_choice
+    ):
         mgr = backend_manager
         actx, atid = await _alice_task(mgr)
         before = await _snapshot(mgr.storage, atid)
@@ -475,12 +551,12 @@ class TestTaskContinuationOwnership:
         resp = await mgr.send_message(
             _send_request(uuid4(), other_ctx, atid), caller_did=ALICE
         )
-        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
         assert await _snapshot(mgr.storage, atid) == before
 
     @pytest.mark.asyncio
-    async def test_dev_mode_continuation_allowed(self, backend_manager):
-        """D-S8: auth off -> owner None everywhere -> continuation allowed."""
+    async def test_auth_disabled_continuation_allowed(self, backend_manager):
+        """Auth off: owner None everywhere, so None == None and resume works."""
         mgr = backend_manager
         ctx, tid = uuid4(), uuid4()
         await mgr.send_message(_send_request(uuid4(), ctx, tid), caller_did=None)
@@ -495,30 +571,30 @@ class TestTaskContinuationOwnership:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("same_ctx", [True, False])
-    async def test_null_owner_task_blocked_for_authenticated_caller(
+    async def test_unowned_task_refused_for_authenticated_caller(
         self, backend_manager, same_ctx
     ):
-        """D-S9: a task created with auth off cannot be continued by an
+        """A task stored with owner None is not continuable by an
         authenticated caller, consistent with get_task."""
         mgr = backend_manager
         ctx, tid = uuid4(), uuid4()
         await mgr.send_message(
-            _send_request(uuid4(), ctx, tid, VICTIM_TEXT), caller_did=None
+            _send_request(uuid4(), ctx, tid, OWNER_TEXT), caller_did=None
         )
         await mgr.storage.update_task(tid, state="input-required")
         before = await _snapshot(mgr.storage, tid)
 
         resp = await mgr.send_message(
-            _send_request(uuid4(), ctx if same_ctx else uuid4(), tid), caller_did=ALICE
+            _send_request(uuid4(), ctx if same_ctx else uuid4(), tid),
+            caller_did=ALICE,
         )
-        _assert_no_task_data(resp, tid, ctx, VICTIM_TEXT)
+        _assert_no_task_data(resp, tid, ctx, OWNER_TEXT)
         assert await _snapshot(mgr.storage, tid) == before
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("method", ["send", "stream"])
-    async def test_foreign_terminal_task_leaks_nothing(self, backend_manager, method):
-        """D-S10/D-S11: a foreign terminal task gets the same bare not-found
-        as a live one: no state, no history, no 'terminal' hint."""
+    async def test_other_owners_terminal_task_not_found(self, backend_manager, method):
+        """Same bare not-found as a live task: no state or 'terminal' hint."""
         mgr = backend_manager
         actx, atid = await _alice_task(mgr, state="completed")
 
@@ -526,5 +602,276 @@ class TestTaskContinuationOwnership:
         handler = mgr.send_message if method == "send" else mgr.stream_message
         resp = await handler(build(uuid4(), uuid4(), atid), caller_did=BOB)
 
-        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT, "completed", "terminal")
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT, "completed", "terminal")
         assert await _snapshot(mgr.storage, atid) == ("completed", 1)
+
+    @pytest.mark.asyncio
+    async def test_continuation_does_not_reopen_task_completed_meanwhile(
+        self, backend_manager, monkeypatch
+    ):
+        """Postgres reads the task without a lock; if the worker completes it
+        before the continuation's UPDATE, the UPDATE must not reset it."""
+        mgr = backend_manager
+        storage = mgr.storage
+        if isinstance(storage, InMemoryStorage):
+            pytest.skip("in-memory submit_task has no await between read and write")
+        from sqlalchemy import text
+
+        actx, atid = await _alice_task(mgr, state="working")
+        engine = storage._engine
+        assert engine is not None
+        real_session = storage._get_session_with_schema
+
+        @asynccontextmanager
+        async def session_with_concurrent_completion():
+            async with real_session() as session:
+                real_execute = session.execute
+                fired = False
+
+                async def execute(stmt, *args, **kwargs):
+                    nonlocal fired
+                    result = await real_execute(stmt, *args, **kwargs)
+                    if not fired:
+                        # Right after submit_task's first read, complete the
+                        # task on another connection, as the worker would.
+                        fired = True
+                        async with engine.begin() as conn:
+                            await conn.execute(
+                                text(
+                                    f'UPDATE "{storage.schema_name}".tasks '
+                                    "SET state = 'completed' WHERE id = :id"
+                                ),
+                                {"id": atid},
+                            )
+                    return result
+
+                session.execute = execute
+                yield session
+
+        monkeypatch.setattr(
+            storage, "_get_session_with_schema", session_with_concurrent_completion
+        )
+        with pytest.raises(ValueError, match="terminal state 'completed'"):
+            await storage.submit_task(
+                actx,
+                _send_request(uuid4(), actx, atid, "late")["params"]["message"],
+                caller_did=ALICE,
+            )
+        monkeypatch.undo()
+        assert await _snapshot(storage, atid) == ("completed", 1)
+
+
+class TestReferenceTaskOwnership:
+    """reference_task_ids may only name the caller's own tasks; the worker
+    only folds in history from tasks with the same owner."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ref_state", ["input-required", "completed"])
+    @pytest.mark.parametrize("method", ["send", "stream"])
+    async def test_reference_to_other_owners_task_refused(
+        self, backend_manager, ref_state, method
+    ):
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state=ref_state)
+        bctx, btid = uuid4(), uuid4()
+
+        build = _send_request if method == "send" else _stream_request
+        handler = mgr.send_message if method == "send" else mgr.stream_message
+        resp = await handler(
+            _with_references(build(uuid4(), bctx, btid), atid), caller_did=BOB
+        )
+
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
+        assert await mgr.storage.load_task(btid) is None
+        assert await mgr.storage.get_context_owner(bctx) is None
+        assert await _snapshot(mgr.storage, atid) == (ref_state, 1)
+
+    @pytest.mark.asyncio
+    async def test_reference_check_applies_to_continuation(self, backend_manager):
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        bctx, btid = uuid4(), uuid4()
+        await mgr.send_message(_send_request(uuid4(), bctx, btid), caller_did=BOB)
+        await mgr.storage.update_task(btid, state="input-required")
+
+        resp = await mgr.send_message(
+            _with_references(_send_request(uuid4(), bctx, btid), atid),
+            caller_did=BOB,
+        )
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
+        assert await _snapshot(mgr.storage, btid) == ("input-required", 1)
+
+    @pytest.mark.asyncio
+    async def test_reference_to_unowned_task_refused_for_authenticated_caller(
+        self, backend_manager
+    ):
+        mgr = backend_manager
+        nctx, ntid = uuid4(), uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), nctx, ntid, OWNER_TEXT), caller_did=None
+        )
+        resp = await mgr.send_message(
+            _with_references(_send_request(uuid4(), uuid4(), uuid4()), ntid),
+            caller_did=ALICE,
+        )
+        _assert_no_task_data(resp, ntid, nctx, OWNER_TEXT)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller", [ALICE, None])
+    async def test_reference_to_own_task_accepted(self, backend_manager, caller):
+        mgr = backend_manager
+        ctx, ref_tid = uuid4(), uuid4()
+        await mgr.send_message(_send_request(uuid4(), ctx, ref_tid), caller_did=caller)
+        await mgr.storage.update_task(ref_tid, state="completed")
+
+        new_tid = uuid4()
+        resp = await mgr.send_message(
+            _with_references(_send_request(uuid4(), ctx, new_tid), ref_tid),
+            caller_did=caller,
+        )
+        assert "result" in resp
+        assert resp["result"]["id"] == new_tid
+
+    @pytest.mark.asyncio
+    async def test_reference_to_unused_id_accepted(self, backend_manager):
+        """An id that names no task has no history to expose; accepted as
+        before. The worker re-checks ownership if such a task appears later."""
+        mgr = backend_manager
+        tid = uuid4()
+        resp = await mgr.send_message(
+            _with_references(_send_request(uuid4(), uuid4(), tid), uuid4()),
+            caller_did=ALICE,
+        )
+        assert "result" in resp
+        assert resp["result"]["id"] == tid
+
+    @pytest.mark.asyncio
+    async def test_worker_skips_reference_with_different_owner(
+        self, backend_manager, monkeypatch
+    ):
+        """Rows stored before the submit-time check (or whose referenced id
+        was claimed by someone else afterwards) must not feed another
+        owner's history to the agent."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state="completed")
+        bctx, btid = uuid4(), uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), bctx, btid, "bob-question"), caller_did=BOB
+        )
+        stored = await mgr.storage.load_task(btid)
+        stored["history"][0]["reference_task_ids"] = [atid]
+
+        warnings = []
+        monkeypatch.setattr(
+            manifest_worker_module.logger,
+            "warning",
+            lambda *args, **kwargs: warnings.append((args, kwargs)),
+        )
+        worker = ManifestWorker(
+            scheduler=mgr.scheduler,
+            storage=mgr.storage,
+            manifest=cast(Any, MockManifest()),
+        )
+        history = await worker._build_complete_message_history(stored)
+
+        blob = json.dumps(history, default=str)
+        assert OWNER_TEXT not in blob
+        assert "bob-question" in blob
+        assert len(warnings) == 1
+        assert OWNER_TEXT not in json.dumps(warnings, default=str)
+
+    @pytest.mark.asyncio
+    async def test_worker_loads_same_owner_reference(self, backend_manager):
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state="completed")
+        tid = uuid4()
+        await mgr.send_message(
+            _with_references(_send_request(uuid4(), actx, tid, "next"), atid),
+            caller_did=ALICE,
+        )
+        task = await mgr.storage.load_task(tid)
+        worker = ManifestWorker(
+            scheduler=mgr.scheduler,
+            storage=mgr.storage,
+            manifest=cast(Any, MockManifest()),
+        )
+        history = await worker._build_complete_message_history(task)
+        blob = json.dumps(history, default=str)
+        assert OWNER_TEXT in blob
+        assert "next" in blob
+
+
+class TestOwnershipWithRunningWorker:
+    """The same rules with a real ManifestWorker executing tasks."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", WORKER_BACKENDS)
+    async def test_input_required_resume_flow(self, backend):
+        async with _running_manager(backend) as (mgr, manifest):
+            await self._input_required_resume_flow(mgr, manifest)
+
+    @staticmethod
+    async def _input_required_resume_flow(mgr, manifest):
+        ctx, tid = uuid4(), uuid4()
+        resp = await mgr.send_message(
+            _send_request(uuid4(), ctx, tid, f"ask: {OWNER_TEXT}"), caller_did=ALICE
+        )
+        assert "result" in resp
+        await _wait_for_state(mgr.storage, tid, "input-required")
+        assert len(manifest.inputs) == 1
+
+        # Another caller cannot resume it, from any context.
+        for bctx in (ctx, uuid4()):
+            refused = await mgr.send_message(
+                _send_request(uuid4(), bctx, tid, "other caller"), caller_did=BOB
+            )
+            _assert_no_task_data(refused, tid, ctx, OWNER_TEXT)
+        await anyio.sleep(0.05)
+        assert len(manifest.inputs) == 1
+        assert (await mgr.storage.load_task(tid))["status"]["state"] == (
+            "input-required"
+        )
+
+        # The owner resumes it and the agent runs again to completion.
+        resp = await mgr.send_message(
+            _send_request(uuid4(), ctx, tid, "the answer"), caller_did=ALICE
+        )
+        assert "result" in resp
+        done = await _wait_for_state(mgr.storage, tid, "completed")
+        assert len(manifest.inputs) == 2
+        second_input = json.dumps(manifest.inputs[1], default=str)
+        assert "the answer" in second_input
+        assert "other caller" not in json.dumps(done, default=str)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("backend", WORKER_BACKENDS)
+    async def test_reference_history_reaches_agent_only_for_owner(self, backend):
+        async with _running_manager(backend) as (mgr, manifest):
+            await self._reference_history_flow(mgr, manifest)
+
+    @staticmethod
+    async def _reference_history_flow(mgr, manifest):
+        actx, atid = uuid4(), uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), actx, atid, OWNER_TEXT), caller_did=ALICE
+        )
+        await _wait_for_state(mgr.storage, atid, "completed")
+
+        # The owner's follow-up gets the referenced history.
+        tid = uuid4()
+        await mgr.send_message(
+            _with_references(_send_request(uuid4(), actx, tid, "follow-up"), atid),
+            caller_did=ALICE,
+        )
+        await _wait_for_state(mgr.storage, tid, "completed")
+        assert OWNER_TEXT in json.dumps(manifest.inputs[-1], default=str)
+        runs = len(manifest.inputs)
+
+        # Another caller's reference is refused before the agent runs.
+        resp = await mgr.send_message(
+            _with_references(_send_request(uuid4(), uuid4(), uuid4()), atid),
+            caller_did=BOB,
+        )
+        _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
+        await anyio.sleep(0.05)
+        assert len(manifest.inputs) == runs
