@@ -80,7 +80,7 @@ You only touch it in two cases:
 
 Anyone who has the token can register and remove every agent on that core, so treat it like an admin password. If you start a core by hand on loopback without a token, any user on the machine can do that; the core prints a warning saying so.
 
-Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment.
+Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment. `extra_metadata` keys must not reuse manifest field names (`id`, `url`, `run`, ...): the core refuses those registrations.
 
 When a message arrives via A2A HTTP, the core's worker calls your handler over gRPC. Your handler runs, returns a response, and the core sends it back to the client. You never touch gRPC, HTTP, or A2A — it's all handled internally.
 

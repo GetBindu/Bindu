@@ -53,7 +53,9 @@ Filter for the `[bindu-core]` prefix. Meaningful signals:
 | --- | --- |
 | `gRPC server started on grpc://127.0.0.1:3774 (bearer token required)` | Core gRPC up on loopback (the default `GRPC__HOST`), token checked |
 | `Rejected unauthenticated gRPC call to ...` | Caller sent no or the wrong `authorization: Bearer <token>`; SDK sees `UNAUTHENTICATED` |
-| `RegisterAgent ignored config keys an SDK may not set: ...` | Config carried core-level keys (vault, auth, storage, ...); they were dropped. Set them in the core's environment |
+| `RegisterAgent refused (INVALID_ARGUMENT): Config keys ... configure the Bindu core itself` | Config carried core-level keys (vault, auth, storage, ...). Remove them from the agent config and set them in the core's environment |
+| `RegisterAgent refused (RESOURCE_EXHAUSTED)` | Too many registrations in flight (limit: half the gRPC worker pool); retry |
+| `RegisterAgent ignored unknown config keys: ...` | Unknown keys were dropped; harmless, but check for typos |
 | `Failed to bind ... Is another Bindu core already listening on port 3774?` | A second core tried the same port; reuse the running one or pick another port |
 | `agent registered: <did>` | SDK successfully called `RegisterAgent` |
 | `heartbeat received from <did>` | SDK is alive and connected |

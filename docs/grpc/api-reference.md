@@ -36,9 +36,9 @@ message RegisterAgentRequest {
 }
 ```
 
-Only agent-level keys are accepted (`author`, `name`, `id`, `description`, `version`, `kind`, `deployment`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url`, `agent_trust`; inside `deployment`: `url`, `expose`, `protocol_version`, `cors_origins`). Anything else, such as `vault`, `auth`, `storage` or `oltp_endpoint`, is dropped and its name logged. `name` is required.
+Only agent-level keys are accepted (`author`, `name`, `id`, `description`, `version`, `kind`, `deployment`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url`, `agent_trust`; inside `deployment`: `url`, `expose`, `protocol_version`, `cors_origins`). Core-level keys such as `vault`, `auth`, `storage` or `oltp_endpoint`, and `extra_metadata` keys that name a manifest field, make the registration fail; other unknown keys are dropped and logged. `name` is required. Details: [SDK development](sdk-development.md#step-3-implement-binduservice-client).
 
-**Errors:** `INVALID_ARGUMENT` (missing or unusable name), `ALREADY_EXISTS` (a live agent of a *different author* holds the name or agent ID; the same author re-registers fine), `UNAUTHENTICATED` (token).
+**Errors:** `INVALID_ARGUMENT` (unusable name, core-level or reserved keys, config not a JSON object or nested deeper than 32 levels), `ALREADY_EXISTS` (a live agent of a *different author* holds the name or agent ID; the same author re-registers fine), `RESOURCE_EXHAUSTED` (too many registrations in progress; retry), `UNAUTHENTICATED` (token).
 
 **Response:**
 ```protobuf

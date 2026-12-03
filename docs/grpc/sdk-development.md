@@ -70,7 +70,14 @@ Output: RegisterAgentResponse { success, agent_id, did, agent_url, error }
 
 The `config_json` is a JSON string matching the Python `bindufy()` config format. This is intentional — the config schema lives in one place (Python), and SDKs just serialize to JSON.
 
-Only the agent-level part of that format is accepted over gRPC: `author`, `name`, `id`, `description`, `version`, `kind`, `deployment` (`url`, `expose`, `protocol_version`, `cors_origins`), `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url` and `agent_trust`. The core drops every other key and logs its name. Keys like `vault`, `auth`, `storage` or `oltp_endpoint` configure the core process itself, which may serve other agents too, so they come from the core's own environment, never from a registration. Send skills in the request's `skills` field, not in the config. `name` is required.
+Only the agent-level part of that format is accepted over gRPC: `author`, `name`, `id`, `description`, `version`, `kind`, `deployment` (`url`, `expose`, `protocol_version`, `cors_origins`), `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url` and `agent_trust`. Send skills in the request's `skills` field, not in the config. `name` is required.
+
+Two kinds of keys are refused with `INVALID_ARGUMENT`, and the error names them:
+
+- **Core-level keys**: `vault`, `auth`, `storage`, `scheduler`, `sentry`, `tunnel`, any `oltp_*`, `global_webhook_url`, `global_webhook_token`, `negotiation`, `private_skills`, `allowed_dids`, `key_password`, `recreate_keys`. They configure the core process itself, which may serve other agents too, so they come from the core's environment (`AUTH__ENABLED`, `VAULT__ENABLED`, `STORAGE_TYPE`, ...). The core refuses rather than ignores them, so an agent never starts without the auth, key encryption or storage its developer asked for. If your SDK forwards the developer's whole config (the Kotlin SDK does), the developer sees this error and moves those settings to the core.
+- **`extra_metadata` keys that name a manifest field** (`id`, `run`, `url`, `global_webhook_url`, `negotiation`, ...), start with `_`, or are longer than 64 characters. The core sets each `extra_metadata` key as an attribute on the agent's manifest, so such a key would overwrite something the core set. Ordinary keys (`team`, `owner`, ...) show up in the agent card's `extra_data`.
+
+Any other unknown key is dropped and its name logged (at most 20 names, each cut to 64 characters). A `config_json` that is not a JSON object, or nests deeper than 32 levels, is refused with `INVALID_ARGUMENT`.
 
 **Heartbeat** — call every 30 seconds to signal liveness.
 
@@ -85,6 +92,8 @@ Input: UnregisterAgentRequest { agent_id }
 ```
 
 Why it matters: while an entry is live, the core refuses the same name from a different author. If your agent restarts under the same author, the core accepts the new registration right away, even from a new callback port, so unregistering is not needed for that. It frees the name promptly for everything else and stops the core from routing tasks to a handler that is gone.
+
+**Known bug: restarting on a shared core.** When your SDK spawns its own core (the default), the core stops with your process and a restart starts clean. When several agents share one long-running core (`bindu serve --grpc` started by hand), a restarted agent re-registers successfully, but its A2A calls fail: the agent's previous HTTP app still holds the agent's port (`address already in use` in the core log) and still points at the old, dead callback. Neither `UnregisterAgent` nor a re-registration stops that app today. Until it is fixed, restart the shared core after restarting an agent, or give each agent its own core.
 
 ### Authenticate every call with a bearer token
 
@@ -121,9 +130,10 @@ The SDK needs to start the Python core as a child process. The logic:
 2. If not, check if `uv` is available
 3. If not, fall back to `python3 -m bindu.cli`
 4. Spawn: `<command> serve --grpc --grpc-port 3774`, with `GRPC__TOKEN` and `GRPC__HOST=127.0.0.1` in the child's environment (see Step 3)
-5. If `:3774` already accepts connections before you spawn, do not spawn a second core: register with the one that is running (it needs its own token in `GRPC__TOKEN`). The core sets `SO_REUSEPORT` off, so a second core on a taken port exits instead of sharing it.
-6. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s). If the child exits first, fail at once with its exit code; do not wait for the timeout.
-7. On SIGINT/SIGTERM: call `UnregisterAgent`, then exit; kill the child process on exit
+5. If `:3774` already accepts connections before you spawn, do not spawn a second core: register with the one that is running (it needs its own token in `GRPC__TOKEN`). The core turns `SO_REUSEPORT` off, so a second core that binds the *same* address (for example `127.0.0.1:3774` twice) exits instead of sharing it. This is not a full guarantee: on macOS a second core can still bind `0.0.0.0:3774` or `localhost:3774` while another holds `127.0.0.1:3774`, and connections then go to whichever socket matches best. The port check before spawning is what actually prevents the second core.
+6. Install SIGINT/SIGTERM handlers before (or right after) you spawn, and kill the child on exit. A signal during startup must not leave a core running: it would hold the port with a token nobody knows, and the next launch would get `UNAUTHENTICATED`.
+7. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s). If the child exits first, fail at once with its exit code; do not wait for the timeout.
+8. On SIGINT/SIGTERM after registration: call `UnregisterAgent`, then exit
 
 ## Step 5: Implement `bindufy()`
 
