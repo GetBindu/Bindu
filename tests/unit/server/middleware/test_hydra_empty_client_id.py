@@ -1,4 +1,4 @@
-"""HydraMiddleware fails closed on a token without a client_id (F4).
+"""HydraMiddleware fails closed on a token without a client_id.
 
 An active token whose introspection carries no ``client_id`` used to pass
 through with ``client_id=""``. ``a2a_protocol`` maps that to
@@ -74,7 +74,7 @@ def _status(sent: list[dict]) -> int | None:
     ids=["missing", "empty", "whitespace", "none"],
 )
 async def test_token_without_client_id_is_rejected(monkeypatch, payload):
-    """F-S5: auth on, valid token, empty client_id -> 401, app not called."""
+    """Auth on, active token, no usable client_id -> 401, app not called."""
     mw, app = _middleware(monkeypatch)
 
     sent = await _run(mw, monkeypatch, payload)

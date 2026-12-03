@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket
 
 from bindu.auth.hydra.client import HydraClient
+from bindu.common.protocol.types import InvalidTokenError
 from bindu.utils.logging import get_logger
 from bindu.server.endpoints.utils import extract_error_fields, jsonrpc_error
 from bindu.utils.did import (
@@ -387,8 +388,6 @@ class HydraMiddleware(AuthMiddleware):
             user_info = self._extract_user_info(token_payload)
         except Exception as e:
             logger.error(f"Failed to extract user info for {path}: {e}")
-            from bindu.common.protocol.types import InvalidTokenError
-
             await self._send_error(scope, receive, send, InvalidTokenError, 401)
             return
 
@@ -398,8 +397,6 @@ class HydraMiddleware(AuthMiddleware):
         client_did = user_info.get("client_id")
         if not isinstance(client_did, str) or not client_did.strip():
             logger.warning(f"Rejecting token without client_id for {path}")
-            from bindu.common.protocol.types import InvalidTokenError
-
             await self._send_error(scope, receive, send, InvalidTokenError, 401)
             return
 
