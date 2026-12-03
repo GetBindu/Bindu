@@ -151,7 +151,7 @@ The agent's middleware reads this object, decides whether to let the request thr
 >
 > The default bind is `localhost`, which keeps other machines out but is not a security boundary on its own. A web page open in your browser can send requests to `localhost:3773`, and a tunnel or reverse proxy you run yourself (ngrok, cloudflared, `ssh -R`) makes the agent public without Bindu noticing. So turn authentication on before you bind to `0.0.0.0`, open a tunnel, or deploy, and keep anything sensitive out of an agent that runs without it.
 >
-> The agent tells you at startup which case it can see: an `INFO` line on a loopback bind, a `SECURITY` warning on anything else. It still starts either way, because a public pay-per-call x402 agent may run without auth on purpose. If that is you, remember that x402 gates running the agent, not reading tasks. mTLS does not change this: it authenticates the connection, but only a Hydra token gives a caller its own tasks. See [What anonymous callers can see](#what-anonymous-callers-can-see) below.
+> The agent tells you at startup which case it can see: an `INFO` line on a loopback bind, a `SECURITY` warning on anything else. It still starts either way, because a public pay-per-call x402 agent may run without auth on purpose. If that is you, remember that x402 gates running the agent, not reading tasks. mTLS does not change this: it authenticates the connection, but only a Hydra token gives a caller an owner identity. See [What anonymous callers can see](#what-anonymous-callers-can-see) below.
 
 To turn it on, set environment variables that tell Bindu which Hydra to talk to.
 
@@ -181,6 +181,8 @@ The agent card at `/.well-known/agent.json` also starts telling clients how to a
 - A `mutualTLS` scheme only when the agent itself serves TLS with a required client certificate (`MTLS__ENABLED=true`, `MTLS__REQUIRE_CLIENT_CERT=true`). An optional certificate, or mTLS settings on a plain-HTTP bind, add nothing, because a client can succeed without a cert. When both schemes apply they share one requirement, because a caller needs both.
 - With auth off and no required certificate, nothing. The card never promises protection the agent doesn't have.
 
+One limit: the agent can't see who terminates TLS. It lists `mutualTLS` whenever bindufy bootstrapped an mTLS certificate and requires client certs, on the assumption that its own server serves TLS with it. If you start it with `run_server=False` and serve it yourself, or put a TLS-terminating proxy in front, the card can list `mutualTLS` even though this process never checks a client certificate. In that setup, make the proxy enforce the client certificate, or set `MTLS__REQUIRE_CLIENT_CERT=false` so the card stops listing it.
+
 Because the card publishes `HYDRA__PUBLIC_URL`, set it to the issuer URL your callers can reach, not an address that only works inside your cluster (such as `http://hydra:4444`). Otherwise clients that read the card will try to fetch tokens from a host they can't resolve.
 
 ### What anonymous callers can see
@@ -191,7 +193,7 @@ Every task and context row records an owner: the `client_id` of the token that c
 
 **List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller gets no filter at all, so the list holds **every** row in the store, including rows owned by authenticated callers. With auth on this can't happen through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them through the point operations above any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
 
-The fix is the same in every case: turn authentication on, so every caller gets an owner and its own namespace.
+The fix is the same in every case: turn authentication on. Every caller then gets an owner identity, and the point and list operations above are scoped to it. If you run mTLS in `mtls` mode, switch to `MTLS__MODE=hybrid` as well: `mtls` mode skips Hydra, and the agent refuses to start with `AUTH__ENABLED=true` in that mode.
 
 ---
 
