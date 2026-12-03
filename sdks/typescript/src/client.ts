@@ -117,7 +117,14 @@ function registerOnce(
         }
 
         if (!response.success) {
-          reject(new Error(`Registration failed: ${response.error}`));
+          const detail = String(response.error || "unknown error");
+          reject(
+            new Error(
+              detail.startsWith("Registration failed")
+                ? detail
+                : `Registration failed: ${detail}`
+            )
+          );
           return;
         }
 
