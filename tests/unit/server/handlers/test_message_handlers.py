@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from datetime import datetime, timezone
 from typing import cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from bindu.common.protocol.types import Task
 from bindu.server.errors import MalformedContextIdError
@@ -432,6 +432,82 @@ class TestMessageHandlers:
         assert response["error"]["code"] == -32602
         assert "not-a-uuid" in response["error"]["message"]
         assert captured["request_id"] == "req-bad-ctx"
+
+
+class TestReferenceLimitResponse:
+    """Too many reference_task_ids is a client error, not a server error."""
+
+    @staticmethod
+    def _handler(storage, scheduler):
+        def error_response(response_class, request_id, error_class, message, code=None):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": code, "message": message},
+            }
+
+        return MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+            error_response_creator=error_response,
+        )
+
+    @staticmethod
+    def _request(count):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+
+        ctx = uuid4()
+        refs = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS + count)]
+        return {
+            "jsonrpc": "2.0",
+            "id": "req-refs",
+            "params": {
+                "message": {
+                    "message_id": str(uuid4()),
+                    "task_id": str(uuid4()),
+                    "context_id": str(ctx),
+                    "kind": "message",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "hi"}],
+                    "reference_task_ids": refs,
+                }
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_over_limit_returns_invalid_params(self, method):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        handler = self._handler(storage, scheduler)
+
+        response = await getattr(handler, method)(self._request(1))
+
+        assert response["id"] == "req-refs"
+        assert response["error"]["code"] == -32602
+        assert response["error"]["message"] == (
+            "Invalid params: reference_task_ids may list at most "
+            f"{MAX_REFERENCE_TASK_IDS} tasks."
+        )
+        scheduler.run_task.assert_not_awaited()
+        assert storage.tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_at_limit_is_accepted(self):
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        handler = self._handler(storage, scheduler)
+
+        response = await handler.send_message(self._request(0))
+
+        assert "error" not in response
+        scheduler.run_task.assert_awaited_once()
 
 
 async def _collect_stream_events(load_task_sequence):
