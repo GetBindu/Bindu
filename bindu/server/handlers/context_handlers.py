@@ -42,7 +42,6 @@ class ContextHandlers:
     # application decides this once at startup from its bind URL.
     anonymous_list_allowed: bool = False
 
-    @trace_context_operation("list_contexts")
     async def list_contexts(
         self,
         request: ListContextsRequest,
@@ -53,7 +52,8 @@ class ContextHandlers:
         When ``caller_did`` is non-None, storage filters by the owner index so
         only the caller's contexts are returned. A caller with no identity
         would see every caller's contexts, so the call is refused unless
-        ``anonymous_list_allowed`` is set.
+        ``anonymous_list_allowed`` is set. The refusal is checked outside the
+        traced operation, so it is not counted as a successful list.
         """
         if caller_did is None and not self.anonymous_list_allowed:
             return anonymous_list_refusal(
@@ -62,7 +62,14 @@ class ContextHandlers:
                 request["id"],
                 "contexts/list",
             )
+        return await self._list_contexts(request, caller_did=caller_did)
 
+    @trace_context_operation("list_contexts")
+    async def _list_contexts(
+        self,
+        request: ListContextsRequest,
+        caller_did: str | None = None,
+    ) -> ListContextsResponse:
         # Support both 'length' and 'history_length' for backwards compatibility
         params = request.get("params", {})
         length = params.get("length") or params.get("history_length")

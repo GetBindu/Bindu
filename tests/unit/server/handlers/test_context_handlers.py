@@ -1,5 +1,6 @@
 """Minimal tests for context handlers."""
 
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 import pytest
 
@@ -19,7 +20,7 @@ class TestContextHandlers:
         ]
 
         handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
-        request = {"jsonrpc": "2.0", "id": "1", "params": {"length": 10}}
+        request: Any = {"jsonrpc": "2.0", "id": "1", "params": {"length": 10}}
 
         response = await handler.list_contexts(request)
 
@@ -37,7 +38,7 @@ class TestContextHandlers:
         mock_storage.list_contexts.return_value = None
 
         handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
-        request = {"jsonrpc": "2.0", "id": "2", "params": {}}
+        request: Any = {"jsonrpc": "2.0", "id": "2", "params": {}}
 
         response = await handler.list_contexts(request)
 
@@ -50,7 +51,7 @@ class TestContextHandlers:
         mock_storage.list_contexts.return_value = None
 
         handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
-        request = {"jsonrpc": "2.0", "id": "2"}
+        request: Any = {"jsonrpc": "2.0", "id": "2"}
 
         response = await handler.list_contexts(request)
 

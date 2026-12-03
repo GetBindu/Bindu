@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -24,6 +24,7 @@ from bindu.server.handlers import task_handlers as task_handlers_module
 from bindu.server.handlers.context_handlers import ContextHandlers
 from bindu.server.handlers.task_handlers import TaskHandlers
 from bindu.settings import app_settings
+from bindu.utils import task_telemetry
 
 AUTH_REQUIRED = -32009
 LIST_METHODS = ["tasks/list", "contexts/list"]
@@ -138,6 +139,73 @@ class TestHandlers:
         assert context_response["result"] == []
         storage.list_tasks.assert_called_once_with(5, owner_did="did:bindu:alice")
         storage.list_contexts.assert_called_once_with(5, owner_did="did:bindu:alice")
+
+
+@pytest.fixture
+def telemetry(monkeypatch):
+    """Replace the tracer and counters the list operations report to."""
+    tracer = MagicMock()
+    span = tracer.start_as_current_span.return_value.__enter__.return_value
+    task_counter = Mock()
+    context_counter = Mock()
+    monkeypatch.setattr(task_telemetry, "tracer", tracer)
+    monkeypatch.setattr(task_telemetry, "task_counter", task_counter)
+    monkeypatch.setattr(task_telemetry, "task_duration", Mock())
+    monkeypatch.setattr(task_telemetry, "context_counter", context_counter)
+    return {
+        "tracer": tracer,
+        "span": span,
+        "counters": {"tasks/list": task_counter, "contexts/list": context_counter},
+    }
+
+
+def _handlers(storage, allowed: bool) -> dict:
+    return {
+        "tasks/list": TaskHandlers(
+            scheduler=Mock(),
+            storage=storage,
+            error_response_creator=_creator,
+            anonymous_list_allowed=allowed,
+        ).list_tasks,
+        "contexts/list": ContextHandlers(
+            storage=storage,
+            error_response_creator=_creator,
+            anonymous_list_allowed=allowed,
+        ).list_contexts,
+    }
+
+
+class TestRefusalTelemetry:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", LIST_METHODS)
+    async def test_refusal_is_not_a_traced_success(self, telemetry, method):
+        """A refused call must not open a span or add to the success
+        counter, so refusals do not inflate the success metrics."""
+        call = _handlers(AsyncMock(), allowed=False)[method]
+
+        response = await call(_rpc(method))
+
+        assert response["error"]["code"] == AUTH_REQUIRED
+        telemetry["tracer"].start_as_current_span.assert_not_called()
+        telemetry["span"].set_status.assert_not_called()
+        telemetry["counters"][method].add.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", LIST_METHODS)
+    async def test_permitted_call_still_traced(self, telemetry, method):
+        storage = AsyncMock()
+        storage.list_tasks.return_value = []
+        storage.list_contexts.return_value = []
+        call = _handlers(storage, allowed=True)[method]
+
+        response = await call(_rpc(method))
+
+        assert response["result"] == []
+        telemetry["tracer"].start_as_current_span.assert_called_once()
+        telemetry["span"].set_status.assert_called_once()
+        counter = telemetry["counters"][method]
+        counter.add.assert_called_once()
+        assert counter.add.call_args.args[1]["status"] == "success"
 
 
 class TestRefusalLogging:
