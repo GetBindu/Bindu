@@ -1885,6 +1885,20 @@ class TestLapseCutoff:
         assert sid not in manager._sessions
 
 
+class TestRetrievalAfterLapse:
+    def test_lapse_just_before_retrieval_keeps_original_deadline(self, fake_app):
+        manager: PaymentSessionManager = fake_app._payment_session_manager
+        session, _ = manager.create_session("c")
+        original = session.expires_at
+        manager.complete_session(
+            session.session_id, _valid_json().encode(), int(time.time()) - 1
+        )
+        manager.mark_token_retrieved(session.session_id)
+        assert session.status == "pending"
+        assert session.token_retrieved_at is None
+        assert session.expires_at == original
+
+
 class TestCopyWithoutScript:
     """The success page works when the paywall inserts it via innerHTML.
 

@@ -395,6 +395,10 @@ class PaymentSessionManager:
         session = self.get_session(session_id)
         if session is None or session.token_retrieved_at is not None:
             return
+        if session.payment_token is None:
+            # The lookup just reopened it (authorization lapsed): nothing
+            # usable was handed out, so keep the original deadline.
+            return
         now = _now()
         session.token_retrieved_at = now
         session.expires_at = now + TOKEN_RETRIEVAL_GRACE
