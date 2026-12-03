@@ -75,7 +75,7 @@ The core's registration port (`:3774`) can register, re-register and remove agen
 
 You only touch it in two cases:
 
-The SDK always talks to the core on `127.0.0.1`: if you set `coreAddress: "localhost:3774"`, it dials `127.0.0.1:3774`, because `localhost` can resolve to `::1`, which may belong to a different process.
+The SDK always talks to a local core on `127.0.0.1`: if you set `coreAddress: "localhost:3774"` (or `localhost.`, `dns:///localhost:3774`, ...), it dials `127.0.0.1:3774`, because `localhost` can resolve to `::1`, which may belong to a different process. If `coreAddress` points at another machine, the SDK starts no local core and needs `GRPC__TOKEN` set to that core's token; without it, `bindufy()` fails with a message saying so.
 
 - **You run the core yourself** (`bindu serve --grpc`), for example to share one core between agents. Start the core with `GRPC__TOKEN=<secret>` and run your agent with the same `GRPC__TOKEN`. The SDK sees the port is taken, starts no second core, and registers with yours. Without the right token you get `Registration failed: ... UNAUTHENTICATED`.
 - **The core is on another machine.** The core requires a token of at least 32 characters there (for example `openssl rand -base64 32`). The token travels unencrypted, so keep that link on a private network.

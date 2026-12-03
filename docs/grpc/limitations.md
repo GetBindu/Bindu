@@ -54,7 +54,7 @@ If the SDK process crashes mid-execution, the `GrpcAgentClient` doesn't retry. T
 
 **What happens:** ManifestWorker catches the gRPC `UNAVAILABLE` error and marks the task as failed. The user gets an error response. On restart, the SDK calls `RegisterAgent` again. If the SDK spawned its own core (the default), that core died with it, so the restart starts a fresh core and the agent is back.
 
-**Known bug on a shared core:** if several agents share one long-running core (`bindu serve --grpc` started by hand), the restarted agent cannot come back on the same port. The previous HTTP app for that agent keeps running (nothing stops it on unregister or re-registration yet), holds the port and still calls the old, dead callback, so the new registration fails with `Agent HTTP server ... failed to start` (`address already in use` in the core log). Workaround: restart the shared core after restarting an agent, or run one core per agent.
+**On a shared core** (several agents on one long-running `bindu serve --grpc`), the restarted agent registers again under the same author and name: the core first stops the agent's previous HTTP server (bounded wait, so the port is free), then starts the new one pointing at the new callback. `UnregisterAgent` stops the agent's HTTP server too. If the new server cannot start, the agent stays unregistered and its existing keys are kept.
 
 **What would be better:** Automatic reconnection with exponential backoff, so transient failures (SDK restart, brief network blip) recover without re-registration.
 
