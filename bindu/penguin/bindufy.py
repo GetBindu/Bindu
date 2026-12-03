@@ -434,6 +434,12 @@ def _bindufy_core(
     if auth_config is not None:
         update_auth_settings(auth_config)
 
+    # Refuse auth/mTLS settings that cannot serve A2A calls before any DID
+    # key, Hydra client or certificate is created.
+    from bindu.server.applications import check_auth_mtls_settings
+
+    check_auth_mtls_settings()
+
     # Validate handler if required (skipped for gRPC path)
     if not skip_handler_validation:
         handler_name = getattr(handler_callable, "__name__", "<unknown>")

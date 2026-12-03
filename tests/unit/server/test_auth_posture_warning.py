@@ -12,6 +12,7 @@ Bindu logs through loguru, which pytest's ``caplog`` does not see, so the
 
 from __future__ import annotations
 
+import importlib
 from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
@@ -20,7 +21,11 @@ from loguru import logger as loguru_logger
 from starlette.testclient import TestClient
 
 from bindu.common.models import AgentManifest
-from bindu.server.applications import BinduApplication, _is_loopback_host
+from bindu.server.applications import (
+    AuthConfigurationError,
+    BinduApplication,
+    _is_loopback_host,
+)
 from bindu.settings import app_settings
 
 
@@ -271,12 +276,55 @@ class TestAuthConfigurationErrors:
         monkeypatch.setattr(app_settings.auth, "enabled", True)
         _set_mtls(monkeypatch, "mtls")
 
-        with pytest.raises(ValueError) as excinfo:
+        with pytest.raises(AuthConfigurationError) as excinfo:
             BinduApplication(manifest=_manifest(), url="http://localhost:3860")
 
         message = str(excinfo.value)
         assert "MTLS__MODE=mtls" in message
-        assert "MTLS__MODE=hybrid" in message
+        assert "MTLS__MODE=hybrid with AUTH__ENABLED=true" in message
+        assert "cannot serve authenticated A2A calls in this release" in message
+        # Turning auth off is not a way out: the cert bootstrap then has no
+        # Hydra credentials. The message must not offer it.
+        assert "AUTH__ENABLED=false" not in message
+
+    def test_configuration_errors_are_value_errors(self):
+        assert issubclass(AuthConfigurationError, ValueError)
+
+
+class TestBindufyRefusesEarly:
+    def test_mtls_mode_with_auth_on_refused_before_side_effects(
+        self, monkeypatch, tmp_path
+    ):
+        """The refusal must come before DID keys, Hydra registration or the
+        certificate bootstrap, so a refused start leaves nothing behind."""
+        # bindu.penguin re-exports the function under the module's name.
+        bindufy_module = importlib.import_module("bindu.penguin.bindufy")
+
+        monkeypatch.setattr(app_settings.auth, "enabled", True)
+        _set_mtls(monkeypatch, "mtls")
+        did_setup = Mock(side_effect=AssertionError("DID keys created"))
+        hydra = Mock(side_effect=AssertionError("Hydra client registered"))
+        bootstrap = Mock(side_effect=AssertionError("certificate bootstrapped"))
+        monkeypatch.setattr(bindufy_module, "initialize_did_extension", did_setup)
+        monkeypatch.setattr(bindufy_module, "_register_in_hydra", hydra)
+        monkeypatch.setattr(bindufy_module, "initialize_mtls_extension", bootstrap)
+
+        config = {
+            "author": "test@example.com",
+            "name": "early-check-agent",
+            "description": "configuration check",
+            "deployment": {"url": "http://localhost:3860", "expose": True},
+            "skills": [],
+        }
+        with pytest.raises(AuthConfigurationError, match="MTLS__MODE=hybrid"):
+            bindufy_module.bindufy(
+                config, lambda messages: "ok", run_server=False, key_dir=tmp_path
+            )
+
+        did_setup.assert_not_called()
+        hydra.assert_not_called()
+        bootstrap.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestServerStillStarts:

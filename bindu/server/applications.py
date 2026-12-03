@@ -73,6 +73,32 @@ def _is_loopback_host(host: str | None) -> bool:
         return False
 
 
+class AuthConfigurationError(ValueError):
+    """The auth and mTLS settings cannot serve A2A calls."""
+
+
+def check_auth_mtls_settings() -> None:
+    """Refuse auth/mTLS settings that cannot serve A2A calls.
+
+    bindufy calls this before it creates any key, Hydra client or
+    certificate, so a refused start leaves nothing behind; the application
+    calls it again when it installs its middleware.
+    """
+    mtls_only = app_settings.mtls.enabled and app_settings.mtls.mode == "mtls"
+    if mtls_only and app_settings.auth.enabled:
+        # mtls mode skips Hydra, but AUTH__ENABLED=true makes the A2A
+        # endpoint demand request.state.user, which only Hydra sets. With
+        # auth off the certificate bootstrap has no Hydra credentials, so
+        # that is no way out either: only hybrid mode works.
+        raise AuthConfigurationError(
+            "MTLS__MODE=mtls cannot be combined with AUTH__ENABLED=true: mtls "
+            "mode skips the Hydra middleware, so the A2A endpoint would "
+            "reject every call with 401. MTLS__MODE=mtls cannot serve "
+            "authenticated A2A calls in this release. Use MTLS__MODE=hybrid "
+            "with AUTH__ENABLED=true."
+        )
+
+
 class BinduApplication(Starlette):
     """Bindu application class for creating Bindu-compatible servers."""
 
@@ -777,22 +803,13 @@ class BinduApplication(Starlette):
             # when AUTH__ENABLED is true. Installing Hydra without it would
             # check tokens, then file every caller's tasks under one anonymous
             # owner while the agent card advertises OAuth2.
-            raise ValueError(
+            raise AuthConfigurationError(
                 "BinduApplication(auth_enabled=True) requires AUTH__ENABLED=true. "
                 "Without it the A2A endpoint ignores the token's client_id, so "
                 "authenticated callers would share one anonymous task namespace. "
                 "Set AUTH__ENABLED=true, or pass auth_enabled=False."
             )
-        if hydra_skipped and app_settings.auth.enabled:
-            # mtls mode skips Hydra, but AUTH__ENABLED=true makes the A2A
-            # endpoint demand request.state.user, which only Hydra sets.
-            raise ValueError(
-                "AUTH__ENABLED=true cannot be combined with MTLS__MODE=mtls: "
-                "mtls mode skips the Hydra middleware, so no request carries a "
-                "token identity and the A2A endpoint would reject every call "
-                "with 401. Use MTLS__MODE=hybrid to run Hydra and mTLS "
-                "together, or set AUTH__ENABLED=false."
-            )
+        check_auth_mtls_settings()
         if (auth_enabled or app_settings.auth.enabled) and not hydra_skipped:
             if app_settings.auth.enabled:
                 # ensure config value drives logging
@@ -865,7 +882,8 @@ class BinduApplication(Starlette):
         )
 
         # The fix must work when followed: mtls mode skips Hydra, so turning
-        # auth on there alone would reject every call (and is refused above).
+        # auth on there alone would reject every call (check_auth_mtls_settings
+        # refuses it).
         if self._mtls_auth_active and app_settings.mtls.mode == "mtls":
             fix = "Set MTLS__MODE=hybrid together with AUTH__ENABLED=true"
         else:
