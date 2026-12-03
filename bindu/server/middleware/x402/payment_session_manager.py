@@ -10,14 +10,16 @@
 """Payment Session Manager for x402 payment flow.
 
 Manages payment sessions where users can:
-1. Start a payment session
-2. Complete payment in browser
-3. Retrieve payment token without consuming it
+1. Start a payment session (the creator receives a session id and a poll token)
+2. Complete payment in browser (the payer needs only the session id)
+3. Retrieve payment token without consuming it (requires the poll token)
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import math
 import re
 import secrets
@@ -34,15 +36,15 @@ logger = get_logger("bindu.server.middleware.x402.payment_session")
 # Session creation is unauthenticated, so every resource it can hold is
 # bounded: sessions per client, sessions overall, and stored token bytes.
 
-# Full lifetime of a session once its capture page has been opened.
-SESSION_TTL = timedelta(minutes=15)
-# Lifetime of a session whose capture page was never opened. Matches the
-# longest status long-poll, so a creator waiting on it is not cut short.
-UNOPENED_SESSION_TTL = timedelta(minutes=5)
-# How long a session stays after its token was first returned by the status
-# API, so a client that polls again still gets it.
+# Lifetime of a session from its creation. Matches the longest status
+# long-poll. Opening the capture page does not extend it: that request
+# carries only the session id, so anyone holding the link could do it.
+SESSION_TTL_MINUTES = 5
+# How long a session stays after its token was first returned to a poller
+# holding the poll token, so a client that polls again still gets it.
 TOKEN_RETRIEVAL_GRACE = timedelta(seconds=60)
-# Live sessions one client address may hold.
+# Live sessions one client key may hold. At the limit, the client's oldest
+# session whose capture page was never opened is evicted to make room.
 MAX_SESSIONS_PER_CLIENT = 20
 # Live sessions overall (backstop).
 MAX_LIVE_SESSIONS = 10_000
@@ -50,6 +52,10 @@ MAX_LIVE_SESSIONS = 10_000
 MAX_STORED_TOKEN_BYTES = 16 * 1024 * 1024
 
 _NON_TOKEN_CHARS = re.compile(r"[^A-Za-z0-9_-]")
+
+# Compared against when the session does not exist, so a lookup costs the
+# same whether or not the session id is known.
+_NO_SESSION_HASH = secrets.token_bytes(32)
 
 
 class SessionLimitExceeded(Exception):
@@ -62,7 +68,7 @@ class SessionLimitExceeded(Exception):
 
 
 class ClientSessionLimitExceeded(SessionLimitExceeded):
-    """Raised when one client already holds MAX_SESSIONS_PER_CLIENT sessions."""
+    """Raised when a client holds MAX_SESSIONS_PER_CLIENT sessions, none evictable."""
 
 
 class TokenStorageFull(Exception):
@@ -82,6 +88,10 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _hash_poll_token(poll_token: str) -> bytes:
+    return hashlib.sha256(poll_token.encode("utf-8")).digest()
+
+
 @dataclass
 class PaymentSession:
     """Represents a payment session."""
@@ -89,9 +99,14 @@ class PaymentSession:
     session_id: str
     client_key: str = ""
     created_at: datetime = field(default_factory=_now)
-    expires_at: datetime = field(default_factory=lambda: _now() + SESSION_TTL)
-    # Captured payment as a JSON string; parsed again only when used.
-    payment_token: Optional[str] = None
+    expires_at: datetime = field(
+        default_factory=lambda: _now() + timedelta(minutes=SESSION_TTL_MINUTES)
+    )
+    # SHA-256 of the poll token issued with the session; the token itself is
+    # never stored. Empty means no poll token matches.
+    poll_token_hash: bytes = b""
+    # Captured payment as UTF-8 JSON; parsed again only when used.
+    payment_token: Optional[bytes] = None
     status: str = "pending"  # pending, completed, expired, failed
     error: Optional[str] = None
     opened: bool = False
@@ -120,11 +135,12 @@ def _seconds_until(moment: datetime) -> int:
 class PaymentSessionManager:
     """Manages payment sessions for x402 payment flow."""
 
-    def __init__(self, session_timeout_minutes: int = 15):
+    def __init__(self, session_timeout_minutes: int = SESSION_TTL_MINUTES):
         """Initialize payment session manager.
 
         Args:
-            session_timeout_minutes: Lifetime of an opened session (default: 15)
+            session_timeout_minutes: Lifetime of a session from its creation
+                (default: SESSION_TTL_MINUTES)
         """
         self._sessions: dict[str, PaymentSession] = {}
         self._by_client: dict[str, set[str]] = {}
@@ -188,27 +204,54 @@ class PaymentSessionManager:
                 removed.status = "expired"
         return len(expired)
 
-    def create_session(self, client_key: str = "") -> PaymentSession:
+    def _make_room_for_client(self, client_key: str) -> None:
+        """Keep a client below MAX_SESSIONS_PER_CLIENT before it adds one.
+
+        Expired sessions go first, then the client's oldest session whose
+        capture page was never opened. Opened or completed sessions are
+        never evicted this way.
+
+        Raises:
+            ClientSessionLimitExceeded: Every session of the client is opened
+                or completed.
+        """
+        client_ids = self._by_client.get(client_key, set())
+        if len(client_ids) < MAX_SESSIONS_PER_CLIENT:
+            return
+        self._purge_expired(client_ids)
+        client_ids = self._by_client.get(client_key, set())
+        if len(client_ids) < MAX_SESSIONS_PER_CLIENT:
+            return
+        sessions = [self._sessions[sid] for sid in client_ids]
+        evictable = [s for s in sessions if not s.opened and s.payment_token is None]
+        if not evictable:
+            soonest = min(s.expires_at for s in sessions)
+            raise ClientSessionLimitExceeded(_seconds_until(soonest))
+        oldest = min(evictable, key=lambda s: s.created_at)
+        self._remove(oldest.session_id)
+        oldest.status = "expired"
+        logger.info(
+            "Evicted unopened payment session at per-client limit: {}",
+            redact_session_id(oldest.session_id),
+        )
+
+    def create_session(self, client_key: str = "") -> tuple[PaymentSession, str]:
         """Create a new payment session.
 
         Args:
-            client_key: Identifies the requesting client (its address) for
-                the per-client limit.
+            client_key: Identifies the requesting client (its address, or
+                its /64 for IPv6) for the per-client limit.
 
         Returns:
-            PaymentSession: New payment session
+            The new session and its poll token. Only a hash of the poll token
+            is kept, so this is the only time it is available.
 
         Raises:
-            ClientSessionLimitExceeded: The client holds too many sessions.
+            ClientSessionLimitExceeded: The client holds too many sessions
+                and none of them can be evicted.
             SessionLimitExceeded: MAX_LIVE_SESSIONS sessions are live.
         """
-        client_ids = self._by_client.get(client_key, set())
-        if len(client_ids) >= MAX_SESSIONS_PER_CLIENT:
-            self._purge_expired(client_ids)
-            client_ids = self._by_client.get(client_key, set())
-            if len(client_ids) >= MAX_SESSIONS_PER_CLIENT:
-                soonest = min(self._sessions[sid].expires_at for sid in client_ids)
-                raise ClientSessionLimitExceeded(_seconds_until(soonest))
+        self._make_room_for_client(client_key)
 
         if len(self._sessions) >= MAX_LIVE_SESSIONS:
             self._purge_expired(self._sessions)
@@ -217,18 +260,20 @@ class PaymentSessionManager:
                 raise SessionLimitExceeded(_seconds_until(soonest))
 
         session_id = secrets.token_urlsafe(32)
+        poll_token = secrets.token_urlsafe(32)
         created = _now()
         session = PaymentSession(
             session_id=session_id,
             client_key=client_key,
             created_at=created,
-            expires_at=created + min(UNOPENED_SESSION_TTL, self._session_timeout),
+            expires_at=created + self._session_timeout,
+            poll_token_hash=_hash_poll_token(poll_token),
         )
         self._sessions[session_id] = session
         self._by_client.setdefault(client_key, set()).add(session_id)
 
         logger.info("Created payment session: {}", redact_session_id(session_id))
-        return session
+        return session, poll_token
 
     def get_session(self, session_id: str) -> Optional[PaymentSession]:
         """Get payment session by ID.
@@ -253,31 +298,47 @@ class PaymentSessionManager:
 
         return session
 
-    def mark_opened(self, session_id: str) -> None:
-        """Give a session its full lifetime once its capture page is opened."""
+    def get_session_for_poller(
+        self, session_id: str, poll_token: str
+    ) -> Optional[PaymentSession]:
+        """Get a session only if ``poll_token`` is the one issued with it.
+
+        Returns None both for an unknown session and for a missing or wrong
+        poll token, after the same work, so callers cannot tell them apart.
+        """
         session = self.get_session(session_id)
-        if session is None or session.opened or session.token_retrieved_at:
-            return
-        session.opened = True
-        session.expires_at = max(
-            session.expires_at, session.created_at + self._session_timeout
-        )
+        expected = session.poll_token_hash if session else _NO_SESSION_HASH
+        matches = hmac.compare_digest(_hash_poll_token(poll_token), expected)
+        return session if matches else None
+
+    def mark_opened(self, session_id: str) -> None:
+        """Record that the capture page was opened.
+
+        An opened session is no longer evicted to make room for the same
+        client's new sessions. Its lifetime is unchanged.
+        """
+        session = self.get_session(session_id)
+        if session is not None:
+            session.opened = True
 
     def mark_token_retrieved(self, session_id: str) -> None:
-        """Shorten a session's life once its token has been handed out."""
+        """Release a session shortly after its token was first handed out.
+
+        Only call this after authenticating the poller with the poll token.
+        """
         session = self.get_session(session_id)
         if session is None or session.token_retrieved_at is not None:
             return
         now = _now()
         session.token_retrieved_at = now
-        session.expires_at = min(session.expires_at, now + TOKEN_RETRIEVAL_GRACE)
+        session.expires_at = now + TOKEN_RETRIEVAL_GRACE
 
-    def complete_session(self, session_id: str, payment_token: str) -> bool:
+    def complete_session(self, session_id: str, payment_token: bytes) -> bool:
         """Mark session as completed with a captured payment.
 
         Args:
             session_id: Session ID
-            payment_token: The captured payment payload as a JSON string
+            payment_token: The captured payment payload as UTF-8 JSON
 
         Returns:
             True if session was completed successfully, False otherwise
@@ -295,7 +356,7 @@ class PaymentSessionManager:
             )
             return False
 
-        previous = len(session.payment_token or "")
+        previous = len(session.payment_token or b"")
         if self._stored_bytes - previous + len(payment_token) > MAX_STORED_TOKEN_BYTES:
             raise TokenStorageFull()
 

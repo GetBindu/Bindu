@@ -10,15 +10,18 @@
 """Payment endpoints for x402 payment flow.
 
 Provides REST API endpoints for payment session management:
-- POST /api/start-payment-session: Start a new payment session
-- GET /payment-capture: Browser page to capture payment
-- GET /api/payment-status/{session_id}: Get payment status and token
+- POST /api/start-payment-session: Start a new payment session; returns the
+  session id (for the payer's browser link) and a poll token (for the creator)
+- GET /payment-capture: Browser page to capture payment (session id only)
+- GET /api/payment-status/{session_id}: Get payment status and token; requires
+  the poll token in the X-Payment-Poll-Token header
 """
 
 from __future__ import annotations
 
 import base64
 import html
+import ipaddress
 import json
 import re
 import secrets
@@ -32,6 +35,7 @@ from x402 import PaymentPayload, PaymentRequired
 from x402.http.paywall import create_paywall, evm_paywall
 from x402.schemas.helpers import parse_payment_payload
 from x402.schemas.payments import ResourceInfo
+from x402.server import x402ResourceServer
 
 from bindu.server.applications import BinduApplication
 from bindu.server.middleware.x402.payment_session_manager import (
@@ -47,6 +51,20 @@ logger = get_logger("bindu.server.endpoints.payment_sessions")
 
 # Constants
 PAYMENT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
+
+# Request header carrying the poll token on GET /api/payment-status/{id}.
+# A header rather than a query parameter, so it stays out of access logs.
+POLL_TOKEN_HEADER = "X-Payment-Poll-Token"
+
+# Shown on the capture page for an unknown session. Sessions are removed
+# when they expire, so an expired link lands here.
+EXPIRED_LINK_MESSAGE = (
+    "This payment link has expired or is not valid. Please request a new payment link."
+)
+
+# Status API answer for an unknown session and for a missing or wrong poll
+# token alike.
+_SESSION_NOT_FOUND = {"error": "Session not found or expired"}
 
 # Shown to the browser and stored in session.error when a payment payload
 # cannot be parsed. Parser error text quotes the submitted values, so only
@@ -75,6 +93,29 @@ _FRAME_HEADERS = {
 # Responses that carry the session's payment token must not be cached.
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 
+# Matches a payload against the agent's requirements with the same rules as
+# the x402 middleware. Matching is local: no facilitator is configured.
+_REQUIREMENT_MATCHER = x402ResourceServer()
+
+
+def _client_key(request: Request) -> str:
+    """Key for the per-client session limit: the client address.
+
+    IPv6 clients are keyed on their /64, since one host usually controls a
+    whole /64. Behind a reverse proxy this is the proxy's address unless
+    uvicorn is told to trust its forwarded-for header.
+    """
+    host = request.client.host if request.client else ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.IPv6Network((int(address) >> 64 << 64, 64)))
+    return str(address)
+
 
 @handle_endpoint_errors("start payment session")
 async def start_payment_session_endpoint(
@@ -83,7 +124,9 @@ async def start_payment_session_endpoint(
     """Start a new payment session.
 
     Returns:
-        Session details including browser_url to complete payment
+        Session details including browser_url to complete payment and the
+        poll_token needed to read the session's status. The poll token is
+        returned only here; send it in the X-Payment-Poll-Token header.
     """
     error_resp = validate_payment_manager(app)
     if error_resp:
@@ -96,8 +139,8 @@ async def start_payment_session_endpoint(
 
     assert app._payment_session_manager is not None  # Validated above
     try:
-        session = app._payment_session_manager.create_session(
-            client_key=request.client.host if request.client else ""
+        session, poll_token = app._payment_session_manager.create_session(
+            client_key=_client_key(request)
         )
     except ClientSessionLimitExceeded as e:
         return JSONResponse(
@@ -119,6 +162,7 @@ async def start_payment_session_endpoint(
     return JSONResponse(
         content={
             "session_id": session.session_id,
+            "poll_token": poll_token,
             "browser_url": browser_url,
             "expires_at": session.expires_at.isoformat(),
             "status": session.status,
@@ -145,9 +189,7 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     # Verify session exists
     session = app._payment_session_manager.get_session(session_id)
     if session is None:
-        return _html_response(
-            _get_error_html, "Session not found or expired", status_code=404
-        )
+        return _html_response(_get_error_html, EXPIRED_LINK_MESSAGE, status_code=404)
 
     # Check if payment already completed
     if session.is_completed():
@@ -157,7 +199,7 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     # Starlette) may not.
     payment_token = ""
     if request.method == "GET":
-        # The page was opened: the session gets its full lifetime.
+        # The page was opened: the session is no longer evictable.
         app._payment_session_manager.mark_opened(session_id)
         # Payment token from header or query param.
         payment_token = request.headers.get(
@@ -191,10 +233,27 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
                 _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
             )
 
+        # Only a payment for this agent's price may complete the session; a
+        # mismatch leaves it pending for the real payer.
+        if (
+            _REQUIREMENT_MATCHER.find_matching_requirements(
+                app._payment_requirements or [], parsed
+            )
+            is None
+        ):
+            logger.warning(
+                "Payment capture rejected for session {}: "
+                "payload does not match the payment requirements",
+                redact_session_id(session_id),
+            )
+            return _html_response(
+                _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
+            )
+
         # Store the payment (NOT consumed yet!) as its JSON form only.
         try:
             app._payment_session_manager.complete_session(
-                session_id, parsed.model_dump_json(by_alias=True)
+                session_id, parsed.model_dump_json(by_alias=True).encode("utf-8")
             )
         except TokenStorageFull:
             logger.warning("Payment token storage full; capture refused")
@@ -232,6 +291,10 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
 async def payment_status_endpoint(app: BinduApplication, request: Request) -> Response:
     """Get payment status and token.
 
+    Requires the poll token issued with the session in the
+    X-Payment-Poll-Token header. A missing or wrong poll token gets the
+    same 404 as an unknown session.
+
     The payment token is returned but NOT consumed - it can be used
     for the actual API call.
     """
@@ -245,20 +308,21 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
     if not session_id:
         return JSONResponse(content={"error": "Session ID required"}, status_code=400)
 
-    wait = request.query_params.get("wait", "false").lower() == "true"
+    manager = app._payment_session_manager
+    session = manager.get_session_for_poller(
+        session_id, request.headers.get(POLL_TOKEN_HEADER, "")
+    )
 
-    if wait:
+    wait = request.query_params.get("wait", "false").lower() == "true"
+    if session is not None and wait:
         # Wait for completion
-        session = await app._payment_session_manager.wait_for_completion(
+        session = await manager.wait_for_completion(
             session_id, timeout_seconds=PAYMENT_WAIT_TIMEOUT_SECONDS
         )
-    else:
-        # Get current status
-        session = app._payment_session_manager.get_session(session_id)
 
     if session is None:
         return JSONResponse(
-            content={"error": "Session not found or expired"}, status_code=404
+            content=_SESSION_NOT_FOUND, status_code=404, headers=_NO_STORE_HEADERS
         )
 
     # Prepare response
@@ -274,11 +338,12 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
     if session.is_completed() and session.payment_token is not None:
         # Return the payment payload as base64-encoded JSON
         # This can be used directly as X-PAYMENT header
-        response_data["payment_token"] = base64.b64encode(
-            session.payment_token.encode("utf-8")
-        ).decode("utf-8")
-        # The token has been handed out: release the session shortly.
-        app._payment_session_manager.mark_token_retrieved(session.session_id)
+        response_data["payment_token"] = base64.b64encode(session.payment_token).decode(
+            "ascii"
+        )
+        # The token has been handed out to the poll-token holder: release
+        # the session shortly.
+        manager.mark_token_retrieved(session.session_id)
 
     return JSONResponse(content=response_data, headers=_NO_STORE_HEADERS)
 
@@ -516,8 +581,9 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
                 </button>
             </div>
             <div class="note">
-                <strong>Note:</strong> Your payment token has been captured but not consumed yet.
-                You can now retrieve it using the API and use it for your request.
+                <strong>Note:</strong> Your payment has been captured but not consumed yet.
+                The application that sent you this link will use it for your request.
+                You can close this page.
             </div>
         </div>
         <script{_nonce_attr(nonce)}>

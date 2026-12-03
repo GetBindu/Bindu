@@ -2,7 +2,8 @@
 
 Covers the payment-capture page, the session status API and the session
 manager behaviour they rely on: output encoding, response headers, logging,
-resource limits and the normal capture flow.
+poll-token access, requirement matching, resource limits and the normal
+capture flow.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import base64
 import json
 import re
 import socket
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -28,9 +30,12 @@ from x402.http.types import PaywallConfig
 
 from bindu.server.endpoints import payment_sessions
 from bindu.server.endpoints.payment_sessions import (
+    EXPIRED_LINK_MESSAGE,
     INVALID_PAYMENT_MESSAGE,
     MAX_LOGGED_ERROR_CHARS,
     MAX_PAYMENT_PAYLOAD_BYTES,
+    POLL_TOKEN_HEADER,
+    _client_key,
     _describe_parse_error,
     _get_error_html,
     _get_success_html,
@@ -69,26 +74,26 @@ REQUIREMENT = PaymentRequirements(
 )
 
 
-def _valid_payload() -> PaymentPayload:
+def _valid_payload(requirement: PaymentRequirements = REQUIREMENT) -> PaymentPayload:
     return PaymentPayload(
         x402_version=2,
         payload={
             "signature": "0x" + "00" * 65,
             "authorization": {
                 "from": "0x000000000000000000000000000000000000beef",
-                "to": REQUIREMENT.pay_to,
-                "value": REQUIREMENT.amount,
+                "to": requirement.pay_to,
+                "value": requirement.amount,
                 "validAfter": "0",
                 "validBefore": "9999999999",
                 "nonce": "0x" + "ab" * 32,
             },
         },
-        accepted=REQUIREMENT,
+        accepted=requirement,
     )
 
 
-def _valid_json() -> str:
-    return _valid_payload().model_dump_json(by_alias=True)
+def _valid_json(requirement: PaymentRequirements = REQUIREMENT) -> str:
+    return _valid_payload(requirement).model_dump_json(by_alias=True)
 
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost", "testserver", "testclient", None}
@@ -163,10 +168,21 @@ def log_records():
         loguru_logger.remove(sink_id)
 
 
-def _new_session(client: TestClient) -> str:
+def _start(client: TestClient) -> tuple[str, str]:
+    """Start a session; returns its id and poll token."""
     resp = client.post("/api/start-payment-session")
     assert resp.status_code == 200
-    return resp.json()["session_id"]
+    body = resp.json()
+    return body["session_id"], body["poll_token"]
+
+
+def _new_session(client: TestClient) -> str:
+    return _start(client)[0]
+
+
+def _status(client: TestClient, sid: str, poll_token: str | None, query: str = ""):
+    headers = {} if poll_token is None else {POLL_TOKEN_HEADER: poll_token}
+    return client.get(f"/api/payment-status/{sid}{query}", headers=headers)
 
 
 def _capture(client: TestClient, sid: str, payment: str, via: str = "query"):
@@ -333,7 +349,7 @@ class TestSuccessPageEncoding:
         manager._sessions[self.HOSTILE_ID] = PaymentSession(
             session_id=self.HOSTILE_ID,
             status="completed",
-            payment_token=_valid_json(),
+            payment_token=_valid_json().encode(),
         )
         resp = client.get(f"/payment-capture?session_id={quote(self.HOSTILE_ID)}")
         assert resp.status_code == 200
@@ -344,14 +360,14 @@ class TestSuccessPageEncoding:
 class TestStatusApi:
     @pytest.mark.parametrize("payload", UNTRUSTED_PAYLOADS)
     def test_failed_session_reports_generic_error(self, client, fake_app, payload):
-        sid = _new_session(client)
+        sid, poll = _start(client)
         _capture(client, sid, payload)
 
         session = fake_app._payment_session_manager.get_session(sid)
         assert session.status == "failed"
         assert session.error == INVALID_PAYMENT_MESSAGE
 
-        resp = client.get(f"/api/payment-status/{sid}")
+        resp = _status(client, sid, poll)
         assert resp.status_code == 200
         assert resp.json() == {
             "session_id": sid,
@@ -361,10 +377,10 @@ class TestStatusApi:
         _assert_not_echoed(resp.text)
 
     def test_completion_after_failure_clears_error(self, client):
-        sid = _new_session(client)
+        sid, poll = _start(client)
         _capture(client, sid, MARKUP_VERSION_PAYLOAD)
         assert _capture(client, sid, _valid_json()).status_code == 200
-        status = client.get(f"/api/payment-status/{sid}").json()
+        status = _status(client, sid, poll).json()
         assert status["status"] == "completed"
         assert "error" not in status
         assert "payment_token" in status
@@ -379,9 +395,9 @@ class TestStatusApi:
         assert json.loads(bytes(resp.body)) == {"error": "Payment sessions not enabled"}
 
     def test_status_response_not_cacheable(self, client):
-        sid = _new_session(client)
+        sid, poll = _start(client)
         _capture(client, sid, _valid_json())
-        resp = client.get(f"/api/payment-status/{sid}")
+        resp = _status(client, sid, poll)
         assert "payment_token" in resp.json()
         assert resp.headers["cache-control"] == "no-store"
 
@@ -429,17 +445,22 @@ class TestResponseHeaders:
 
 
 class TestResourceLimits:
-    def test_per_client_cap_returns_429(self, fake_app, monkeypatch):
+    def test_per_client_cap_returns_429_when_nothing_evictable(
+        self, fake_app, monkeypatch
+    ):
         monkeypatch.setattr(psm, "MAX_SESSIONS_PER_CLIENT", 3)
         app = Starlette(routes=_routes_for(fake_app))
         with TestClient(app, client=("10.0.0.1", 1000)) as greedy:
             for _ in range(3):
-                _new_session(greedy)
+                sid = _new_session(greedy)
+                assert (
+                    greedy.get(f"/payment-capture?session_id={sid}").status_code == 402
+                )
             resp = greedy.post("/api/start-payment-session")
             assert resp.status_code == 429
             wait = int(resp.headers["retry-after"])
-            unopened = int(psm.UNOPENED_SESSION_TTL.total_seconds())
-            assert unopened - 5 <= wait <= unopened
+            lifetime = psm.SESSION_TTL_MINUTES * 60
+            assert lifetime - 5 <= wait <= lifetime
         # Another client is unaffected.
         with TestClient(app, client=("10.0.0.2", 1000)) as other:
             _new_session(other)
@@ -470,7 +491,7 @@ class TestResourceLimits:
 
     def test_token_bytes_are_bounded(self, client, fake_app, monkeypatch):
         token = _valid_json()
-        monkeypatch.setattr(psm, "MAX_STORED_TOKEN_BYTES", len(token) + 10)
+        monkeypatch.setattr(psm, "MAX_STORED_TOKEN_BYTES", len(token.encode()) + 10)
         manager = fake_app._payment_session_manager
         first, second = _new_session(client), _new_session(client)
         assert _capture(client, first, token).status_code == 200
@@ -478,7 +499,30 @@ class TestResourceLimits:
         assert resp.status_code == 503
         _assert_page_headers(resp)
         assert manager.get_session(second).status == "pending"
-        assert manager._stored_bytes == len(token)
+        assert manager._stored_bytes == len(token.encode())
+
+    def test_token_budget_counts_bytes_not_characters(
+        self, client, fake_app, monkeypatch
+    ):
+        payload = _valid_payload().model_copy(
+            update={"payload": {**_valid_payload().payload, "memo": "\U0001f600" * 200}}
+        )
+        token = payload.model_dump_json(by_alias=True)
+        encoded = token.encode("utf-8")
+        assert len(encoded) > len(token) + 500  # 4 bytes per emoji
+        manager = fake_app._payment_session_manager
+
+        # A budget that fits the characters but not the bytes refuses it.
+        monkeypatch.setattr(psm, "MAX_STORED_TOKEN_BYTES", len(encoded) - 1)
+        sid = _new_session(client)
+        assert _capture(client, sid, token).status_code == 503
+        assert manager._stored_bytes == 0
+
+        monkeypatch.setattr(psm, "MAX_STORED_TOKEN_BYTES", len(encoded))
+        assert _capture(client, sid, token).status_code == 200
+        session = manager.get_session(sid)
+        assert isinstance(session.payment_token, bytes)
+        assert manager._stored_bytes == len(session.payment_token) == len(encoded)
 
     def test_realistic_payload_fits_limit(self, client):
         """A payload the size of an SVM payment (max Solana tx) is accepted."""
@@ -507,50 +551,71 @@ class TestResourceLimits:
 
 
 class TestSessionLifetime:
-    def test_unopened_session_expires_early(self, client, fake_app):
-        sid = _new_session(client)
-        session = fake_app._payment_session_manager.get_session(sid)
-        assert session.expires_at - session.created_at == psm.UNOPENED_SESSION_TTL
+    LIFETIME = timedelta(minutes=psm.SESSION_TTL_MINUTES)
 
-    def test_opening_the_page_gives_full_lifetime(self, client, fake_app):
+    def test_session_lifetime(self, client, fake_app):
         sid = _new_session(client)
         session = fake_app._payment_session_manager.get_session(sid)
-        client.head(f"/payment-capture?session_id={sid}")
-        assert session.expires_at - session.created_at == psm.UNOPENED_SESSION_TTL
-        client.get(f"/payment-capture?session_id={sid}")
-        assert session.expires_at - session.created_at == psm.SESSION_TTL
+        assert session.expires_at - session.created_at == self.LIFETIME
+
+    @pytest.mark.parametrize("method", ["get", "head"])
+    def test_opening_the_page_does_not_extend_lifetime(self, client, fake_app, method):
+        sid = _new_session(client)
+        session = fake_app._payment_session_manager.get_session(sid)
+        getattr(client, method)(f"/payment-capture?session_id={sid}")
+        assert session.opened is (method == "get")
+        _capture(client, sid, _valid_json())
+        assert session.expires_at - session.created_at == self.LIFETIME
 
     def test_session_released_after_token_retrieval(self, client, fake_app):
         manager = fake_app._payment_session_manager
-        sid = _new_session(client)
+        sid, poll = _start(client)
         _capture(client, sid, _valid_json())
-        first = client.get(f"/api/payment-status/{sid}").json()
+        first = _status(client, sid, poll).json()
         session = manager.get_session(sid)
         limit = datetime.now(timezone.utc) + psm.TOKEN_RETRIEVAL_GRACE
         assert session.expires_at <= limit
         # A second poll within the grace period still gets the token.
-        second = client.get(f"/api/payment-status/{sid}").json()
+        second = _status(client, sid, poll).json()
         assert second["payment_token"] == first["payment_token"]
         # After the grace period the session and its storage are released.
         session.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-        assert client.get(f"/api/payment-status/{sid}").status_code == 404
+        assert _status(client, sid, poll).status_code == 404
         assert sid not in manager._sessions
         assert manager._stored_bytes == 0
         assert manager._by_client == {}
 
-    def test_token_stored_as_string(self, client, fake_app):
+    def test_retrieval_near_expiry_still_gets_grace(self, client, fake_app):
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        session = fake_app._payment_session_manager.get_session(sid)
+        session.expires_at = datetime.now(timezone.utc) + timedelta(seconds=2)
+        assert "payment_token" in _status(client, sid, poll).json()
+        remaining = session.expires_at - datetime.now(timezone.utc)
+        assert remaining > psm.TOKEN_RETRIEVAL_GRACE - timedelta(seconds=5)
+
+    def test_token_stored_as_bytes(self, client, fake_app):
         sid = _new_session(client)
         _capture(client, sid, _valid_json())
         session = fake_app._payment_session_manager.get_session(sid)
-        assert isinstance(session.payment_token, str)
+        assert isinstance(session.payment_token, bytes)
         assert session.payment_payload == _valid_payload()
+
+    def test_expired_link_page(self, client, fake_app):
+        sid = _new_session(client)
+        session = fake_app._payment_session_manager.get_session(sid)
+        session.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        resp = client.get(f"/payment-capture?session_id={sid}")
+        assert resp.status_code == 404
+        assert EXPIRED_LINK_MESSAGE in resp.text
+        _assert_page_headers(resp)
 
 
 class TestSessionIdLogging:
     def test_full_session_id_not_logged(self, client, log_records):
-        sid = _new_session(client)
+        sid, poll = _start(client)
         _capture(client, sid, _valid_json())
-        client.get(f"/api/payment-status/{sid}")
+        _status(client, sid, poll)
         messages = [r["message"] for r in log_records]
         assert any(
             m == f"Created payment session: {redact_session_id(sid)}" for m in messages
@@ -605,7 +670,7 @@ class TestEndpointErrorWrapper:
 class TestLegitimateFlow:
     @pytest.mark.parametrize("via", ["query", "header"])
     def test_capture_then_status_returns_token(self, client, via):
-        sid = _new_session(client)
+        sid, poll = _start(client)
         payload = _valid_payload()
         resp = _capture(client, sid, payload.model_dump_json(by_alias=True), via)
         assert resp.status_code == 200
@@ -613,7 +678,7 @@ class TestLegitimateFlow:
         assert sid in resp.text  # token_urlsafe ids are unchanged by escaping
         _assert_page_headers(resp)
 
-        status = client.get(f"/api/payment-status/{sid}").json()
+        status = _status(client, sid, poll).json()
         assert status["status"] == "completed"
         assert "error" not in status
         token = json.loads(base64.b64decode(status["payment_token"]))
@@ -656,7 +721,8 @@ class TestThroughBinduApplication:
 
     def test_full_flow(self, app_client):
         c = app_client
-        sid = _new_session(c)
+        (requirement,) = c.app._payment_requirements
+        sid, poll = _start(c)
 
         paywall = c.get(f"/payment-capture?session_id={sid}")
         assert paywall.status_code == 402
@@ -666,7 +732,8 @@ class TestThroughBinduApplication:
             f"/payment-capture?session_id={sid}&payment={quote(MARKUP_DICT_PAYLOAD)}"
         )
         assert head.status_code == 402
-        assert c.get(f"/api/payment-status/{sid}").json()["status"] == "pending"
+        assert _status(c, sid, poll).json()["status"] == "pending"
+        assert _status(c, sid, None).status_code == 404
 
         bad = _capture(c, sid, MARKUP_FIELD_PAYLOAD, "header")
         assert bad.status_code == 400
@@ -674,13 +741,261 @@ class TestThroughBinduApplication:
         _assert_not_echoed(bad.text)
         _assert_page_headers(bad)
 
-        ok = _capture(c, sid, _valid_json())
+        # A payment for another price does not complete the session.
+        assert _capture(c, sid, _valid_json()).status_code == 400
+
+        ok = _capture(c, sid, _valid_json(requirement))
         assert ok.status_code == 200
         _assert_page_headers(ok)
 
-        status = c.get(f"/api/payment-status/{sid}")
+        status = _status(c, sid, poll)
         assert status.headers["cache-control"] == "no-store"
         data = status.json()
         assert data["status"] == "completed"
         assert "error" not in data
         assert "payment_token" in data
+
+
+class TestPollToken:
+    """Reading a session's status needs the poll token, not only its id."""
+
+    def test_start_returns_poll_token_outside_browser_url(self, client, log_records):
+        resp = client.post("/api/start-payment-session")
+        body = resp.json()
+        poll = body["poll_token"]
+        assert len(poll) >= 43  # token_urlsafe(32)
+        assert poll != body["session_id"]
+        assert poll not in body["browser_url"]
+        assert all(poll not in r["message"] for r in log_records)
+
+    def test_only_a_hash_is_stored(self, client, fake_app):
+        sid, poll = _start(client)
+        session = fake_app._payment_session_manager.get_session(sid)
+        assert poll not in repr(session)
+        assert poll.encode() not in session.poll_token_hash
+        assert len(session.poll_token_hash) == 32
+
+    def test_each_session_gets_its_own_poll_token(self, client):
+        (sid_a, poll_a), (sid_b, poll_b) = _start(client), _start(client)
+        assert poll_a != poll_b
+        assert _status(client, sid_a, poll_b).status_code == 404
+        assert _status(client, sid_b, poll_b).status_code == 200
+
+    @pytest.mark.parametrize("poll", [None, "", "wrong-token"])
+    def test_missing_or_wrong_token_looks_like_unknown_session(self, client, poll):
+        sid, _ = _start(client)
+        _capture(client, sid, _valid_json())
+        denied = _status(client, sid, poll)
+        unknown = _status(client, "no-such-session", poll)
+        assert denied.status_code == unknown.status_code == 404
+        assert denied.content == unknown.content
+        assert dict(denied.headers) == dict(unknown.headers)
+        assert "payment_token" not in denied.text
+
+    def test_right_token_returns_status(self, client):
+        sid, poll = _start(client)
+        resp = _status(client, sid, poll)
+        assert resp.status_code == 200
+        assert resp.json() == {"session_id": sid, "status": "pending"}
+
+    def test_token_in_query_is_not_accepted(self, client):
+        sid, poll = _start(client)
+        resp = client.get(f"/api/payment-status/{sid}?poll_token={poll}")
+        assert resp.status_code == 404
+
+    def test_wait_without_token_returns_immediately(self, client):
+        sid, _ = _start(client)
+        started = time.monotonic()
+        resp = _status(client, sid, "wrong-token", "?wait=true")
+        assert resp.status_code == 404
+        assert time.monotonic() - started < 2
+
+    def test_wait_with_token_returns_completed_session(self, client, fake_app):
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        resp = _status(client, sid, poll, "?wait=true")
+        assert resp.json()["status"] == "completed"
+        assert "payment_token" in resp.json()
+
+    def test_unauthenticated_poll_does_not_start_release_clock(self, client, fake_app):
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        session = fake_app._payment_session_manager.get_session(sid)
+        expires_at = session.expires_at
+
+        for attempt in (None, "wrong-token"):
+            assert _status(client, sid, attempt).status_code == 404
+        assert session.token_retrieved_at is None
+        assert session.expires_at == expires_at
+
+        # The creator still gets the token afterwards.
+        resp = _status(client, sid, poll)
+        assert "payment_token" in resp.json()
+        assert session.token_retrieved_at is not None
+
+    def test_capture_page_needs_only_session_id(self, client):
+        sid, poll = _start(client)
+        assert client.get(f"/payment-capture?session_id={sid}").status_code == 402
+        assert _capture(client, sid, _valid_json()).status_code == 200
+        assert _status(client, sid, poll).json()["status"] == "completed"
+
+
+def _mismatched_requirements() -> list[PaymentRequirements]:
+    changes = [
+        {"amount": "1"},
+        {"pay_to": "0x00000000000000000000000000000000000000ff"},
+        {"network": "eip155:1"},
+        {"asset": "0x0000000000000000000000000000000000000abc"},
+        {"scheme": "upto"},
+    ]
+    return [REQUIREMENT.model_copy(update=change) for change in changes]
+
+
+class TestRequirementMatching:
+    """Only a payment for this agent's requirements completes a session."""
+
+    @pytest.mark.parametrize(
+        "other", _mismatched_requirements(), ids=lambda r: f"{r.scheme}-{r.amount}"
+    )
+    def test_mismatched_payment_leaves_session_pending(
+        self, client, fake_app, log_records, other
+    ):
+        sid, poll = _start(client)
+        log_records.clear()
+        resp = _capture(client, sid, _valid_json(other), "header")
+        assert resp.status_code == 400
+        assert INVALID_PAYMENT_MESSAGE in resp.text
+        _assert_page_headers(resp)
+
+        session = fake_app._payment_session_manager.get_session(sid)
+        assert session.status == "pending"
+        assert session.error is None
+        assert session.payment_token is None
+        assert fake_app._payment_session_manager._stored_bytes == 0
+        assert [r["message"] for r in log_records] == [
+            f"Payment capture rejected for session {redact_session_id(sid)}: "
+            "payload does not match the payment requirements"
+        ]
+        assert _status(client, sid, poll).json() == {
+            "session_id": sid,
+            "status": "pending",
+        }
+
+    def test_real_payer_completes_after_mismatch(self, client):
+        sid, poll = _start(client)
+        junk = _valid_json(_mismatched_requirements()[0])
+        assert _capture(client, sid, junk).status_code == 400
+        assert _capture(client, sid, _valid_json()).status_code == 200
+        status = _status(client, sid, poll).json()
+        token = json.loads(base64.b64decode(status["payment_token"]))
+        assert PaymentPayload.model_validate(token) == _valid_payload()
+
+    def test_any_published_requirement_matches(self, client, fake_app):
+        second = REQUIREMENT.model_copy(update={"network": "eip155:8453"})
+        fake_app._payment_requirements = [REQUIREMENT, second]
+        sid = _new_session(client)
+        assert _capture(client, sid, _valid_json(second)).status_code == 200
+
+
+class TestPerClientEviction:
+    """At its limit a client replaces its own oldest never-opened session."""
+
+    @pytest.fixture
+    def capped(self, fake_app, monkeypatch):
+        monkeypatch.setattr(psm, "MAX_SESSIONS_PER_CLIENT", 3)
+        return fake_app._payment_session_manager
+
+    def test_oldest_unopened_session_is_evicted(self, client, capped):
+        sids = [_new_session(client) for _ in range(3)]
+        newest = _new_session(client)
+        assert sids[0] not in capped._sessions
+        assert all(sid in capped._sessions for sid in (*sids[1:], newest))
+        assert len(capped._by_client["testclient"]) == 3
+        assert client.get(f"/payment-capture?session_id={sids[0]}").status_code == 404
+
+    def test_opened_and_completed_sessions_are_kept(self, client, capped):
+        opened, completed, unopened = (_new_session(client) for _ in range(3))
+        client.get(f"/payment-capture?session_id={opened}")
+        _capture(client, completed, _valid_json())
+        _new_session(client)
+        assert opened in capped._sessions
+        assert completed in capped._sessions
+        assert unopened not in capped._sessions
+
+    def test_head_request_does_not_protect_a_session(self, client, capped):
+        sids = [_new_session(client) for _ in range(3)]
+        client.head(f"/payment-capture?session_id={sids[0]}")
+        _new_session(client)
+        assert sids[0] not in capped._sessions
+
+    def test_many_payers_behind_one_address_keep_working(self, client, capped):
+        # Creators sharing one address keep getting sessions; each payer who
+        # has opened their link keeps their session.
+        payer_sid, payer_poll = _start(client)
+        client.get(f"/payment-capture?session_id={payer_sid}")
+        for _ in range(50):
+            _new_session(client)
+        assert _capture(client, payer_sid, _valid_json()).status_code == 200
+        assert "payment_token" in _status(client, payer_sid, payer_poll).json()
+        assert len(capped._sessions) == 3
+
+    def test_eviction_frees_nothing_for_other_clients(self, fake_app, capped):
+        app = Starlette(routes=_routes_for(fake_app))
+        with TestClient(app, client=("10.0.0.9", 1000)) as other:
+            kept = _new_session(other)
+        with TestClient(app, client=("10.0.0.1", 1000)) as busy:
+            for _ in range(5):
+                _new_session(busy)
+        assert kept in capped._sessions
+
+    @pytest.mark.parametrize(
+        ("first", "second", "shared"),
+        [
+            ("2001:db8:1:2::1", "2001:db8:1:2:ffff::9", True),
+            ("2001:db8:1:2::1", "2001:db8:1:3::1", False),
+        ],
+    )
+    def test_ipv6_clients_share_a_limit_per_64(
+        self, fake_app, capped, first, second, shared
+    ):
+        app = Starlette(routes=_routes_for(fake_app))
+        sids = []
+        for host in (first, second, first):
+            with TestClient(app, client=(host, 1000)) as c:
+                sid = _new_session(c)
+                c.get(f"/payment-capture?session_id={sid}")
+                sids.append(sid)
+        if shared:
+            assert len(capped._by_client) == 1
+            with TestClient(app, client=(second, 1000)) as c:
+                assert c.post("/api/start-payment-session").status_code == 429
+        else:
+            assert len(capped._by_client) == 2
+            with TestClient(app, client=(second, 1000)) as c:
+                assert c.post("/api/start-payment-session").status_code == 200
+
+
+class TestClientKey:
+    @staticmethod
+    def _request(host: str | None) -> Request:
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "headers": [],
+            "client": None if host is None else (host, 1000),
+        }
+        return Request(scope)
+
+    @pytest.mark.parametrize(
+        ("host", "key"),
+        [
+            ("203.0.113.7", "203.0.113.7"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+            ("testclient", "testclient"),
+            (None, ""),
+        ],
+    )
+    def test_client_key(self, host, key):
+        assert _client_key(self._request(host)) == key
