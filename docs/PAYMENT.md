@@ -435,6 +435,55 @@ Before you ship anything that actually charges money, point your agent at a real
 
 If you want to write code that produces a real (not fake) EIP-3009 authorization for testing, look at [`examples/hermes_agent/call.py`](../examples/hermes_agent/call.py) — it targets Base Sepolia, but the same signing flow works on any EVM chain.
 
+## Letting a person pay from a browser
+
+Sometimes the caller isn't the one with the wallet. Your script, or another agent, needs a payment, and a person with MetaMask has to make it. Bindu has a small flow for that: you start a payment session, send the person a link, and pick up the signed payment when they're done.
+
+**1. Start a session.**
+
+```bash
+curl -s -X POST https://agent.example.com/api/start-payment-session
+```
+
+```json
+{
+  "session_id": "Xq3…",
+  "poll_token": "b7F…",
+  "browser_url": "https://agent.example.com/payment-capture?session_id=Xq3…",
+  "expires_at": "2026-04-19T18:05:00+00:00",
+  "status": "pending"
+}
+```
+
+You get two values that do different jobs. `browser_url` is for the person who pays — send it to them. `poll_token` is for you, and only you: it's the only way to read the payment back, it's shown only in this response, and it never appears in the link. Treat it like a password.
+
+**2. The person pays.** They open the link, connect a wallet, and sign. The page sends the signed payment back to Bindu, and Bindu checks it before keeping it: it has to pay your agent's price, to your wallet, on your network, inside its validity window, and be signed by the wallet it claims to come from. Anything else is refused and the session simply stays pending, so a wrong or forged payment can't spoil it for the real payer. Once a session holds a payment, a different payment sent to the same link is turned away with "this payment link has already been used", so nobody is told they paid when they didn't.
+
+Two details if you're building your own client. The page accepts the payment the way x402 clients send it — base64-encoded JSON in a `PAYMENT-SIGNATURE` or `X-PAYMENT` header — and raw JSON works too. And the signature check happens without talking to a blockchain, so it only understands ordinary wallet signatures; payments from smart-contract wallets are refused here. Those payers can send `X-PAYMENT` straight to `message/send` instead.
+
+**3. Pick up the payment.**
+
+```bash
+curl -s -H "X-Payment-Poll-Token: b7F…" \
+  "https://agent.example.com/api/payment-status/Xq3…?wait=true"
+```
+
+With `wait=true` the call holds for up to 5 minutes until the payment arrives. When `status` is `completed`, the response carries `payment_token`. Send that as the `X-PAYMENT` header on `message/send`, the same as any other x402 call; Bindu then verifies and settles it with the facilitator as usual. Without the right poll token, the status endpoint answers 404, exactly as if the session didn't exist — so if you get a 404 for a session you just created, check that you're sending the `X-Payment-Poll-Token` header.
+
+**How long things live.**
+
+| Session state | How long it lasts |
+|---|---|
+| Link not opened yet | 5 minutes from when you started the session |
+| Link opened (paid or not) | Still 5 minutes from when you started it. Opening the page doesn't add time. |
+| After you've picked up the payment | 60 seconds from the first status response that included `payment_token`. Poll again in that window and you get the same token; then the session is gone. |
+
+If the person opens the link after the 5 minutes are up, the page tells them it has expired and to ask for a new one. So send the link right away.
+
+**Limits.** Each client can hold 20 open sessions at once. When you hit 20, Bindu makes room by dropping your oldest session whose link nobody has opened and that is more than 60 seconds old. If there isn't one, you get `429` with a `Retry-After` telling you how many seconds to wait. Across all clients the agent holds at most 10,000 sessions (`503` with `Retry-After` beyond that).
+
+**Running behind a proxy or load balancer.** Bindu tells clients apart by the address their connection comes from (the whole /64 for IPv6). Behind a reverse proxy, Docker port-forwarding, a Kubernetes ingress, a cloud load balancer or a shared NAT, every caller arrives from the proxy's address and shares those 20 sessions — and one busy or hostile caller can use them all up: 20 new sessions a minute is enough to keep everyone else at `429`. To give each caller their own limit, make sure the proxy sets `X-Forwarded-For` (most do by default) and tell uvicorn to trust it by setting `FORWARDED_ALLOW_IPS` to the proxy's address or network, for example `FORWARDED_ALLOW_IPS=10.0.0.0/8`. Out of the box Bindu trusts only `127.0.0.1`, which covers a proxy on the same machine. Don't use `FORWARDED_ALLOW_IPS=*` unless the agent can only be reached through the proxy, or anyone could claim any address.
+
 ## Going to production
 
 When the mock-facilitator demo above feels obvious to you, you're almost there. The remaining work is real wallets, real money, and real verification. Here's the sequence:
@@ -472,7 +521,7 @@ That's it. Same code, same wallet, same payment shape — just real USDC on Base
 * **Pay attention to the receipt.** Every settled task has `metadata["x402.payment.receipts"]` attached. That's your audit trail. If you ever need to dispute or refund, this is where you start.
 * **Each new task needs a new payment.** A finished task doesn't grant credit toward the next one. Within a single conversation, the same caller pays per task. If a task returns `"input_required"`, no new payment is needed to continue *that* task — but completing it and starting another is a fresh payment.
 * **Watch the facilitator.** If the facilitator goes down, your paid endpoints can't accept new requests. Either run your own, or accept the dependency consciously.
-* **Sessions expire.** A payment session — the browser flow where a caller clicks through MetaMask — expires after 60 seconds by default. Configurable.
+* **Browser payment sessions last 5 minutes.** Opening the link doesn't extend that, so send it as soon as you create it, and keep the `poll_token` to yourself. A session is removed 60 seconds after you first pick up its payment. See [Letting a person pay from a browser](#letting-a-person-pay-from-a-browser).
 * **Bindu settles before it runs your agent.** Order of operations on a paid request: `/verify` (in middleware, ~100ms) → `/settle` (in the worker, ~2-5s) → your agent runs → artifact delivered. We settle *first* — before any LLM call — so a failed settlement costs you zero LLM tokens. Funds are debited on-chain before the agent does any work. Latency-wise this is a wash: settle takes 2-5s on Base, your agent typically takes 1-30s, and the user waits for the whole thing either way. This matches what [Google's A2A x402 extension](https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2/spec.md) does for the same reason. Note that Coinbase's reference `x402-express` middleware uses the *opposite* order — that pattern is fine for fast API endpoints (sub-second) but not for agent workloads, where the verify-vs-settle gap is wide enough to drive a truck through.
 * **Work failure after a successful settle is an "orphan payment."** Because we settle first, if your agent raises mid-execution the payer has *already* been debited on-chain. x402 has no native refund primitive, so Bindu can't reverse the transfer automatically. The task ends in `failed` with `task.metadata["x402.payment.status"] = "payment-orphaned"`, and the EIP-3009 `nonce` + signed authorization + tx receipts are persisted. You — the operator — are responsible for issuing a manual USDC transfer back to the payer if you want to refund. Treat orphan payments as the rare bug they should be: each one is a hard signal that something failed inside your agent code that shouldn't have.
 

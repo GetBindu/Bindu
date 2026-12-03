@@ -1128,72 +1128,120 @@ paths:
   /api/start-payment-session:
     post:
       tags: [Payment (x402)]
-      summary: Start an x402 payment session
+      summary: Start a browser payment session
       description: |
-        Initiates a payment session for agents that charge per
-        request. Returns a session handle the caller uses with
-        `message/send` (via the `X-PAYMENT` header or session-linked
-        metadata) until the session is spent or expired.
+        Starts a payment session for agents that charge per request.
+        Send `browser_url` to the person who pays; they open it and pay
+        with a browser wallet. Keep `poll_token` yourself: it is the only
+        way to read the captured payment, and it is returned only in this
+        response.
 
-        Paid agents only. Unpaid agents return `404`.
+        Then call `GET /api/payment-status/{sessionId}` with the
+        `X-Payment-Poll-Token` header. When `status` is `completed`, send
+        `payment_token` as the `X-PAYMENT` header on `message/send`.
+
+        A session lasts 5 minutes from creation; opening the page does
+        not extend it. It is removed 60 seconds after its payment token
+        is first returned. Each client can hold 20 open sessions; at the
+        limit its oldest session that nobody has opened and that is more
+        than 60 seconds old is replaced.
+      security: []
       responses:
         '200':
           description: Payment session opened
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaymentSession'
               example:
-                session_id: "ps_01H8..."
-                status: "pending"
-                amount: "0.01"
-                asset: "USDC"
-                network: "base-sepolia"
-                pay_to: "0x2654bb8B272f117c514aAc3d4032B1795366BA5d"
-                created_at: "2026-04-19T18:00:00+00:00"
+                session_id: "Xq3...43 chars"
+                poll_token: "b7F...43 chars"
+                browser_url: "https://agent.example.com/payment-capture?session_id=Xq3..."
                 expires_at: "2026-04-19T18:05:00+00:00"
-                capture_url: "https://agent.example.com/payment-capture?session_id=ps_01H8..."
+                status: "pending"
+        '429':
+          description: |
+            This client holds 20 sessions that are opened, paid or less
+            than 60 seconds old. Retry after `Retry-After` seconds.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+        '503':
+          description: |
+            Payment sessions are not enabled, or 10,000 sessions are live
+            (then `Retry-After` is set).
 
   /api/payment-status/{sessionId}:
     get:
       tags: [Payment (x402)]
       summary: Poll (or long-poll) a payment session
+      security: []
       parameters:
         - name: sessionId
           in: path
           required: true
           schema:
             type: string
-          example: "ps_01H8..."
+        - name: X-Payment-Poll-Token
+          in: header
+          required: true
+          description: |
+            The `poll_token` returned by `POST /api/start-payment-session`.
+            A missing or wrong token gets the same `404` as an unknown
+            session.
+          schema:
+            type: string
         - name: wait
           in: query
           required: false
           description: |
-            When `true`, the server blocks up to 60 seconds waiting
-            for the session to transition to a terminal state
-            (`completed`, `failed`, `expired`). Useful to avoid
-            tight-loop polling.
+            When `true`, waits up to 300 seconds for the payment to be
+            captured before answering.
           schema:
             type: boolean
             default: false
       responses:
         '200':
-          description: Payment session state
+          description: |
+            Payment session state. Once a response has included
+            `payment_token`, the session is kept for 60 more seconds and
+            then removed.
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaymentStatus'
         '404':
-          description: Session not found or expired
+          description: Session not found or expired, or missing or wrong poll token.
+          content:
+            application/json:
+              example:
+                error: "Session not found or expired"
 
   /payment-capture:
     get:
       tags: [Payment (x402)]
       summary: Browser-facing payment capture page (HTML)
       description: |
-        HTML page users browse to in order to complete payment via a
-        browser wallet. Not a machine-callable endpoint — clients that
-        want programmatic payment should use the x402 flow directly.
+        The page in `browser_url`. Without a payment it shows the x402
+        paywall (`402`). The paywall, or any x402 client, sends the signed
+        payment back to this same URL in a `PAYMENT-SIGNATURE` or
+        `X-PAYMENT` header as base64-encoded JSON (raw JSON and the
+        `payment` query parameter are also accepted).
+
+        The payment completes the session only if it is an EIP-3009
+        authorization that pays this agent's price to its recipient on its
+        network, is inside its validity window, and is signed by its
+        `from` address with a plain (EOA) signature. Smart-contract
+        wallet signatures cannot be checked without the chain and are
+        refused here; such payers can send `X-PAYMENT` on `message/send`
+        directly. Anything else is refused with a generic error and leaves
+        the session unchanged.
       security: []
       parameters:
         - name: session_id
@@ -1201,13 +1249,38 @@ paths:
           required: true
           schema:
             type: string
+        - name: PAYMENT-SIGNATURE
+          in: header
+          required: false
+          description: Base64-encoded x402 payment payload.
+          schema:
+            type: string
+        - name: X-PAYMENT
+          in: header
+          required: false
+          description: Base64-encoded x402 payment payload (legacy header name).
+          schema:
+            type: string
       responses:
         '200':
-          description: HTML form
+          description: Payment captured (or the same payment sent again)
           content:
             text/html:
               schema:
                 type: string
+        '400':
+          description: Payment unreadable or not valid for this agent; session unchanged.
+        '402':
+          description: Paywall page (no payment sent yet)
+        '404':
+          description: Link expired or not valid; the page asks for a new link.
+        '409':
+          description: |
+            The session already holds a different payment. The page says
+            the link was already used and the new payment was not
+            recorded.
+        '413':
+          description: Payment payload larger than 4 KiB.
 
   /health:
     get:
@@ -2094,34 +2167,41 @@ components:
 
     PaymentSession:
       type: object
-      required: [session_id, status, amount, asset, network, pay_to, created_at]
+      required: [session_id, poll_token, browser_url, expires_at, status]
+      properties:
+        session_id: { type: string }
+        poll_token:
+          type: string
+          description: |
+            Secret for `GET /api/payment-status/{sessionId}`
+            (`X-Payment-Poll-Token` header). Returned only here; never
+            put it in the link you give the payer.
+        browser_url:
+          type: string
+          format: uri
+          description: Payment page to send to the person who pays.
+        expires_at:
+          type: string
+          format: date-time
+          description: 5 minutes after creation; opening the page does not extend it.
+        status:
+          type: string
+          enum: [pending]
+
+    PaymentStatus:
+      type: object
+      required: [session_id, status]
       properties:
         session_id: { type: string }
         status:
           type: string
-          enum: [pending, completed, failed, expired]
-        amount: { type: string, description: "Amount as string to avoid float precision" }
-        asset: { type: string, example: "USDC" }
-        network: { type: string, example: "base-sepolia" }
-        pay_to: { type: string, description: Wallet address to pay }
-        created_at: { type: string, format: date-time }
-        expires_at: { type: string, format: date-time }
-        capture_url: { type: string, format: uri, description: Human-facing payment URL }
-
-    PaymentStatus:
-      allOf:
-        - $ref: '#/components/schemas/PaymentSession'
-        - type: object
-          properties:
-            payer:
-              type: string
-              description: Payer wallet address, set on completion.
-            tx_hash:
-              type: string
-              description: On-chain transaction hash (when `status = completed`).
-            completed_at:
-              type: string
-              format: date-time
+          enum: [pending, completed]
+        payment_token:
+          type: string
+          description: |
+            Base64-encoded x402 payment payload, present when
+            `status = completed`. Send it as the `X-PAYMENT` header on
+            `message/send`. Not consumed by this call.
 
     # ========================================================================
     # Health

@@ -516,8 +516,20 @@
 								"start-payment-session"
 							]
 						},
-						"description": "Initiates a payment session for x402 protocol. Returns payment requirements, session ID, browser URL for payment capture, and expiration time."
-					}
+						"description": "Starts a browser payment session for x402. Returns session_id, browser_url (send this to the person who pays), expires_at (5 minutes after creation; opening the page does not extend it), status, and poll_token. Keep poll_token: it is returned only here and is required to read the session status. The test script stores it in the payment_poll_token collection variable."
+					},
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"const body = pm.response.json();",
+									"if (body.poll_token) { pm.collectionVariables.set(\"payment_poll_token\", body.poll_token); }"
+								]
+							}
+						}
+					]
 				},
 				{
 					"name": "Get Payment Status",
@@ -527,6 +539,11 @@
 							{
 								"key": "Authorization",
 								"value": "Bearer {{api_key}}"
+							},
+							{
+								"key": "X-Payment-Poll-Token",
+								"value": "{{payment_poll_token}}",
+								"description": "poll_token from Start Payment Session"
 							}
 						],
 						"url": {
@@ -554,7 +571,7 @@
 								}
 							]
 						},
-						"description": "Retrieves the status of a payment session. Used to verify payment completion. The payment token is returned but NOT consumed - it can be used for the actual API call.\n\n**Query Parameters:**\n- wait: Set to 'true' to wait for completion (up to 5 minutes)"
+						"description": "Retrieves the status of a payment session. Requires the X-Payment-Poll-Token header with the poll_token from Start Payment Session; a missing or wrong token gets 404, the same as an unknown session. When completed, payment_token is returned (base64, NOT consumed) for use as the X-PAYMENT header on message/send. The session is removed 60 seconds after the first response that includes payment_token.\n\n**Query Parameters:**\n- wait: Set to 'true' to wait for completion (up to 5 minutes)"
 					}
 				},
 				{
@@ -652,6 +669,11 @@
 		},
 		{
 			"key": "api_key",
+			"value": "",
+			"type": "string"
+		},
+		{
+			"key": "payment_poll_token",
 			"value": "",
 			"type": "string"
 		}
