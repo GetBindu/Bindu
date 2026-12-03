@@ -1052,9 +1052,10 @@ class TestStorageValueErrorMapping:
         scheduler.run_task.assert_not_called()
 
         mock_logger.warning.assert_called_once()
-        logged = mock_logger.warning.call_args.kwargs
-        assert logged["error_type"] == "ValueError"
-        assert len(logged["error"]) <= 200
+        logged = mock_logger.warning.call_args
+        assert logged.kwargs == {}  # all in the text, which every sink prints
+        assert logged.args[0].startswith("Message rejected by storage: ValueError: ")
+        assert len(logged.args[0]) <= 260
         mock_logger.opt.assert_not_called()
 
     @pytest.mark.asyncio

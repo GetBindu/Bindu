@@ -40,6 +40,8 @@ from bindu.utils.notifications import (
     WEBHOOK_BUSY_MESSAGE,
     InvalidPushConfigError,
     WebhookBusyError,
+    describe_destination,
+    shown_for_log,
 )
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
@@ -228,9 +230,9 @@ class MessageHandlers:
                 # support changed in between. The task is already stored:
                 # run it without push.
                 logger.warning(
-                    "Push notification config rejected after task submit",
-                    task_id=str(task["id"]),
-                    reason=str(exc),
+                    f"Push notification config for task {task['id']} to "
+                    f"{describe_destination(push_config)} rejected after submit: "
+                    f"{shown_for_log(str(exc))}"
                 )
 
         if payment_context is not None:
@@ -238,12 +240,18 @@ class MessageHandlers:
         await self.scheduler.run_task(scheduler_params)
         return task, context_id
 
+    @staticmethod
+    def _push_config_of(request: Mapping[str, Any]) -> Any:
+        """Return the request's push config (or an empty URL) for log text."""
+        params = request.get("params") or {}
+        configuration = params.get("configuration") or {}
+        return configuration.get("push_notification_config") or ""
+
     def _rejected_by_storage(self, request_id: Any, exc: BaseException) -> Any:
         """Log a storage ``ValueError`` briefly; return a fixed invalid-params error."""
         logger.warning(
-            "Message rejected by storage",
-            error_type=type(exc).__name__,
-            error=repr(exc)[:200],
+            f"Message rejected by storage: {type(exc).__name__}: "
+            f"{shown_for_log(str(exc))}"
         )
         return self.error_response_creator(
             SendMessageResponse,
@@ -324,7 +332,11 @@ class MessageHandlers:
                 WEBHOOK_BUSY_CODE,
             )
         except InvalidPushConfigError as exc:
-            logger.warning("Rejected push notification config", reason=str(exc))
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
             return self.error_response_creator(
                 SendMessageResponse,
                 request["id"],
@@ -391,7 +403,11 @@ class MessageHandlers:
                 WEBHOOK_BUSY_CODE,
             )
         except InvalidPushConfigError as exc:
-            logger.warning("Rejected push notification config", reason=str(exc))
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
             return self.error_response_creator(
                 SendMessageResponse,
                 request["id"],

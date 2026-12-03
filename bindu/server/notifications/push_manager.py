@@ -52,7 +52,9 @@ from ...utils.notifications import (
     NotificationDispatcher,
     NotificationService,
     WebhookBusyError,
+    describe_destination,
     is_checked_push_config,
+    shown_for_log,
 )
 
 if TYPE_CHECKING:
@@ -122,6 +124,7 @@ class PushNotificationManager:
             context["task_id"],
             context["context_id"],
             cast(Exception, exc),
+            destination=context.get("destination"),
             **context.get("extra", {}),
         )
 
@@ -157,7 +160,14 @@ class PushNotificationManager:
             )
         except InvalidPushConfigError as exc:
             # A stored config that no longer passes the checks.
-            self._log_notification_error(kind, task_id, context_id, exc, **extra)
+            self._log_notification_error(
+                kind,
+                task_id,
+                context_id,
+                exc,
+                destination=describe_destination(config),
+                **extra,
+            )
 
     async def initialize(self) -> None:
         """Initialize the push notification manager.
@@ -302,9 +312,9 @@ class PushNotificationManager:
         """
         if not self.is_push_supported():
             logger.warning(
-                "Ignoring push notification config: push notifications are "
-                "disabled for this agent",
-                task_id=str(task_id),
+                f"Ignoring push notification config for task {task_id} to "
+                f"{describe_destination(config)}: push notifications are disabled "
+                "for this agent"
             )
             return
         already_checked = is_checked_push_config(config)
@@ -377,41 +387,38 @@ class PushNotificationManager:
         task_id: UUID,
         context_id: UUID,
         exc: Exception,
+        destination: str | None = None,
         **extra_context,
     ) -> None:
         """Log notification delivery errors with appropriate level.
+
+        Everything goes into the message text (no structured arguments), so
+        every log sink prints the destination, status and reason.
 
         Args:
             error_type: Type of notification (e.g., "lifecycle", "artifact")
             task_id: Task ID
             context_id: Context ID
             exc: The exception that occurred
+            destination: ``'host:port'`` of the webhook, already quoted
             **extra_context: Additional context to log
         """
+        where = destination or "an unknown destination"
+        details = "".join(f", {k}={v!r}" for k, v in extra_context.items())
+        subject = (
+            f"{error_type.capitalize()} notification for task {task_id} "
+            f"(context {context_id}{details}) to {where}"
+        )
         if isinstance(exc, (InvalidPushConfigError, WebhookBusyError)):
             # Expected at send time (DNS failure, a config stored before the
             # current checks, a full webhook pool): one line, no traceback,
             # so local values such as the token never reach the log.
-            logger.warning(
-                f"{error_type.capitalize()} notification not sent",
-                task_id=str(task_id),
-                context_id=str(context_id),
-                reason=str(exc),
-                **extra_context,
-            )
+            logger.warning(f"{subject} not sent: {shown_for_log(str(exc))}")
         elif isinstance(exc, NotificationDeliveryError):
-            # HTTP-level delivery failure — the peer is reachable but
-            # returned 4xx/5xx. WARNING is fine here; the status code
-            # itself is the diagnostic signal and a traceback would
-            # just point back into our own retry decorator.
-            logger.warning(
-                f"{error_type.capitalize()} notification delivery failed",
-                task_id=str(task_id),
-                context_id=str(context_id),
-                status=exc.status,
-                message=str(exc),
-                **extra_context,
-            )
+            # The peer answered with an error status, or didn't answer.
+            # WARNING is fine; a traceback would only point into our code.
+            status = exc.status if exc.status is not None else "no response"
+            logger.warning(f"{subject} failed ({status}): {shown_for_log(str(exc))}")
         else:
             # Anything else — serialization bugs, SSRF rejects,
             # connection failures — is in our code, not the peer's.
@@ -420,12 +427,8 @@ class PushNotificationManager:
             # str(). The UUID-in-artifact bug hid here for weeks because
             # this branch silently produced a single opaque line.
             logger.opt(exception=exc).error(
-                f"Unexpected error delivering {error_type} notification",
-                task_id=str(task_id),
-                context_id=str(context_id),
-                error=str(exc),
-                error_type=type(exc).__name__,
-                **extra_context,
+                f"Unexpected error: {subject}: {type(exc).__name__}: "
+                f"{shown_for_log(str(exc))}"
             )
 
     def build_lifecycle_event(
@@ -662,9 +665,8 @@ class PushNotificationManager:
             )
         except InvalidPushConfigError as exc:
             logger.warning(
-                "Rejected push notification config",
-                task_id=str(task_id),
-                reason=str(exc),
+                f"Rejected push notification config for task {task_id} to "
+                f"{describe_destination(push_config)}: {shown_for_log(str(exc))}"
             )
             return self._jsonrpc_error(
                 SetTaskPushNotificationResponse,
