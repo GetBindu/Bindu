@@ -11,9 +11,7 @@
 
 Pipeline on a protected request:
 
-1. Parse the JSON-RPC body. Malformed body → 402. (Previously bare
-   ``except Exception`` let the request through; CVE-shape "fails-open
-   on body parse".)
+1. Parse the JSON-RPC body. A body that is not a JSON object → 402.
 2. Method check — only methods listed in ``app_settings.x402.protected_methods``
    demand payment.
 3. ``X-PAYMENT`` header decoded and parsed via the SDK's
@@ -38,6 +36,7 @@ SDK's verify path.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -60,10 +59,66 @@ logger = get_logger("bindu.server.middleware.x402")
 PROTECTED_PATH = "/"  # A2A protocol endpoint
 PROTECTED_METHOD = "POST"
 
+# JSON-RPC methods that create and run a task. Only these reach the worker,
+# which is where a verified payment is settled, so only these can be charged.
+TASK_CREATING_METHODS = frozenset({"message/send", "message/stream"})
+
 # Buffer added on top of `max_timeout_seconds` when we set the nonce TTL.
 # Keeps the dedupe key alive a bit past the EIP-3009 validBefore window so
 # that clock skew or a slow settlement doesn't free the slot prematurely.
 NONCE_TTL_BUFFER_SECONDS = 60
+
+
+def check_protected_methods(
+    protected_methods: list[str], method_handlers: Mapping[str, str]
+) -> None:
+    """Fail fast on a ``protected_methods`` value that cannot work as written.
+
+    Raises ``ValueError`` for a name that is not a JSON-RPC method this agent
+    serves (names are exact: case and spaces count), and for a method that
+    does not run a task. A payment taken for such a method would be verified,
+    its authorization used up, and never settled.
+
+    Logs a warning for each task-creating method left out of the list, since
+    it then runs without payment. That is allowed, for example to make
+    ``message/stream`` free on purpose, but it should never happen by accident.
+    """
+    unknown = [m for m in protected_methods if m not in method_handlers]
+    if unknown:
+        raise ValueError(
+            f"X402__PROTECTED_METHODS lists unknown JSON-RPC method(s) {unknown!r}. "
+            f"Names must match exactly; known methods: {sorted(method_handlers)}"
+        )
+
+    not_chargeable = [m for m in protected_methods if m not in TASK_CREATING_METHODS]
+    if not_chargeable:
+        raise ValueError(
+            f"X402__PROTECTED_METHODS lists {not_chargeable!r}, which do not run a "
+            f"task, so a payment for them would never be settled. Only "
+            f"{sorted(TASK_CREATING_METHODS)} can be charged."
+        )
+
+    for method in sorted(TASK_CREATING_METHODS):
+        if method in method_handlers and method not in protected_methods:
+            logger.warning(
+                "x402: payment is enabled, but {} is not in X402__PROTECTED_METHODS, "
+                "so it runs tasks without payment.",
+                method,
+            )
+
+
+def _route_path(request: Request) -> str:
+    """Return the request path relative to where this app is mounted.
+
+    Under ``Mount("/agent", ...)`` or ``--root-path /agent`` the full path is
+    ``/agent/`` while the A2A route is ``/``. Comparing the full path to ``/``
+    would skip the payment check for a mounted app.
+    """
+    path: str = request.scope["path"]
+    root_path: str = request.scope.get("root_path", "")
+    if root_path and path.startswith(root_path):
+        path = path[len(root_path) :]
+    return path or "/"
 
 
 class X402Middleware(BaseHTTPMiddleware):
@@ -86,25 +141,34 @@ class X402Middleware(BaseHTTPMiddleware):
         self._payment_requirements = payment_requirements
         self._nonce_store = nonce_store
         self.protected_path = PROTECTED_PATH
+        if x402_ext:
+            check_protected_methods(
+                app_settings.x402.protected_methods,
+                app_settings.agent.method_handlers,
+            )
 
     async def dispatch(self, request: Request, call_next) -> Response:
         """Enforce x402 payment on protected methods; pass everything else through."""
         if (
             not self.x402_ext
-            or request.url.path != self.protected_path
+            or _route_path(request) != self.protected_path
             or request.method != PROTECTED_METHOD
         ):
             return await call_next(request)
 
-        # 1. Parse body. We narrow the exception class — a bare
-        # `except Exception` here lets non-payment errors silently bypass
-        # the payment check. JSON-decode failure must be a 402, not an
-        # implicit allow.
+        # 1. Parse body. A body we cannot read as a JSON-RPC object is
+        # refused here, never passed through unchecked.
         body = await request.body()
         try:
             request_data = json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            logger.info("x402: rejecting request with unparseable body: %s", e)
+            logger.info("x402: rejecting request with unparseable body: {}", e)
+            return self._create_402_response("Malformed JSON-RPC body")
+        if not isinstance(request_data, dict):
+            logger.info(
+                "x402: rejecting request whose body is a JSON {}, not an object",
+                type(request_data).__name__,
+            )
             return self._create_402_response("Malformed JSON-RPC body")
 
         method = request_data.get("method", "")
@@ -116,7 +180,7 @@ class X402Middleware(BaseHTTPMiddleware):
         request = Request(request.scope, receive)
 
         if method not in app_settings.x402.protected_methods:
-            logger.debug("x402: method %r does not require payment", method)
+            logger.debug("x402: method {!r} does not require payment", method)
             return await call_next(request)
 
         # 2. X-PAYMENT header presence.
@@ -132,7 +196,7 @@ class X402Middleware(BaseHTTPMiddleware):
             decoded = safe_base64_decode(payment_header)
             payload = parse_payment_payload(decoded.encode("utf-8"))
         except (ValueError, TypeError) as e:
-            logger.warning("x402: invalid X-PAYMENT payload: %s", e)
+            logger.warning("x402: invalid X-PAYMENT payload: {}", e)
             return self._create_402_response(f"Invalid X-PAYMENT header: {e}")
 
         if not isinstance(payload, PaymentPayload):
@@ -174,7 +238,7 @@ class X402Middleware(BaseHTTPMiddleware):
 
         if not claimed:
             logger.warning(
-                "x402: replay detected — nonce already used (network=%s, asset=%s, nonce=%s)",
+                "x402: replay detected — nonce already used (network={}, asset={}, nonce={})",
                 payload.get_network(),
                 requirement.asset,
                 nonce,
@@ -193,7 +257,7 @@ class X402Middleware(BaseHTTPMiddleware):
 
         if not result.is_valid:
             logger.warning(
-                "x402: payment rejected by facilitator: %s (payer=%s)",
+                "x402: payment rejected by facilitator: {} (payer={})",
                 result.invalid_reason,
                 result.payer,
             )
@@ -202,7 +266,7 @@ class X402Middleware(BaseHTTPMiddleware):
             )
 
         logger.info(
-            "x402: payment verified (payer=%s, network=%s, asset=%s)",
+            "x402: payment verified (payer={}, network={}, asset={})",
             result.payer,
             payload.get_network(),
             requirement.asset,

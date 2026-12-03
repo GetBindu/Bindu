@@ -27,8 +27,17 @@ from starlette.testclient import TestClient
 from x402 import PaymentPayload, PaymentRequirements
 from x402.schemas.responses import VerifyResponse
 
+from bindu.server.middleware.x402 import x402_middleware as x402_module
 from bindu.server.middleware.x402.nonce_store import InMemoryNonceStore
-from bindu.server.middleware.x402.x402_middleware import X402Middleware
+from bindu.server.middleware.x402.x402_middleware import (
+    X402Middleware,
+    check_protected_methods,
+)
+from bindu.settings import AgentSettings, X402Settings
+
+# The value shipped in X402Settings, unaffected by the developer's env or .env.
+SHIPPED_PROTECTED_METHODS = list(X402Settings.model_fields["protected_methods"].default)
+METHOD_HANDLERS = AgentSettings.model_fields["method_handlers"].default
 
 
 REQUIREMENT = PaymentRequirements(
@@ -90,8 +99,11 @@ def _build_app(
     # Patch app_settings.x402.protected_methods just for the dispatch check.
     from bindu.settings import app_settings
 
+    # ``None`` means the shipped default, whatever the environment says.
     original = app_settings.x402.protected_methods
-    app_settings.x402.protected_methods = protected_methods or ["message/send"]
+    app_settings.x402.protected_methods = (
+        SHIPPED_PROTECTED_METHODS if protected_methods is None else protected_methods
+    )
 
     store = nonce_store or InMemoryNonceStore()
 
@@ -116,11 +128,12 @@ def _build_app(
 
 @pytest.fixture
 def _restore_protected_methods():
-    yield
     # safety net in case a test forgets to restore
     from bindu.settings import app_settings  # noqa: WPS433
 
-    app_settings.x402.protected_methods = ["message/send"]
+    original = list(app_settings.x402.protected_methods)
+    yield
+    app_settings.x402.protected_methods = original
 
 
 class TestBodyParseFailure:
@@ -299,5 +312,369 @@ class TestNoncelessPayload:
             )
             assert r.status_code == 402
             assert "nonce" in r.json()["error"].lower()
+        finally:
+            restore()
+
+
+class TestStreamIsProtectedByDefault:
+    """``message/stream`` runs the same task as ``message/send`` and returns
+    its output over SSE, so the shipped defaults charge for both."""
+
+    def test_default_protected_methods_include_stream(self, monkeypatch):
+        monkeypatch.delenv("X402__PROTECTED_METHODS", raising=False)
+        no_env_file: dict = {"_env_file": None}  # ignore the developer's .env
+        defaults = X402Settings(**no_env_file).protected_methods
+
+        assert "message/stream" in defaults
+        assert "message/send" in defaults
+
+    def test_every_task_creating_method_is_protected_by_default(self):
+        # Every JSON-RPC method routed to a task-creating handler is charged,
+        # including any alias added later.
+        task_creating = {
+            method
+            for method, handler in METHOD_HANDLERS.items()
+            if handler in {"send_message", "stream_message"}
+        }
+        assert task_creating == set(x402_module.TASK_CREATING_METHODS)
+        assert task_creating <= set(SHIPPED_PROTECTED_METHODS)
+
+    def test_stream_without_payment_returns_402(self, _restore_protected_methods):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=None,  # shipped defaults
+        )
+        try:
+            r = TestClient(app).post(
+                "/", json={"jsonrpc": "2.0", "method": "message/stream"}
+            )
+            assert r.status_code == 402
+            assert "X-PAYMENT" in r.json()["error"]
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+    def test_stream_with_valid_payment_reaches_agent(self, _restore_protected_methods):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=None,
+        )
+        try:
+            r = TestClient(app).post(
+                "/",
+                json={"jsonrpc": "2.0", "method": "message/stream"},
+                headers={"X-PAYMENT": _payment_header(_payload())},
+            )
+            assert r.status_code == 200
+            server.verify_payment.assert_awaited_once()
+        finally:
+            restore()
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("message/send", "message/stream"), ("message/stream", "message/send")],
+    )
+    def test_payment_replayed_across_send_and_stream_is_rejected(
+        self, _restore_protected_methods, first, second
+    ):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=None,
+        )
+        try:
+            client = TestClient(app)
+            header = {"X-PAYMENT": _payment_header(_payload())}
+            r1 = client.post(
+                "/", json={"jsonrpc": "2.0", "method": first}, headers=header
+            )
+            r2 = client.post(
+                "/", json={"jsonrpc": "2.0", "method": second}, headers=header
+            )
+            assert r1.status_code == 200
+            assert r2.status_code == 402
+            assert "replay" in r2.json()["error"].lower()
+            assert server.verify_payment.await_count == 1
+        finally:
+            restore()
+
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "tasks/get",
+            "tasks/list",
+            "tasks/cancel",
+            "contexts/list",
+            "tasks/pushNotificationConfig/get",
+        ],
+    )
+    def test_read_and_control_methods_are_not_charged(
+        self, _restore_protected_methods, method
+    ):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=None,
+        )
+        try:
+            r = TestClient(app).post("/", json={"jsonrpc": "2.0", "method": method})
+            assert r.status_code == 200
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+
+class TestProtectedMethodsEnvOverride:
+    """Operators who want free streaming opt out explicitly."""
+
+    def test_env_override_parses(self, monkeypatch):
+        monkeypatch.setenv("X402__PROTECTED_METHODS", '["message/send"]')
+        assert X402Settings().protected_methods == ["message/send"]
+
+    def test_env_override_makes_stream_free(
+        self, monkeypatch, _restore_protected_methods
+    ):
+        monkeypatch.setenv("X402__PROTECTED_METHODS", '["message/send"]')
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=X402Settings().protected_methods,
+        )
+        try:
+            client = TestClient(app)
+            stream = client.post(
+                "/", json={"jsonrpc": "2.0", "method": "message/stream"}
+            )
+            send = client.post("/", json={"jsonrpc": "2.0", "method": "message/send"})
+            assert stream.status_code == 200
+            assert send.status_code == 402
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+
+class _LogCapture:
+    """Collect formatted loguru messages from the middleware's logger."""
+
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def __enter__(self) -> "_LogCapture":
+        from loguru import logger
+
+        self._id = logger.add(
+            lambda m: self.messages.append(m.record["message"]),
+            level="DEBUG",
+            filter=lambda r: r["name"].startswith("bindu.server.middleware.x402"),
+        )
+        return self
+
+    def __exit__(self, *exc) -> None:
+        from loguru import logger
+
+        logger.remove(self._id)
+
+
+class TestProtectedMethodsValidation:
+    """A ``protected_methods`` value that cannot work as written is refused
+    when the middleware starts, instead of silently leaving tasks unpaid."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            ["Message/Send"],
+            [" message/stream "],
+            ["message/send", "message/Stream"],
+            ["message/sned"],
+        ],
+    )
+    def test_unknown_method_names_are_rejected(self, value):
+        with pytest.raises(ValueError, match="unknown JSON-RPC method"):
+            check_protected_methods(value, METHOD_HANDLERS)
+
+    @pytest.mark.parametrize(
+        "method", ["tasks/get", "tasks/list", "tasks/cancel", "contexts/list"]
+    )
+    def test_methods_that_run_no_task_are_rejected(self, method):
+        with pytest.raises(ValueError, match="never be settled"):
+            check_protected_methods(["message/send", method], METHOD_HANDLERS)
+
+    def test_shipped_default_is_valid_and_quiet(self):
+        with _LogCapture() as logs:
+            check_protected_methods(SHIPPED_PROTECTED_METHODS, METHOD_HANDLERS)
+        assert logs.messages == []
+
+    def test_free_streaming_override_is_allowed_with_a_warning(self):
+        with _LogCapture() as logs:
+            check_protected_methods(["message/send"], METHOD_HANDLERS)
+        assert len(logs.messages) == 1
+        assert "message/stream" in logs.messages[0]
+        assert "without payment" in logs.messages[0]
+
+    def test_empty_list_warns_for_every_task_creating_method(self):
+        with _LogCapture() as logs:
+            check_protected_methods([], METHOD_HANDLERS)
+        joined = "\n".join(logs.messages)
+        assert len(logs.messages) == 2
+        assert "message/send" in joined and "message/stream" in joined
+
+    def test_middleware_refuses_to_start_with_a_bad_value(
+        self, _restore_protected_methods
+    ):
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=["Message/Send"],
+        )
+        try:
+            with pytest.raises(ValueError, match="unknown JSON-RPC method"):
+                # The middleware stack is built on the first ASGI call
+                # (lifespan startup in production).
+                with TestClient(app):
+                    pass
+        finally:
+            restore()
+
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            ('["Message/Send"]', "unknown JSON-RPC method"),
+            ('[" message/stream "]', "unknown JSON-RPC method"),
+            ('["message/send", "tasks/get"]', "never be settled"),
+        ],
+    )
+    def test_bad_env_value_is_rejected_when_settings_load(
+        self, monkeypatch, value, match
+    ):
+        from pydantic import ValidationError
+
+        monkeypatch.setenv("X402__PROTECTED_METHODS", value)
+        with pytest.raises(ValidationError, match=match):
+            X402Settings()
+
+    @pytest.mark.parametrize(
+        "value", ['["message/send", "message/stream"]', '["message/send"]', "[]"]
+    )
+    def test_valid_env_values_load(self, monkeypatch, value):
+        import json
+
+        monkeypatch.setenv("X402__PROTECTED_METHODS", value)
+        assert X402Settings().protected_methods == json.loads(value)
+
+
+class TestMountedApp:
+    """The paywall applies wherever the agent app is mounted."""
+
+    @pytest.mark.parametrize("method", ["message/send", "message/stream"])
+    def test_mounted_app_still_requires_payment(
+        self, _restore_protected_methods, method
+    ):
+        from starlette.routing import Mount
+
+        inner, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        outer = Starlette(routes=[Mount("/agent", app=inner)])
+        try:
+            client = TestClient(outer)
+            unpaid = client.post("/agent/", json={"jsonrpc": "2.0", "method": method})
+            assert unpaid.status_code == 402
+            server.verify_payment.assert_not_awaited()
+
+            paid = client.post(
+                "/agent/",
+                json={"jsonrpc": "2.0", "method": method},
+                headers={"X-PAYMENT": _payment_header(_payload())},
+            )
+            assert paid.status_code == 200
+            server.verify_payment.assert_awaited_once()
+        finally:
+            restore()
+
+    @pytest.mark.asyncio
+    async def test_root_path_still_requires_payment(self, _restore_protected_methods):
+        # As served by ``uvicorn --root-path /agent``: the scope path keeps
+        # the prefix and root_path names it.
+        import httpx
+
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            transport = httpx.ASGITransport(app=app, root_path="/agent")
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://agent"
+            ) as client:
+                r = await client.post(
+                    "/agent/", json={"jsonrpc": "2.0", "method": "message/send"}
+                )
+            assert r.status_code == 402
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+    def test_other_paths_are_not_checked(self, _restore_protected_methods):
+        async def other(request: Request) -> JSONResponse:
+            return JSONResponse({"other": True})
+
+        from starlette.routing import Mount
+
+        inner, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        inner.router.routes.append(Route("/health", other, methods=["POST"]))
+        outer = Starlette(routes=[Mount("/agent", app=inner)])
+        try:
+            r = TestClient(outer).post(
+                "/agent/health", json={"jsonrpc": "2.0", "method": "message/send"}
+            )
+            assert r.status_code == 200
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+
+class TestNonObjectBody:
+    @pytest.mark.parametrize(
+        "raw", [b"[]", b'[{"method": "message/send"}]', b'"x"', b"null", b"42"]
+    )
+    def test_json_that_is_not_an_object_returns_402(
+        self, _restore_protected_methods, raw
+    ):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            r = TestClient(app, raise_server_exceptions=False).post(
+                "/", content=raw, headers={"Content-Type": "application/json"}
+            )
+            assert r.status_code == 402
+            assert "Malformed" in r.json()["error"]
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+
+class TestLogFormatting:
+    def test_log_arguments_are_interpolated(self, _restore_protected_methods):
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+        )
+        try:
+            client = TestClient(app)
+            header = {"X-PAYMENT": _payment_header(_payload("0x" + "cd" * 32))}
+            with _LogCapture() as logs:
+                client.post(
+                    "/",
+                    json={"jsonrpc": "2.0", "method": "message/send"},
+                    headers=header,
+                )
+                client.post(
+                    "/",
+                    json={"jsonrpc": "2.0", "method": "message/send"},
+                    headers=header,
+                )
+                client.post("/", json={"jsonrpc": "2.0", "method": "tasks/get"})
+            joined = "\n".join(logs.messages)
+            assert "payer=0xbeef" in joined
+            assert "0x" + "cd" * 32 in joined  # replay line names the nonce
+            assert "'tasks/get'" in joined
+            assert "%s" not in joined and "%r" not in joined
         finally:
             restore()
