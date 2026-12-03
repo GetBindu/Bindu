@@ -31,18 +31,31 @@ const binduGrpc = protoDescriptor.bindu.grpc;
 
 /** Retry policy for RegisterAgent when the core is busy. */
 export interface RegisterRetryOptions {
-  /** Total attempts, including the first (default 4). */
+  /** Maximum attempts, including the first (default: no limit, budget only). */
   attempts?: number;
   /** Delay before the first retry in ms; doubles each time (default 500). */
   baseDelayMs?: number;
+  /** Longest single delay in ms (default 5000). */
+  maxDelayMs?: number;
+  /** Stop retrying once this much time has passed, in ms (default 30000). */
+  budgetMs?: number;
 }
+
+/** Defaults: retry a busy core for about 30 s in total. */
+export const DEFAULT_REGISTER_RETRY: Required<Omit<RegisterRetryOptions, "attempts">> = {
+  baseDelayMs: 500,
+  maxDelayMs: 5000,
+  budgetMs: 30000,
+};
 
 /**
  * Register an agent with the Bindu core via gRPC.
  *
  * A core that is busy with other registrations answers RESOURCE_EXHAUSTED;
- * this retries that (and only that) with exponential backoff and jitter
- * (by default 4 attempts over about 3.5 s) before giving up.
+ * this retries that (and only that) with exponential backoff (0.5 s
+ * doubling, at most 5 s, ±25 % jitter) for up to about 30 s before giving
+ * up. Anyone who can call the core can keep it busy, so a short budget
+ * would let them stop agents from starting.
  *
  * @param coreAddress - Bindu core gRPC address (e.g., "127.0.0.1:3774").
  * @param configJson - Agent config as JSON string.
@@ -60,16 +73,28 @@ export async function registerAgent(
   token?: string,
   retry: RegisterRetryOptions = {}
 ): Promise<RegistrationResult> {
-  const attempts = Math.max(1, retry.attempts ?? 4);
-  const baseDelayMs = retry.baseDelayMs ?? 500;
+  const attempts = retry.attempts ?? Number.POSITIVE_INFINITY;
+  const baseDelayMs = retry.baseDelayMs ?? DEFAULT_REGISTER_RETRY.baseDelayMs;
+  const maxDelayMs = retry.maxDelayMs ?? DEFAULT_REGISTER_RETRY.maxDelayMs;
+  const budgetMs = retry.budgetMs ?? DEFAULT_REGISTER_RETRY.budgetMs;
+  const started = Date.now();
   for (let attempt = 1; ; attempt++) {
     try {
       return await registerOnce(coreAddress, configJson, skills, callbackAddress, token);
     } catch (err: any) {
-      if (err?.code !== grpc.status.RESOURCE_EXHAUSTED || attempt >= attempts) {
+      if (err?.code !== grpc.status.RESOURCE_EXHAUSTED) {
         throw err;
       }
-      const delay = baseDelayMs * 2 ** (attempt - 1) * (0.75 + Math.random() / 2);
+      const delay =
+        Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1)) *
+        (0.75 + Math.random() / 2);
+      const elapsed = Date.now() - started;
+      if (attempt >= attempts || elapsed + delay > budgetMs) {
+        err.message =
+          `${err.message} (the core stayed busy registering other agents for ` +
+          `${Math.round(elapsed / 1000)} s over ${attempt} attempts; try again later)`;
+        throw err;
+      }
       console.log(
         `  Bindu core is busy registering other agents; retrying in ${Math.round(delay)} ms...`
       );

@@ -23,7 +23,12 @@ const {
   isLoopbackAddress,
   planCoreConnection,
 } = require("../dist/core-launcher");
-const { registerAgent, sendHeartbeat, unregisterAgent } = require("../dist/client");
+const {
+  registerAgent,
+  sendHeartbeat,
+  unregisterAgent,
+  DEFAULT_REGISTER_RETRY,
+} = require("../dist/client");
 
 const PROTO_PATH = path.resolve(__dirname, "..", "proto", "agent_handler.proto");
 const binduGrpc = grpc.loadPackageDefinition(
@@ -395,6 +400,33 @@ test("registerAgent retries RESOURCE_EXHAUSTED with backoff", async () => {
     });
     assert.equal(result.agentId, "id-1");
     assert.equal(core.calls(), 3);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("by default registerAgent keeps retrying a busy core for about 30 s", () => {
+  assert.equal(DEFAULT_REGISTER_RETRY.budgetMs, 30000);
+  assert.ok(DEFAULT_REGISTER_RETRY.maxDelayMs <= 5000);
+  // 0.5, 1, 2, 4, 5, 5, ... s: about 9 attempts fit in the budget.
+});
+
+test("registerAgent stops when its time budget is spent", async () => {
+  const core = await startBusyCore(1000);
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      registerAgent(core.address, "{}", [], "localhost:1", "t", {
+        baseDelayMs: 20,
+        maxDelayMs: 40,
+        budgetMs: 400,
+      }),
+      (err) =>
+        err.code === grpc.status.RESOURCE_EXHAUSTED && /stayed busy/.test(err.message)
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 300 && elapsed < 2000, `elapsed ${elapsed} ms`);
+    assert.ok(core.calls() > 5, `only ${core.calls()} attempts`);
   } finally {
     core.server.forceShutdown();
   }
