@@ -10,8 +10,9 @@ import socket
 import ssl
 import threading
 import time
-from dataclasses import dataclass
-from typing import Any
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, cast
 from urllib.parse import urlparse
 
 from bindu.common.protocol.types import PushNotificationConfig
@@ -237,6 +238,107 @@ def _shutdown_socket(holder: list[socket.socket], fired: threading.Event) -> Non
         pass
 
 
+class WebhookBusyError(RuntimeError):
+    """Raised when the webhook worker pool has no free slot.
+
+    New work is refused immediately instead of queueing behind slow lookups
+    or deliveries.
+    """
+
+
+# Generic text for clients when the pool is full.
+WEBHOOK_BUSY_MESSAGE = (
+    "Push notifications are busy right now; retry later or omit "
+    "push_notification_config."
+)
+
+
+def _getaddrinfo(hostname: str) -> list[Any]:
+    """Resolve *hostname*; a module-level call so tests can patch the resolver."""
+    return socket.getaddrinfo(hostname, None)
+
+
+class _WebhookWorkers:
+    """Dedicated threads for webhook DNS lookups and deliveries.
+
+    Keeps slow webhook work off the event loop's default executor, which the
+    rest of the server uses (for example, signature checks run through
+    ``asyncio.to_thread``).
+
+    Lookups and deliveries each have a fixed number of slots, and the pool
+    has exactly one thread per slot, so accepted work never queues. A slot is
+    held until its thread really finishes, even if the caller stopped waiting
+    (a timed-out lookup keeps running inside the OS resolver). When every slot
+    of a kind is taken, new work of that kind fails at once with
+    ``WebhookBusyError``.
+    """
+
+    def __init__(self, max_lookups: int = 4, max_deliveries: int = 4):
+        """Create a pool with the given number of lookup and delivery slots."""
+        self._limits = {"lookup": max_lookups, "delivery": max_deliveries}
+        self._in_flight = {"lookup": 0, "delivery": 0}
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+
+    def in_flight(self) -> int:
+        """Return how many lookups and deliveries hold a slot right now."""
+        with self._lock:
+            return sum(self._in_flight.values())
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=sum(self._limits.values()),
+                    thread_name_prefix="bindu-webhook",
+                )
+            return self._executor
+
+    def _run(self, kind: str, fn: Any, *args: Any) -> asyncio.Future[Any]:
+        with self._lock:
+            if self._in_flight[kind] >= self._limits[kind]:
+                raise WebhookBusyError(f"All webhook {kind} slots are in use.")
+            self._in_flight[kind] += 1
+
+        def release(_future: Future[Any] | None = None) -> None:
+            with self._lock:
+                self._in_flight[kind] -= 1
+
+        try:
+            future = self._get_executor().submit(fn, *args)
+        except BaseException:
+            release()
+            raise
+        future.add_done_callback(release)
+        return asyncio.wrap_future(future)
+
+    def lookup(self, hostname: str) -> asyncio.Future[Any]:
+        """Resolve *hostname* on a lookup slot."""
+        return self._run("lookup", _getaddrinfo, hostname)
+
+    def deliver(self, fn: Any, *args: Any) -> asyncio.Future[Any]:
+        """Run the blocking delivery *fn* on a delivery slot."""
+        return self._run("delivery", fn, *args)
+
+
+# One pool per process, shared by every NotificationService.
+_DEFAULT_WORKERS = _WebhookWorkers()
+
+
+class _ValidatedPushConfig(dict):
+    """A sanitized push config that ``resolve_config`` has just accepted.
+
+    Only ``NotificationService.check_push_config`` creates these; configs
+    parsed from requests are plain dicts. Registration can skip its own lookup
+    for this type. Every send still resolves and checks again.
+    """
+
+
+def is_checked_push_config(config: PushNotificationConfig) -> bool:
+    """Return True if *config* came from ``check_push_config``."""
+    return isinstance(config, _ValidatedPushConfig)
+
+
 class NotificationDeliveryError(Exception):
     """Raised when a push notification cannot be delivered."""
 
@@ -271,6 +373,9 @@ class NotificationService:
     resolve_timeout: float = 5.0
     delivery_deadline: float = 10.0
     max_error_body_bytes: int = 4096
+    workers: _WebhookWorkers = field(
+        default_factory=lambda: _DEFAULT_WORKERS, repr=False
+    )
 
     # --- Metrics ---
     total_sent: int = 0
@@ -332,8 +437,8 @@ class NotificationService:
     async def resolve_config(self, config: PushNotificationConfig) -> str:
         """Validate *config* and resolve its hostname off the event loop.
 
-        Applies the same rules as ``validate_config``, but the lookup runs in
-        the loop's executor and is bounded by ``resolve_timeout``.
+        Applies the same rules as ``validate_config``, but the lookup runs on
+        the dedicated webhook pool and is bounded by ``resolve_timeout``.
 
         Returns:
             The resolved IP address to connect to.
@@ -341,12 +446,12 @@ class NotificationService:
         Raises:
             InvalidPushConfigError: If the config is not an accepted webhook,
                 or the lookup fails or times out.
+            WebhookBusyError: If every lookup slot is in use.
         """
         hostname = _check_config(config)
-        loop = asyncio.get_running_loop()
         try:
             results = await asyncio.wait_for(
-                loop.getaddrinfo(hostname, None), self.resolve_timeout
+                self.workers.lookup(hostname), self.resolve_timeout
             )
         except TimeoutError as exc:
             raise InvalidPushConfigError(
@@ -359,6 +464,21 @@ class NotificationService:
             ) from exc
         return _select_address(results)
 
+    async def check_push_config(
+        self, config: PushNotificationConfig
+    ) -> PushNotificationConfig:
+        """Resolve and check *config*; return it marked as already checked.
+
+        Registration accepts the returned object without a second lookup. The
+        resolved address isn't kept: every send resolves and checks again.
+
+        Raises:
+            InvalidPushConfigError: If the config is not an accepted webhook.
+            WebhookBusyError: If every lookup slot is in use.
+        """
+        await self.resolve_config(config)
+        return cast(PushNotificationConfig, _ValidatedPushConfig(config))
+
     async def _deliver(
         self,
         url: str,
@@ -368,14 +488,19 @@ class NotificationService:
         event: dict[str, Any],
         deadline: float,
     ) -> None:
-        """Make the single delivery attempt in a worker thread."""
+        """Make the single delivery attempt on the webhook pool."""
         # --- Metrics: count total attempts to send ---
         self.total_sent += 1
 
         try:
-            status = await asyncio.to_thread(
-                self._post_once, url, resolved_ip, headers, payload, deadline
-            )
+            try:
+                status = await self.workers.deliver(
+                    self._post_once, url, resolved_ip, headers, payload, deadline
+                )
+            except WebhookBusyError as exc:
+                raise NotificationDeliveryError(
+                    None, "All webhook delivery slots are in use"
+                ) from exc
             logger.debug(
                 "Delivered push notification",
                 event_id=event.get("event_id"),

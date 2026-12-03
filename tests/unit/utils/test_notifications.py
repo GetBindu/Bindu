@@ -1,5 +1,6 @@
 """Minimal tests for notification service."""
 
+import asyncio
 import contextlib
 import http.server
 import ipaddress
@@ -8,6 +9,7 @@ import socketserver
 import ssl
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import patch
@@ -19,8 +21,11 @@ from bindu.utils.notifications import (
     InvalidPushConfigError,
     NotificationDeliveryError,
     NotificationService,
+    WebhookBusyError,
     _embedded_ipv4,
     _is_cloud_metadata_address,
+    _WebhookWorkers,
+    is_checked_push_config,
 )
 
 _LOOPBACK = {"127.0.0.1", "::1"}
@@ -727,6 +732,124 @@ class TestNotificationService:
             elapsed = time.monotonic() - started
 
         assert elapsed < 1.6
+
+
+class TestWebhookWorkerPool:
+    """Webhook lookups and deliveries run on their own capped pool."""
+
+    CONFIG = cast(
+        PushNotificationConfig, {"id": uuid4(), "url": "http://slow.example/"}
+    )
+    ANSWER = [(socket.AF_INET, 0, 0, "", ("93.184.216.34", 0))]
+
+    @staticmethod
+    async def _wait_idle(workers, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while workers.in_flight() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert workers.in_flight() == 0
+
+    @pytest.mark.asyncio
+    async def test_slow_lookups_do_not_delay_unrelated_to_thread_work(self):
+        """20 hanging lookups leave asyncio.to_thread jobs running promptly.
+
+        The loop's default executor is shrunk to 2 threads, so if webhook
+        lookups used it, the unrelated job would wait for a lookup to finish.
+        """
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+        workers = _WebhookWorkers(max_lookups=4, max_deliveries=4)
+        service = NotificationService(resolve_timeout=0.2, workers=workers)
+        release = threading.Event()
+
+        def hanging_getaddrinfo(*args, **kwargs):
+            release.wait(5)
+            return self.ANSWER
+
+        try:
+            with patch("socket.getaddrinfo", side_effect=hanging_getaddrinfo):
+                started = time.monotonic()
+                results = await asyncio.gather(
+                    *(service.resolve_config(self.CONFIG) for _ in range(20)),
+                    return_exceptions=True,
+                )
+                gather_elapsed = time.monotonic() - started
+
+                started = time.monotonic()
+                await asyncio.to_thread(lambda: None)
+                unrelated_elapsed = time.monotonic() - started
+
+                # Four lookups took a slot and timed out; the other 16 were
+                # refused at once rather than queued.
+                busy = [r for r in results if isinstance(r, WebhookBusyError)]
+                timed_out = [
+                    r for r in results if isinstance(r, InvalidPushConfigError)
+                ]
+                assert (len(busy), len(timed_out)) == (16, 4)
+                assert gather_elapsed < 1.0
+                assert unrelated_elapsed < 0.2
+
+                # Timed-out lookups still hold their slots until the resolver
+                # returns, so new work is refused immediately.
+                started = time.monotonic()
+                with pytest.raises(WebhookBusyError):
+                    await service.resolve_config(self.CONFIG)
+                assert time.monotonic() - started < 0.05
+
+                release.set()
+                await self._wait_idle(workers)
+                assert await service.resolve_config(self.CONFIG) == "93.184.216.34"
+        finally:
+            release.set()
+            await self._wait_idle(workers)
+
+    @pytest.mark.asyncio
+    async def test_full_delivery_slots_fail_fast(self):
+        """With every delivery slot busy, a send fails at once, not later."""
+        workers = _WebhookWorkers(max_lookups=4, max_deliveries=1)
+        service = NotificationService(workers=workers)
+        release = threading.Event()
+
+        def hanging_post(*args, **kwargs):
+            release.wait(5)
+            return 204
+
+        try:
+            with (
+                patch("socket.getaddrinfo", return_value=self.ANSWER),
+                patch.object(service, "_post_once", side_effect=hanging_post),
+            ):
+                first = asyncio.create_task(
+                    service.send_event(self.CONFIG, {"kind": "status-update"})
+                )
+                while workers.in_flight() == 0:
+                    await asyncio.sleep(0.01)
+
+                started = time.monotonic()
+                with pytest.raises(NotificationDeliveryError, match="slots"):
+                    await service.send_event(self.CONFIG, {"kind": "status-update"})
+                assert time.monotonic() - started < 0.1
+
+                release.set()
+                await first
+        finally:
+            release.set()
+            await self._wait_idle(workers)
+
+    def test_default_pool_is_shared_and_not_the_loop_executor(self):
+        """Every service uses the one module-level pool unless given another."""
+        assert NotificationService().workers is NotificationService().workers
+        assert isinstance(NotificationService().workers, _WebhookWorkers)
+
+    @pytest.mark.asyncio
+    async def test_check_push_config_marks_result(self):
+        """check_push_config returns a copy that registration can trust."""
+        service = NotificationService(workers=_WebhookWorkers())
+        with patch("socket.getaddrinfo", return_value=self.ANSWER):
+            checked = await service.check_push_config(self.CONFIG)
+        assert is_checked_push_config(checked)
+        assert not is_checked_push_config(self.CONFIG)
+        assert dict(checked) == dict(self.CONFIG)
 
 
 # Port band reserved for this test module's loopback listeners.
