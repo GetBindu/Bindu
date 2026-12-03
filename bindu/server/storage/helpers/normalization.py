@@ -65,6 +65,23 @@ def normalize_message_uuids(
     return message
 
 
+def check_reference_count(message: Message) -> None:
+    """Refuse a message that lists too many ``reference_task_ids``.
+
+    Counts the raw list, so call it before parsing any id: an over-long list
+    is refused without converting its entries, whatever they contain.
+
+    Raises:
+        ReferenceLimitError: If more than ``MAX_REFERENCE_TASK_IDS`` ids are
+            listed (counted before de-duplication).
+    """
+    ref_ids = message.get("reference_task_ids")
+    if ref_ids and len(ref_ids) > MAX_REFERENCE_TASK_IDS:
+        raise ReferenceLimitError(
+            f"reference_task_ids may list at most {MAX_REFERENCE_TASK_IDS} tasks."
+        )
+
+
 def limit_reference_task_ids(message: Message) -> Message:
     """Cap and de-duplicate ``reference_task_ids`` in place (order kept).
 
@@ -74,12 +91,9 @@ def limit_reference_task_ids(message: Message) -> Message:
         ReferenceLimitError: If more than ``MAX_REFERENCE_TASK_IDS`` ids are
             listed (counted before de-duplication).
     """
+    check_reference_count(message)
     ref_ids = message.get("reference_task_ids")
     if not ref_ids:
         return message
-    if len(ref_ids) > MAX_REFERENCE_TASK_IDS:
-        raise ReferenceLimitError(
-            f"reference_task_ids may list at most {MAX_REFERENCE_TASK_IDS} tasks."
-        )
     message["reference_task_ids"] = list(dict.fromkeys(ref_ids))
     return message

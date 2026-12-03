@@ -313,6 +313,21 @@ class TestSubmitTaskReferences:
         assert id_lists == [[ref, unknown]]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["not-a-uuid", 12345])
+    async def test_over_limit_counted_before_entries_are_parsed(self, bad):
+        ctx, tid = uuid4(), uuid4()
+        storage, session = _storage([])
+        refs: list[Any] = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS)]
+        message = _message(tid, ctx, refs + [bad])
+
+        with pytest.raises(ReferenceLimitError):
+            await storage.submit_task(ctx, message)
+
+        assert session.statements == []
+        # Entries were not converted to UUIDs before the refusal.
+        assert all(isinstance(r, str) for r in message["reference_task_ids"][:-1])
+
+    @pytest.mark.asyncio
     async def test_over_limit_refused_before_any_query(self):
         ctx, tid = uuid4(), uuid4()
         storage, session = _storage([])

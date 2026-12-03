@@ -34,8 +34,8 @@ from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 from bindu.utils.retry import retry_storage_operation
 
-from .base import MAX_REFERENCE_TASK_IDS, OwnershipError, Storage
-from .helpers.normalization import limit_reference_task_ids
+from .base import OwnershipError, Storage
+from .helpers.normalization import check_reference_count, limit_reference_task_ids
 from .helpers.validation import validate_uuid_type
 
 logger = get_logger("bindu.server.storage.memory_storage")
@@ -193,9 +193,8 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         ref_ids_key = "reference_task_ids"
         if ref_ids_key in message:
             ref_ids = message[ref_ids_key]
-            if ref_ids is not None and len(ref_ids) > MAX_REFERENCE_TASK_IDS:
-                # Refuse before parsing an arbitrarily long list.
-                limit_reference_task_ids(message)
+            # Refuse before parsing an arbitrarily long list.
+            check_reference_count(message)
             if ref_ids is not None:
                 normalized_refs = []
                 for ref_id in ref_ids:

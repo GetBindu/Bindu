@@ -8,6 +8,7 @@ import pytest
 from bindu.common.protocol.types import Message
 from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS, ReferenceLimitError
 from bindu.server.storage.helpers.normalization import (
+    check_reference_count,
     limit_reference_task_ids,
     normalize_uuid,
     normalize_message_uuids,
@@ -145,3 +146,23 @@ class TestLimitReferenceTaskIds:
 
         none = self._msg(None)
         assert limit_reference_task_ids(none)["reference_task_ids"] is None
+
+
+class TestCheckReferenceCount:
+    """check_reference_count looks only at the raw list length."""
+
+    def test_over_limit_refused_without_parsing_entries(self):
+        message = cast(
+            Message,
+            {"reference_task_ids": [object()] * (MAX_REFERENCE_TASK_IDS + 1)},
+        )
+        with pytest.raises(ReferenceLimitError):
+            check_reference_count(message)
+
+    def test_at_limit_or_absent_accepted_and_unchanged(self):
+        refs = ["x"] * MAX_REFERENCE_TASK_IDS
+        message = cast(Message, {"reference_task_ids": refs})
+        check_reference_count(message)
+        assert message["reference_task_ids"] is refs
+        check_reference_count(cast(Message, {}))
+        check_reference_count(cast(Message, {"reference_task_ids": None}))

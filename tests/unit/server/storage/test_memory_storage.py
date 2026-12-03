@@ -1103,6 +1103,19 @@ class TestReferenceTaskLimits:
         assert ctx not in storage.contexts
 
     @pytest.mark.asyncio
+    async def test_over_limit_with_malformed_last_entry(self, storage):
+        from bindu.server.storage.base import (
+            MAX_REFERENCE_TASK_IDS,
+            ReferenceLimitError,
+        )
+
+        ctx, tid = uuid4(), uuid4()
+        refs = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS)] + ["not-a-uuid"]
+        with pytest.raises(ReferenceLimitError):
+            await storage.submit_task(ctx, self._msg(tid, ctx, refs))
+        assert await storage.load_task(tid) is None
+
+    @pytest.mark.asyncio
     async def test_duplicates_stored_once_in_order(self, storage):
         from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
 

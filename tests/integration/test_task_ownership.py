@@ -871,6 +871,22 @@ class TestReferenceTaskLimits:
         assert await mgr.storage.get_context_owner(ctx) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["not-a-uuid", 12345])
+    async def test_over_limit_with_malformed_entry_gets_limit_error(
+        self, backend_manager, bad
+    ):
+        """The raw list is counted before any entry is parsed, so both
+        backends give the limit error, not a parse error, for this input."""
+        mgr = backend_manager
+        ctx, tid = uuid4(), uuid4()
+        refs = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS)] + [bad]
+        with pytest.raises(ReferenceLimitError):
+            await mgr.storage.submit_task(
+                ctx, self._message(ctx, tid, refs), caller_did=ALICE
+            )
+        assert await mgr.storage.load_task(tid) is None
+
+    @pytest.mark.asyncio
     async def test_duplicates_collapsed_and_limit_counts_raw_list(
         self, backend_manager
     ):

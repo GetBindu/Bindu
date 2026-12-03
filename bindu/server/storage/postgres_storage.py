@@ -55,7 +55,7 @@ from .helpers import (
     validate_uuid_type,
 )
 from .helpers.db_operations import get_current_utc_timestamp, prepare_jsonb_value
-from .helpers.normalization import limit_reference_task_ids
+from .helpers.normalization import check_reference_count, limit_reference_task_ids
 from .schema import (
     contexts_table,
     task_feedback_table,
@@ -369,6 +369,8 @@ class PostgresStorage(Storage[dict[str, Any]]):
         """
         context_id = validate_uuid_type(context_id, "context_id")
         task_id = normalize_uuid(message.get("task_id"), "task_id")
+        # Refuse before parsing an arbitrarily long list.
+        check_reference_count(message)
         message = normalize_message_uuids(
             message, task_id=task_id, context_id=context_id
         )
