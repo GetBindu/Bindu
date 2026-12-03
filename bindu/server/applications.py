@@ -772,6 +772,17 @@ class BinduApplication(Starlette):
         # so that enabling auth via config always installs the middleware).
         # In mtls-only mode we skip Hydra: the cert is the credential.
         hydra_skipped = mtls_runs and app_settings.mtls.mode == "mtls"
+        if auth_enabled and not app_settings.auth.enabled:
+            # The A2A endpoint reads the caller from request.state.user only
+            # when AUTH__ENABLED is true. Installing Hydra without it would
+            # check tokens, then file every caller's tasks under one anonymous
+            # owner while the agent card advertises OAuth2.
+            raise ValueError(
+                "BinduApplication(auth_enabled=True) requires AUTH__ENABLED=true. "
+                "Without it the A2A endpoint ignores the token's client_id, so "
+                "authenticated callers would share one anonymous task namespace. "
+                "Set AUTH__ENABLED=true, or pass auth_enabled=False."
+            )
         if (auth_enabled or app_settings.auth.enabled) and not hydra_skipped:
             if app_settings.auth.enabled:
                 # ensure config value drives logging

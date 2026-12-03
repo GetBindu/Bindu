@@ -202,6 +202,26 @@ class TestAuthPostureLine:
         assert "401" in posture[0]["message"]
 
 
+class TestAuthEnabledArgumentMismatch:
+    def test_auth_enabled_without_settings_raises(self, auth_off):
+        """Hydra would check tokens, but the A2A endpoint would still treat
+        every caller as anonymous; refuse to build that app."""
+        with pytest.raises(ValueError, match="AUTH__ENABLED=true"):
+            BinduApplication(
+                manifest=_manifest(), url="http://localhost:3860", auth_enabled=True
+            )
+
+    def test_auth_enabled_with_settings_builds(self, monkeypatch):
+        monkeypatch.setattr(app_settings.auth, "enabled", True)
+        monkeypatch.setattr(app_settings.mtls, "enabled", False)
+
+        app = BinduApplication(
+            manifest=_manifest(), url="http://localhost:3860", auth_enabled=True
+        )
+
+        assert app._hydra_auth_active is True
+
+
 class TestServerStillStarts:
     @pytest.mark.parametrize(
         ("url", "level"),

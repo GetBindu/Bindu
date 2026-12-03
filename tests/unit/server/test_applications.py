@@ -12,6 +12,7 @@ from bindu.common.models import (
 )
 from bindu.server import applications
 from bindu.server.applications import BinduApplication
+from bindu.settings import app_settings
 
 
 class TestBinduApplicationModule:
@@ -192,8 +193,11 @@ class TestBinduApplicationInitialization:
 
         assert app is not None
 
-    def test_init_with_auth_enabled(self):
+    def test_init_with_auth_enabled(self, monkeypatch):
         """Test initialization with authentication enabled."""
+        # auth_enabled=True requires AUTH__ENABLED=true; see
+        # test_auth_posture_warning.py::TestAuthEnabledArgumentMismatch.
+        monkeypatch.setattr(app_settings.auth, "enabled", True)
         mock_manifest = Mock(spec=AgentManifest)
         mock_manifest.name = "test-agent"
         mock_manifest.capabilities = {}
