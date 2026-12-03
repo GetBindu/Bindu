@@ -36,6 +36,7 @@ from bindu.grpc.registry import AgentRegistry
 from bindu.grpc.server import start_grpc_server
 from bindu.grpc.service import (
     CORE_LEVEL_KEY_ENV,
+    normalize_callback_address,
     MAX_CONFIG_DEPTH,
     BinduServiceImpl,
     InvalidSdkConfigError,
@@ -1443,20 +1444,20 @@ class TestCollisions:
         """Same author and name from a new callback port: re-registers at once."""
         registry = AgentRegistry()
         service = BinduServiceImpl(registry)
-        first, _, _ = _register(service, name="agent", callback="localhost:50052")
+        first, _, _ = _register(service, name="agent", callback="127.0.0.1:50052")
         assert first.success
 
-        resp, ctx, core = _register(service, name="agent", callback="localhost:50053")
+        resp, ctx, core = _register(service, name="agent", callback="127.0.0.1:50053")
         assert resp.success is True, resp.error
         ctx.set_code.assert_not_called()
         core.assert_called_once()
         assert resp.agent_id == first.agent_id
         entry = registry.get(resp.agent_id)
         assert entry is not None
-        assert entry.grpc_callback_address == "localhost:50053"
+        assert entry.grpc_callback_address == "127.0.0.1:50053"
         assert len(registry) == 1
         assert any(
-            "callback moved from 'localhost:50052' to 'localhost:50053'" in line
+            "callback moved from '127.0.0.1:50052' to '127.0.0.1:50053'" in line
             for line in log_lines
         )
 
@@ -1905,6 +1906,76 @@ class TestAuthorAndExecutionCost:
         }
         kept, _ = filter_sdk_config({"execution_cost": [cost]})
         assert kept["execution_cost"] == [cost]
+
+
+def _ipv6_loopback_listener() -> socket.socket | None:
+    """A raw TCP listener on [::1] (ephemeral port), or None without IPv6."""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        sock.bind(("::1", 0))
+    except OSError:
+        return None
+    sock.listen()
+    sock.settimeout(0.2)
+    return sock
+
+
+class TestLoopbackCallback:
+    """The core dials an SDK callback on 127.0.0.1, never via the name localhost."""
+
+    @pytest.mark.parametrize(
+        "given,expected",
+        [
+            ("localhost:50052", "127.0.0.1:50052"),
+            ("LocalHost:1", "127.0.0.1:1"),
+            ("dns:///localhost:7", "127.0.0.1:7"),
+            ("127.0.0.1:50052", "127.0.0.1:50052"),
+            ("[::1]:50052", "[::1]:50052"),
+            ("10.0.0.5:50052", "10.0.0.5:50052"),
+            ("localhost", "localhost"),
+            ("localhost:abc", "localhost:abc"),
+        ],
+    )
+    def test_normalize_callback_address(self, given: str, expected: str) -> None:
+        """Only a localhost host with a numeric port is rewritten."""
+        assert normalize_callback_address(given) == expected
+
+    def test_localhost_callback_is_dialed_as_ipv4(self, workdir: Path) -> None:
+        """RegisterAgent hands GrpcAgentClient and the registry 127.0.0.1."""
+        registry = AgentRegistry()
+        with patch("bindu.grpc.service.GrpcAgentClient") as client:
+            response, _, _ = _register(
+                BinduServiceImpl(registry), name="agent", callback="localhost:5005"
+            )
+        assert response.success is True
+        assert client.call_args.kwargs["callback_address"] == "127.0.0.1:5005"
+        entry = registry.get(response.agent_id)
+        assert entry is not None
+        assert entry.grpc_callback_address == "127.0.0.1:5005"
+
+    def test_ipv6_listener_on_callback_port_gets_nothing(self) -> None:
+        """A process on [::1]:<port> is never contacted for a localhost callback."""
+        trap = _ipv6_loopback_listener()
+        if trap is None:
+            pytest.skip("no IPv6 loopback")
+        port = trap.getsockname()[1]
+        connections = 0
+        try:
+            target = normalize_callback_address(f"localhost:{port}")
+            channel = grpc.insecure_channel(target)
+            with pytest.raises(grpc.FutureTimeoutError):
+                grpc.channel_ready_future(channel).result(timeout=1)
+            channel.close()
+            while True:
+                try:
+                    conn, _ = trap.accept()
+                except OSError:
+                    break
+                connections += 1
+                conn.close()
+        finally:
+            trap.close()
+        assert connections == 0
 
 
 class TestRegistrationErrorLogging:

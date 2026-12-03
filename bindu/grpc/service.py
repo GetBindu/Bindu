@@ -373,6 +373,24 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
     return key_dir
 
 
+LOOPBACK_HOST = "127.0.0.1"
+
+
+def normalize_callback_address(address: str) -> str:
+    """Dial a ``localhost`` callback as ``127.0.0.1``, keeping the port.
+
+    SDK handler servers listen on IPv4 (0.0.0.0). ``localhost`` can resolve
+    to ``::1`` first, which may belong to a different process, so the core
+    dials the IPv4 loopback address the SDK actually listens on. Other
+    addresses are returned unchanged. A ``dns:///`` prefix is accepted.
+    """
+    prefix = "dns:///" if address.startswith("dns:///") else ""
+    host, sep, port = address[len(prefix) :].rpartition(":")
+    if sep and port.isdigit() and host.lower() == "localhost":
+        return f"{LOOPBACK_HOST}:{port}"
+    return address
+
+
 def _validate_author(author: Any) -> None:
     """Check the author the way the name is checked: it becomes part of the DID.
 
@@ -574,7 +592,7 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
 
         agent_name = config.get("name")
         author = config.get("author")
-        callback = request.grpc_callback_address
+        callback = normalize_callback_address(request.grpc_callback_address)
         logger.info(
             f"RegisterAgent received for {safe_repr(agent_name)} with callback at "
             f"{safe_repr(callback)}"
