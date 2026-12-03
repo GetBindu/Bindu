@@ -143,3 +143,22 @@ class TestLoggingSinkSafety:
         from bindu.settings import LoggingSettings
 
         assert LoggingSettings.model_fields["show_locals"].default is False
+
+    def test_show_locals_is_off_when_loaded_from_the_environment(
+        self, monkeypatch, tmp_path
+    ):
+        """The loaded setting (env + .env), not just the field default, is off."""
+        from bindu.settings import LoggingSettings, app_settings
+
+        monkeypatch.delenv("LOGGING__SHOW_LOCALS", raising=False)
+        monkeypatch.chdir(tmp_path)  # no stray .env
+        assert LoggingSettings().show_locals is False
+        assert app_settings.logging.show_locals is False
+
+    def test_show_locals_can_only_be_turned_on_explicitly(self, monkeypatch, tmp_path):
+        """LOGGING__SHOW_LOCALS=true is the documented opt-in for local debugging."""
+        from bindu.settings import LoggingSettings
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("LOGGING__SHOW_LOCALS", "true")
+        assert LoggingSettings().show_locals is True

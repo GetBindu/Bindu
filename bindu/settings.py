@@ -283,6 +283,9 @@ class LoggingSettings(BaseSettings):
 
     # Rich Console Settings
     traceback_width: int = 120
+    # LOGGING__SHOW_LOCALS=true prints every local variable's value in
+    # uncaught-exception tracebacks, including secrets such as tokens and key
+    # passwords. Unsafe outside local debugging; leave it off in deployments.
     show_locals: bool = False
 
 
