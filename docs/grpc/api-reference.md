@@ -8,6 +8,8 @@ The complete gRPC contract between SDKs and the Bindu core. Defined in `proto/ag
 
 Lives in the Bindu core. SDKs call this to register and manage agents.
 
+**Authentication.** When the core has `GRPC__TOKEN` set, every BinduService call must carry the metadata `authorization: Bearer <token>`; otherwise it fails with `UNAUTHENTICATED`. The TypeScript SDK generates the token and passes it to the core it spawns, so you only set it yourself when you run the core separately. See [SDK development](sdk-development.md#authenticate-every-call-with-a-bearer-token).
+
 #### `RegisterAgent`
 
 The main entry point. SDK sends config + skills, core runs the full bindufy pipeline and returns the agent's identity.
@@ -178,7 +180,9 @@ Environment variables for the gRPC server:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GRPC__ENABLED` | `false` | Enable gRPC server |
-| `GRPC__HOST` | `0.0.0.0` | Bind address |
+| `GRPC__HOST` | `127.0.0.1` | Bind address. Loopback by default; anything else needs `GRPC__TOKEN` |
+| `GRPC__TOKEN` | unset | Shared bearer token. When set, every call must send `authorization: Bearer <token>` |
+| `GRPC__ALLOW_INSECURE` | `false` | Start on a non-loopback host without a token (logs a loud warning) |
 | `GRPC__PORT` | `3774` | Server port |
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size |
 | `GRPC__MAX_MESSAGE_LENGTH` | `4194304` | Max message size (4MB) |
@@ -188,6 +192,8 @@ Environment variables for the gRPC server:
 ---
 
 ## Testing with grpcurl
+
+If the core has a token, add `-H "authorization: Bearer $GRPC__TOKEN"` to each call below.
 
 ```bash
 # List services

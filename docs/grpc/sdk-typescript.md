@@ -37,9 +37,9 @@ The SDK finds and launches the Python core automatically. You don't start it man
 
 1. SDK reads your skill files (yaml/markdown) from disk
 2. SDK starts a gRPC server on a random port — this is where the core will call your handler
-3. SDK spawns `bindu serve --grpc` as a child process
+3. SDK generates a random token and spawns `bindu serve --grpc` as a child process, passing the token as `GRPC__TOKEN` in its environment (not on the command line, where `ps` would show it) and binding it to `127.0.0.1`
 4. SDK waits for the core's gRPC server to be ready on `:3774`
-5. SDK calls `RegisterAgent` with your config, skills, and callback address
+5. SDK calls `RegisterAgent` with your config, skills, and callback address, sending `authorization: Bearer <token>` (heartbeats carry it too)
 6. Core runs the full bindufy pipeline — DID, auth, x402, manifest, HTTP server
 7. SDK receives the agent ID, DID, and A2A URL
 8. SDK starts a heartbeat loop (every 30 seconds)
@@ -48,6 +48,8 @@ The SDK finds and launches the Python core automatically. You don't start it man
 When a message arrives via A2A HTTP, the core calls your handler over gRPC. You process it, return a string, and the core sends it back to the client with a DID signature.
 
 When you press `Ctrl+C`, the SDK kills the Python core and exits.
+
+**Running the core yourself?** If you start `bindu serve --grpc` separately with `GRPC__TOKEN` set, set the same `GRPC__TOKEN` in your agent's environment; the SDK uses it instead of generating one. Agent names may contain spaces and Unicode, but not `/`, `\`, NUL, or be `.`/`..`, and must be at most 128 characters.
 
 ## Handler Patterns
 
@@ -230,7 +232,7 @@ interface RegistrationResult {
 **Check core logs:** The Python core's output is prefixed with `[bindu-core]` in your terminal:
 
 ```
-[bindu-core] INFO  gRPC server started on 0.0.0.0:3774
+[bindu-core] INFO  gRPC server started on grpc://127.0.0.1:3774 (bearer token required)
 [bindu-core] INFO  Agent registered: openai-assistant-agent
 [bindu-core] INFO  HTTP server started on 0.0.0.0:3773
 ```

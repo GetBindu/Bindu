@@ -35,6 +35,8 @@ Bindu is a distributed agent framework. Agents communicate over HTTP (A2A protoc
 - Man-in-the-middle prevention — attacker cannot forge certificates
 - Passive revocation — short-lived certificates (24h) expire without needing CRL/OCSP
 
+> **Port 3774 has no mTLS wired yet.** The diagram below shows the target state. Today `bindu serve --grpc` always opens 3774 without TLS: the CLI never passes server credentials to `start_grpc_server`. What protects that port right now is a loopback bind (`GRPC__HOST=127.0.0.1`, the default) plus a shared bearer token (`GRPC__TOKEN`, sent as `authorization: Bearer <token>`). Off loopback, the core refuses to start without a token. See [`docs/grpc/limitations.md`](grpc/limitations.md#no-tls-but-the-port-is-authenticated). Do not rely on this guide to secure 3774 until the CLI wiring ships.
+
 **mTLS does NOT replace existing security.** It adds a transport layer underneath:
 
 ```

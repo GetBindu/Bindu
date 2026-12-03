@@ -76,6 +76,37 @@ The `config_json` is a JSON string matching the Python `bindufy()` config format
 Input: HeartbeatRequest { agent_id, timestamp }
 ```
 
+**UnregisterAgent** — call on shutdown to remove the agent.
+
+```
+Input: UnregisterAgentRequest { agent_id }
+```
+
+### Authenticate every call with a bearer token
+
+Port 3774 can create agents, pick their DID key folder and remove live agents, so the core checks a shared secret. Your SDK owns that secret:
+
+1. **Generate a token on every launch.** Use at least 32 bytes from a cryptographic RNG (the TypeScript SDK does `crypto.randomBytes(32).toString("base64url")`). If `GRPC__TOKEN` is already set in the environment, use that instead: it means the operator runs the core themselves.
+2. **Pass it to the core through the environment, never argv.** Set `GRPC__TOKEN=<token>` in the child process's environment. Any local user can read another process's arguments with `ps`; they cannot read its environment.
+3. **Send it on every call** as gRPC metadata:
+
+   ```
+   authorization: Bearer <token>
+   ```
+
+   A missing or wrong token gets `UNAUTHENTICATED` on all three RPCs.
+4. **Pin the spawned core to loopback.** Set `GRPC__HOST=127.0.0.1` in the child's environment unless the user already set it. New cores default to loopback anyway; this also protects users on older cores, whose default was `0.0.0.0`.
+
+Compatibility works in both directions. A core without a token ignores the metadata, so a new SDK still works against an old core. A new core on loopback with no token configured accepts calls without metadata, so an old SDK still works locally. Off loopback, a core refuses to start without a token, so an old SDK cannot talk to a networked core until it is upgraded.
+
+**Errors to handle in RegisterAgent:**
+
+| Status | Meaning |
+|---|---|
+| `UNAUTHENTICATED` | Wrong or missing token. Tell the user to set `GRPC__TOKEN` to the core's token. |
+| `INVALID_ARGUMENT` | The agent name is not a single folder name: it contains `/`, `\` or NUL, is `.`/`..`, is empty, or is longer than 128 characters. Spaces and Unicode are fine. |
+| `ALREADY_EXISTS` | A live agent (heartbeat in the last 90 seconds) with a different author or callback address already holds this name or agent ID. |
+
 ## Step 4: Implement Core Launcher
 
 The SDK needs to start the Python core as a child process. The logic:
@@ -83,7 +114,7 @@ The SDK needs to start the Python core as a child process. The logic:
 1. Check if `bindu` CLI is available (pip-installed)
 2. If not, check if `uv` is available
 3. If not, fall back to `python3 -m bindu.cli`
-4. Spawn: `<command> serve --grpc --grpc-port 3774`
+4. Spawn: `<command> serve --grpc --grpc-port 3774`, with `GRPC__TOKEN` and `GRPC__HOST=127.0.0.1` in the child's environment (see Step 3)
 5. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s)
 6. On parent exit (Ctrl+C), kill the child process
 
@@ -95,10 +126,12 @@ Wire everything together in a single function:
 function bindufy(config, handler):
     skills = read_skill_files(config.skills)
     callback_port = start_agent_handler_server(handler)
-    launch_python_core(grpc_port=3774)
+    token = env("GRPC__TOKEN") or random_token(32 bytes)
+    launch_python_core(grpc_port=3774, env={GRPC__TOKEN: token, GRPC__HOST: "127.0.0.1"})
     wait_for_port(3774)
-    result = register_agent(config, skills, callback_address="localhost:{callback_port}")
-    start_heartbeat_loop(result.agent_id)
+    result = register_agent(config, skills, callback_address="localhost:{callback_port}",
+                            metadata={"authorization": "Bearer " + token})
+    start_heartbeat_loop(result.agent_id, token)
     print("Agent registered! A2A URL: {result.agent_url}")
 ```
 
@@ -131,7 +164,8 @@ The TypeScript SDK at `sdks/typescript/` is the reference implementation. Study 
 |------|-------------|-------|
 | `src/index.ts` | `bindufy()` function + skill loader | ~220 |
 | `src/server.ts` | AgentHandler gRPC server | ~130 |
-| `src/client.ts` | BinduService gRPC client | ~105 |
+| `src/client.ts` | BinduService gRPC client | ~150 |
+| `src/auth.ts` | Per-launch token + `authorization` metadata | ~45 |
 | `src/core-launcher.ts` | Spawns Python core | ~170 |
 | `src/types.ts` | TypeScript interfaces | ~120 |
 
