@@ -54,7 +54,7 @@ gRPC connections use `grpc.insecure_channel`. Traffic between the core and SDK i
 - An agent that has sent no heartbeat for 90 seconds can be replaced by a different author, even if it is still answering requests.
 - Under a flood of valid re-registrations of one name by a token holder, other registrations can fail even with the TypeScript SDK's 30-second retry.
 
-Refused registrations, heartbeats for unknown or replaced agents, and unauthenticated calls are logged at most once per kind every 10 seconds, with a count of the ones in between, so a flood does not fill the disk with log lines.
+Refused registrations (including name collisions), heartbeats for unknown or replaced agents, ignored config keys and unauthenticated calls are logged at most once per kind every 10 seconds, with a count of the ones in between. Successful registrations and replacements still log a few lines each, so a flood of valid re-registrations from a token holder still grows the log.
 
 ## No Automatic Reconnection
 

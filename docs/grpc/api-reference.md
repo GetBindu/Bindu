@@ -73,6 +73,8 @@ message HeartbeatResponse {
 }
 ```
 
+Send the callback address you registered with as metadata `bindu-callback-address`. If the agent is now registered from another callback (a newer process of the same agent replaced yours; remembered for 10 minutes), the heartbeat is not counted and the call fails with `FAILED_PRECONDITION`: stop serving. `acknowledged=false` with an OK status means the core does not know the agent (for example it restarted): register again. Without the metadata, behaviour is as before.
+
 #### `UnregisterAgent`
 
 Clean shutdown. SDK calls this before exiting.
@@ -84,6 +86,9 @@ message UnregisterAgentResponse { bool success = 1; string error = 2; }
 ```
 
 ---
+
+With the `bindu-callback-address` metadata, an unregister from a process that a newer registration of the same agent replaced is refused (`success=false` with the reason), so it cannot stop the newer process. Without the metadata, behaviour is as before.
+
 
 ### AgentHandler (dynamic port)
 
