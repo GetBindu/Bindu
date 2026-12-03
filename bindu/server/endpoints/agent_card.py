@@ -84,18 +84,31 @@ MTLS_SCHEME_NAME = "mtls"
 def _security_fields(
     app: BinduApplication,
 ) -> tuple[dict[str, SecurityScheme], list[dict[str, list[str]]]]:
-    """Describe the inbound auth the app actually installed, in A2A shape.
+    """Describe what a client must present for ``POST /`` to succeed.
 
-    Returns ``(security_schemes, security)``. Both are empty when no auth
-    middleware runs, so the card never advertises protection that isn't
-    there. When several layers run (Hydra + mTLS hybrid mode) the caller
-    needs all of them, so they share one requirement object (AND).
+    Returns ``(security_schemes, security)``, both empty when nothing is
+    required, so the card never advertises protection that isn't there.
+    Every listed scheme is required (one requirement object, AND):
+
+    * Hydra OAuth2 when the Hydra middleware runs.
+    * ``mutualTLS`` only when the server itself enforces a client cert at
+      the TLS handshake (mTLS middleware on, bindufy serving TLS from the
+      mTLS extension, ``MTLS__REQUIRE_CLIENT_CERT=true``). A plain-HTTP bind
+      or an optional cert is not a requirement.
+
+    ``AUTH__ENABLED=true`` with ``MTLS__MODE=mtls`` skips Hydra, so no
+    credential makes ``POST /`` succeed; the card then lists nothing rather
+    than a scheme that is not sufficient.
     """
     schemes: dict[str, SecurityScheme] = {}
     requirement: dict[str, list[str]] = {}
 
     # `is True` keeps Mock-based apps in tests from reading as auth-on.
-    if getattr(app, "_hydra_auth_active", False) is True:
+    hydra_runs = getattr(app, "_hydra_auth_active", False) is True
+    if app_settings.auth.enabled and not hydra_runs:
+        return {}, []
+
+    if hydra_runs:
         public_url = app_settings.hydra.public_url.rstrip("/")
         scopes = sorted(
             {s for scopes in app_settings.auth.permissions.values() for s in scopes}
@@ -116,7 +129,12 @@ def _security_fields(
         }
         requirement[HYDRA_SCHEME_NAME] = []
 
-    if getattr(app, "_mtls_auth_active", False) is True:
+    cert_required = (
+        getattr(app, "_mtls_auth_active", False) is True
+        and getattr(app, "_mtls_extension", None) is not None
+        and app_settings.mtls.require_client_cert
+    )
+    if cert_required:
         schemes[MTLS_SCHEME_NAME] = {
             "type": "mutualTLS",
             "description": "Client certificate issued by the Bindu step-ca.",
