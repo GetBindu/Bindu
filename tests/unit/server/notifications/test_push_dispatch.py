@@ -333,13 +333,13 @@ class TestBackgroundDelivery:
             drop_lines = [
                 c
                 for c in mock_logger.warning.call_args_list
-                if "Dropped push notifications" in c.args[0]
+                if "push notifications for destination" in c.args[0]
             ]
             assert len(drop_lines) == 1
-            assert drop_lines[0].kwargs == {
-                "destination": f"stall.test:{port}",
-                "count": 8,
-            }
+            assert drop_lines[0].args[0] == (
+                f"Dropped 8 push notifications for destination 'stall.test:{port}'"
+            )
+            assert drop_lines[0].kwargs == {}  # nothing a sink would leave out
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
@@ -515,7 +515,9 @@ class TestRoundFiveLimits:
                 if "not responding" in c.args[0]
             ]
             assert len(cooled) == 1
-            assert cooled[0].kwargs["address"] == f"127.0.0.1:{port}"
+            line = cooled[0].args[0]
+            assert f"(127.0.0.1:{port})" in line and ".test:" in line
+            assert "dropping its events for 60s" in line
             # 2 slots x 2 rounds of 0.3 s timeouts, then everything else drops.
             assert elapsed < 1.5
             assert stall.received <= 4
@@ -595,29 +597,55 @@ class TestRoundFiveLimits:
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
-    async def test_shutdown_flushes_finals_drops_intermediates_and_logs_once(self):
-        """aclose: intermediates dropped at once, finals flushed, one count line."""
-        fast = _Webhook(delay=0.05)
-        with _webhook(fast) as port:
+    async def test_shutdown_sends_final_events_first(self):
+        """10 tasks x (2 intermediate + final) to a 300 ms webhook, then close:
+        every task's final event is sent within the bound, and one line counts."""
+        hook = _Webhook(delay=0.3)
+        with _webhook(hook) as port:
             manager = _manager()
-            task_id = uuid4()
-            await _register(manager, task_id, f"http://hooks.test:{port}/h")
-            for i in range(5):
-                await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
-            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            tasks = [uuid4() for _ in range(10)]
+            for task_id in tasks:
+                await _register(manager, task_id, f"http://hooks.test:{port}/h")
+            for task_id in tasks:
+                await manager.notify_lifecycle(task_id, uuid4(), "working", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "working-2", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
 
             with patch("bindu.utils.notifications.logger") as mock_logger:
-                dropped = await manager.aclose(timeout=2)
+                started = time.monotonic()
+                dropped = await manager.aclose(timeout=3)
+                elapsed = time.monotonic() - started
+            await asyncio.sleep(0.4)  # let abandoned in-flight posts land
 
-            states = [e["status"]["state"] for e in fast.events]
-            assert states[-1] == "completed"
-            assert dropped == 6 - len(states)
-            lines = [
-                c
-                for c in mock_logger.warning.call_args_list
-                if "dropped at shutdown" in c.args[0]
-            ]
-            assert [c.kwargs for c in lines] == [{"count": dropped}]
+        completed = {
+            e["task_id"] for e in hook.events if e["status"]["state"] == "completed"
+        }
+        assert completed == {str(t) for t in tasks}
+        assert elapsed < 3.5
+        lines = [
+            c.args[0]
+            for c in mock_logger.warning.call_args_list
+            if "at shutdown" in c.args[0]
+        ]
+        assert lines == [
+            f"Push notifications at shutdown: 10 final events sent, {dropped} dropped"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_shutdown_is_bounded_when_the_webhook_never_answers(self):
+        """With a dead webhook, close still returns within its bound."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager()
+            for _ in range(5):
+                task_id = uuid4()
+                await _register(manager, task_id, f"http://stall.test:{port}/h")
+                await manager.notify_lifecycle(task_id, uuid4(), "working", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            await asyncio.sleep(0.1)
+            started = time.monotonic()
+            assert await manager.aclose(timeout=0.5) == 10
+            assert time.monotonic() - started < 1.0
 
     @pytest.mark.asyncio
     async def test_task_manager_exit_closes_push_delivery(self):

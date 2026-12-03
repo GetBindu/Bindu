@@ -1136,3 +1136,19 @@ def _write_self_signed_cert(directory, hostname):
         )
     )
     return cert_path
+
+
+def test_drop_report_with_braces_in_the_destination_logs_safely():
+    """Destination text goes into the message itself; braces can't break it."""
+    from bindu.utils.notifications import NotificationDispatcher
+
+    dispatcher = NotificationDispatcher(NotificationService(), on_error=lambda *a: None)
+    dispatcher._dropped["h{0}st{x}.test:80"] = 3
+    with patch("bindu.utils.notifications.logger") as mock_logger:
+        dispatcher._report_drops("h{0}st{x}.test:80")
+    mock_logger.warning.assert_called_once_with(
+        "Dropped 3 push notifications for destination 'h{0}st{x}.test:80'"
+    )
+    # And the real logger accepts it without trying to format the braces.
+    dispatcher._dropped["h{0}st{x}.test:80"] = 1
+    dispatcher._report_drops("h{0}st{x}.test:80")

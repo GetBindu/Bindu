@@ -824,6 +824,16 @@ class NotificationService:
         }
 
 
+def _shown(text: str, limit: int = 80) -> str:
+    """Return a short ``repr`` of *text* for a log line.
+
+    Log lines here pass no format arguments, so braces in *text* are safe.
+    """
+    if len(text) > limit:
+        text = text[: limit - 3] + "..."
+    return repr(text)
+
+
 @dataclass
 class _QueuedEvent:
     config: PushNotificationConfig
@@ -898,6 +908,7 @@ class NotificationDispatcher:
         cooldown_after: int = 3,
         cooldown_seconds: float = 60.0,
         drop_report_delay: float = 5.0,
+        shutdown_slots: int = 16,
     ):
         """Create a dispatcher that sends through *service*."""
         self._service = service
@@ -915,6 +926,7 @@ class NotificationDispatcher:
         self._cooldown_after = cooldown_after
         self._cooldown_seconds = cooldown_seconds
         self._drop_report_delay = drop_report_delay
+        self._shutdown_slots = shutdown_slots
         self._queues: dict[Any, deque[_QueuedEvent]] = {}
         self._consumers: dict[Any, asyncio.Task[None]] = {}
         self._dest_sems: dict[str, asyncio.Semaphore] = {}
@@ -999,37 +1011,74 @@ class NotificationDispatcher:
         queue = self._queues.get(key)
         if not queue:
             return 0
-        dropped = len(queue)
-        for item in queue:
+        consumer = self._consumers.get(key)
+        sending = consumer is not None and not consumer.done()
+        keep = [queue[0]] if sending else []
+        dropped = [item for item in queue if not any(item is k for k in keep)]
+        for item in dropped:
             self._count(item, -1)
         queue.clear()
-        return dropped
+        queue.extend(keep)
+        return len(dropped)
 
     async def aclose(self, timeout: float = 3.0) -> int:
-        """Stop accepting events and flush final events for up to *timeout*.
+        """Stop accepting events and send queued final events first.
 
-        Queued intermediate events are dropped at once. Final events get up to
-        *timeout* seconds; whatever is left is cancelled. Logs one line with
-        the number of events dropped.
+        Every consumer is stopped at once, abandoning any intermediate event
+        being sent. Then each task's queued final events (terminal status,
+        complete artifacts) are sent, in order per task and all tasks at
+        once (at most ``shutdown_slots`` in flight, without the per-address
+        limit), for up to *timeout* seconds in total, one attempt each.
+        Everything else is dropped, and one log line reports how many.
+
+        A final event that was mid-send when its consumer stopped is sent
+        again, so a receiver may see it twice (same ``event_id``).
 
         Returns:
             The number of events that were not delivered.
         """
         self._closed = True
-        dropped = 0
-        for queue in self._queues.values():
-            for item in [i for i in queue if not i.final]:
-                queue.remove(item)
-                self._count(item, -1)
-                dropped += 1
         consumers = [task for task in self._consumers.values() if not task.done()]
-        if consumers:
-            _, still_running = await asyncio.wait(consumers, timeout=timeout)
-            # Count before cancelling: a cancelled consumer releases its event.
-            dropped += self.pending()
+        for task in consumers:
+            task.cancel()
+        await asyncio.gather(*consumers, return_exceptions=True)
+
+        total = sum(len(queue) for queue in self._queues.values())
+        finals = {
+            key: [item for item in queue if item.final]
+            for key, queue in self._queues.items()
+        }
+        finals = {key: items for key, items in finals.items() if items}
+        delivered = 0
+        # At shutdown the per-address fairness limit no longer matters; what
+        # matters is getting final events out within the bound. Cap only the
+        # total number in flight.
+        in_flight = asyncio.Semaphore(self._shutdown_slots)
+
+        async def send_in_order(items: list[_QueuedEvent]) -> None:
+            nonlocal delivered
+            for item in items:
+                try:
+                    async with in_flight:
+                        resolved_ip, dest = await self._resolve_destination(item)
+                        await self._send(item, resolved_ip, dest)
+                    delivered += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - counted as dropped below
+                    pass
+
+        senders = [
+            asyncio.get_running_loop().create_task(send_in_order(items))
+            for items in finals.values()
+        ]
+        if senders:
+            _, still_running = await asyncio.wait(senders, timeout=timeout)
             for task in still_running:
                 task.cancel()
-            await asyncio.gather(*still_running, return_exceptions=True)
+            await asyncio.gather(*senders, return_exceptions=True)
+
+        dropped = total - delivered
         self._queues.clear()
         self._consumers.clear()
         self._pending_by_label.clear()
@@ -1038,10 +1087,10 @@ class NotificationDispatcher:
         for label in list(self._drop_timers):
             self._drop_timers.pop(label).cancel()
             self._report_drops(label)
-        if dropped:
+        if total:
             logger.warning(
-                "Push notifications dropped at shutdown",
-                count=dropped,
+                f"Push notifications at shutdown: {delivered} final events "
+                f"sent, {dropped} dropped"
             )
         return dropped
 
@@ -1075,16 +1124,16 @@ class NotificationDispatcher:
         count = self._dropped.pop(label, 0)
         if count:
             logger.warning(
-                "Dropped push notifications for a destination",
-                destination=label,
-                count=count,
+                f"Dropped {count} push notifications for destination {_shown(label)}"
             )
 
     async def _consume(self, key: Any) -> None:
         queue = self._queues[key]
         try:
             while queue:
-                item = queue.popleft()
+                # The event stays at the head of the queue while it is being
+                # sent, so a shutdown that cancels this consumer still sees it.
+                item = queue[0]
                 try:
                     await self._deliver_with_retries(item)
                 except asyncio.CancelledError:
@@ -1093,7 +1142,10 @@ class NotificationDispatcher:
                     self._record_drop(item.label)
                 except Exception as exc:  # noqa: BLE001 - reported, then next event
                     self._on_error(item.context, exc)
-                finally:
+                # purge() may have emptied the queue (and uncounted this event)
+                # while it was being sent.
+                if queue and queue[0] is item:
+                    queue.popleft()
                     self._count(item, -1)
         finally:
             if self._queues.get(key) is queue and not queue:
@@ -1133,13 +1185,12 @@ class NotificationDispatcher:
             self._failures.pop(dest, None)
             self._cooling_until[dest] = time.monotonic() + self._cooldown_seconds
             logger.warning(
-                "Webhook destination is not responding; dropping its events",
-                destination=label,
-                address=dest,
-                seconds=self._cooldown_seconds,
+                f"Webhook destination {_shown(label)} ({dest}) is not responding; "
+                f"dropping its events for {self._cooldown_seconds:g}s"
             )
 
-    async def _deliver_once(self, item: _QueuedEvent) -> None:
+    async def _resolve_destination(self, item: _QueuedEvent) -> tuple[str, str]:
+        """Resolve *item*'s host; return the pinned IP and ``IP:port``."""
         resolved_ip = await self._service.resolve_config(
             item.config, reserved=item.reserved
         )
@@ -1148,6 +1199,10 @@ class NotificationDispatcher:
             f"[{resolved_ip}]:{port}" if ":" in resolved_ip else f"{resolved_ip}:{port}"
         )
         self._check_cooldown(dest)
+        return resolved_ip, dest
+
+    async def _deliver_once(self, item: _QueuedEvent) -> None:
+        resolved_ip, dest = await self._resolve_destination(item)
 
         if item.reserved:
             async with self._reserved:
