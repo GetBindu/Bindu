@@ -18,6 +18,10 @@ Provides REST API endpoints for payment session management:
 from __future__ import annotations
 
 import base64
+import html
+import json
+import secrets
+from typing import Callable
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
@@ -28,6 +32,10 @@ from x402.schemas.helpers import parse_payment_payload
 from x402.schemas.payments import ResourceInfo
 
 from bindu.server.applications import BinduApplication
+from bindu.server.middleware.x402.payment_session_manager import (
+    SessionLimitExceeded,
+    redact_session_id,
+)
 from bindu.utils.logging import get_logger
 from .utils import handle_endpoint_errors, validate_manifest, validate_payment_manager
 
@@ -35,6 +43,27 @@ logger = get_logger("bindu.server.endpoints.payment_sessions")
 
 # Constants
 PAYMENT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
+
+# Shown to the browser and stored in session.error when a payment payload
+# cannot be parsed. Parser error text quotes parts of the submitted payload,
+# so it only goes to the server log, in sanitised form.
+INVALID_PAYMENT_MESSAGE = "Invalid payment payload."
+
+# Payment payloads are about 1 KB; anything far larger is rejected unparsed.
+MAX_PAYMENT_PAYLOAD_BYTES = 16 * 1024
+
+# Longest parser message (after repr) written to the log.
+MAX_LOGGED_ERROR_CHARS = 200
+
+# Refuse framing by other origins. frame-ancestors restricts nothing else,
+# so it is safe on the x402 library's paywall page too.
+_FRAME_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
+# Responses that carry the session's payment token must not be cached.
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 
 
 @handle_endpoint_errors("start payment session")
@@ -56,7 +85,15 @@ async def start_payment_session_endpoint(
         return error_resp
 
     assert app._payment_session_manager is not None  # Validated above
-    session = app._payment_session_manager.create_session()
+    try:
+        session = app._payment_session_manager.create_session()
+    except SessionLimitExceeded:
+        logger.warning("Payment session limit reached; refusing new session")
+        return JSONResponse(
+            content={"error": "Too many active payment sessions, try again later"},
+            status_code=503,
+            headers={"Retry-After": "60"},
+        )
 
     # Construct browser URL using app's base URL
     browser_url = f"{app.manifest.url}/payment-capture?session_id={session.session_id}"
@@ -77,35 +114,38 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
 
     Shows paywall UI and captures payment token when completed.
     """
-    error_resp = validate_payment_manager(
-        app, use_html=True, error_html_generator=_get_error_html
-    )
-    if error_resp:
-        return error_resp
-
-    assert app._payment_session_manager is not None  # Validated above
+    if app._payment_session_manager is None:
+        return _html_response(
+            _get_error_html, "Payment sessions not enabled", status_code=503
+        )
 
     session_id = request.query_params.get("session_id")
     if not session_id:
-        return HTMLResponse(
-            content=_get_error_html("Session ID required"), status_code=400
-        )
+        return _html_response(_get_error_html, "Session ID required", status_code=400)
 
     # Verify session exists
     session = app._payment_session_manager.get_session(session_id)
     if session is None:
-        return HTMLResponse(
-            content=_get_error_html("Session not found or expired"), status_code=404
+        return _html_response(
+            _get_error_html, "Session not found or expired", status_code=404
         )
 
     # Check if payment already completed
     if session.is_completed():
-        return HTMLResponse(content=_get_success_html(session_id), status_code=200)
+        return _html_response(_get_success_html, session_id, status_code=200)
 
-    # Check for payment token (from header or query param)
-    payment_token = request.headers.get("X-PAYMENT", "") or request.query_params.get(
-        "payment", ""
-    )
+    # Check for payment token (from header or query param). Only GET may
+    # change session state; HEAD (auto-routed here by Starlette) may not.
+    payment_token = ""
+    if request.method == "GET":
+        payment_token = request.headers.get(
+            "X-PAYMENT", ""
+        ) or request.query_params.get("payment", "")
+
+    if len(payment_token.encode("utf-8")) > MAX_PAYMENT_PAYLOAD_BYTES:
+        return _html_response(
+            _get_error_html, "Payment payload too large.", status_code=413
+        )
 
     if payment_token:
         # Payment completed - capture token
@@ -120,24 +160,34 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
             # Store payment in session (NOT consumed yet!)
             app._payment_session_manager.complete_session(session_id, payment_payload)
 
-            logger.info(f"Payment captured for session: {session_id}")
+            logger.info(
+                "Payment captured for session: {}", redact_session_id(session_id)
+            )
 
-            return HTMLResponse(content=_get_success_html(session_id), status_code=200)
+            return _html_response(_get_success_html, session_id, status_code=200)
 
         except Exception as e:
-            error_msg = f"Invalid payment: {str(e)}"
-            logger.error(
-                f"Payment capture error for session {session_id}: {e}", exc_info=True
+            # One line, no traceback. The parser message quotes the payload,
+            # so it is repr()'d (no raw CR/LF), truncated, and passed as an
+            # argument rather than in the template (loguru formats templates).
+            logger.warning(
+                "Payment capture rejected for session {}: {}: {}",
+                redact_session_id(session_id),
+                type(e).__name__,
+                repr(str(e))[:MAX_LOGGED_ERROR_CHARS],
             )
-            app._payment_session_manager.fail_session(session_id, error_msg)
+            app._payment_session_manager.fail_session(
+                session_id, INVALID_PAYMENT_MESSAGE
+            )
 
-            return HTMLResponse(content=_get_error_html(error_msg), status_code=400)
+            return _html_response(
+                _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
+            )
 
     # No payment yet - show paywall
     if not app._payment_requirements or not app._paywall_config:
-        return HTMLResponse(
-            content=_get_error_html("Payment configuration not available"),
-            status_code=503,
+        return _html_response(
+            _get_error_html, "Payment configuration not available", status_code=503
         )
 
     # v2: the resource URL is no longer per-requirement; it lives on the
@@ -152,7 +202,7 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     paywall_provider = create_paywall().with_network(evm_paywall).build()
     html_content = paywall_provider.generate_html(payment_required, app._paywall_config)
 
-    return HTMLResponse(content=html_content, status_code=402)
+    return HTMLResponse(content=html_content, status_code=402, headers=_FRAME_HEADERS)
 
 
 @handle_endpoint_errors("payment status")
@@ -205,7 +255,51 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
         payment_token = base64.b64encode(payment_json.encode("utf-8")).decode("utf-8")
         response_data["payment_token"] = payment_token
 
-    return JSONResponse(content=response_data)
+    return JSONResponse(content=response_data, headers=_NO_STORE_HEADERS)
+
+
+def _html_response(
+    render: Callable[[str, str], str], value: str, status_code: int
+) -> HTMLResponse:
+    """Render one of Bindu's own payment pages with a strict CSP.
+
+    A fresh nonce allows only the page's own inline <style>/<script>, and
+    framing is refused. Not used for the x402 library's paywall page, which
+    loads its own bundle and only gets the frame headers.
+    """
+    nonce = secrets.token_urlsafe(16)
+    csp = (
+        "default-src 'none'; "
+        f"style-src 'nonce-{nonce}'; "
+        f"script-src 'nonce-{nonce}'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'"
+    )
+    return HTMLResponse(
+        content=render(value, nonce),
+        status_code=status_code,
+        headers={
+            "Content-Security-Policy": csp,
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            **_NO_STORE_HEADERS,
+        },
+    )
+
+
+def _js_string(value: str) -> str:
+    """Encode a value as a JS string literal that is safe inside <script>."""
+    return (
+        json.dumps(value)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def _nonce_attr(nonce: str) -> str:
+    return f' nonce="{html.escape(nonce)}"' if nonce else ""
 
 
 def _get_common_styles() -> str:
@@ -252,7 +346,11 @@ def _get_common_styles() -> str:
 
 
 def _get_base_html(
-    title: str, background_gradient: str, body_content: str, additional_styles: str = ""
+    title: str,
+    background_gradient: str,
+    body_content: str,
+    additional_styles: str = "",
+    nonce: str = "",
 ) -> str:
     """Generate base HTML structure for payment pages.
 
@@ -261,6 +359,7 @@ def _get_base_html(
         background_gradient: CSS gradient for body background
         body_content: HTML content for the page body
         additional_styles: Additional CSS styles specific to the page
+        nonce: CSP nonce for the inline <style> block (empty = no nonce)
     """
     common_styles = _get_common_styles()
 
@@ -271,7 +370,7 @@ def _get_base_html(
         <title>{title}</title>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
+        <style{_nonce_attr(nonce)}>
             {common_styles}
             body {{
                 background: {background_gradient};
@@ -286,8 +385,12 @@ def _get_base_html(
     """
 
 
-def _get_success_html(session_id: str) -> str:
-    """Generate success HTML page with copy button."""
+def _get_success_html(session_id: str, nonce: str = "") -> str:
+    """Generate success HTML page with copy button.
+
+    ``session_id`` is encoded for each context it lands in: HTML-escaped
+    in the markup, JSON/JS-escaped in the script.
+    """
     additional_styles = """
         .icon {
             background: #10b981;
@@ -351,9 +454,9 @@ def _get_success_html(session_id: str) -> str:
             <p>Your payment has been captured and is ready to use.</p>
             <div class="session-id-container">
                 <div class="session-id" id="session-id-text">
-                    Session ID: {session_id}
+                    Session ID: {html.escape(session_id)}
                 </div>
-                <button class="copy-btn" id="copy-btn" onclick="copySessionId()">
+                <button class="copy-btn" id="copy-btn" type="button">
                     Copy
                 </button>
             </div>
@@ -362,9 +465,9 @@ def _get_success_html(session_id: str) -> str:
                 You can now retrieve it using the API and use it for your request.
             </div>
         </div>
-        <script>
+        <script{_nonce_attr(nonce)}>
             function copySessionId() {{
-                const sessionId = '{session_id}';
+                const sessionId = {_js_string(session_id)};
                 const btn = document.getElementById('copy-btn');
 
                 navigator.clipboard.writeText(sessionId).then(() => {{
@@ -386,6 +489,7 @@ def _get_success_html(session_id: str) -> str:
                     }}, 2000);
                 }});
             }}
+            document.getElementById('copy-btn').addEventListener('click', copySessionId);
         </script>
     """
 
@@ -394,11 +498,15 @@ def _get_success_html(session_id: str) -> str:
         background_gradient="linear-gradient(135deg, #667eea 0%, #764ba2 100%)",
         body_content=body_content,
         additional_styles=additional_styles,
+        nonce=nonce,
     )
 
 
-def _get_error_html(error: str) -> str:
-    """Generate error HTML page."""
+def _get_error_html(error: str, nonce: str = "") -> str:
+    """Generate error HTML page.
+
+    ``error`` is always HTML-escaped, so no caller can inject markup.
+    """
     additional_styles = """
         .icon {
             background: #ef4444;
@@ -425,7 +533,7 @@ def _get_error_html(error: str) -> str:
             <h1>Payment Error</h1>
             <p>There was a problem with your payment.</p>
             <div class="error-message">
-                {error}
+                {html.escape(error)}
             </div>
         </div>
     """
@@ -435,4 +543,5 @@ def _get_error_html(error: str) -> str:
         background_gradient="linear-gradient(135deg, #f87171 0%, #dc2626 100%)",
         body_content=body_content,
         additional_styles=additional_styles,
+        nonce=nonce,
     )
