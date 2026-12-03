@@ -13,8 +13,10 @@ to one cross-tenant attack vector that the fix closes.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import socket
 from contextlib import asynccontextmanager
 from typing import Any, cast
 from uuid import uuid4
@@ -24,6 +26,7 @@ import pytest
 import pytest_asyncio
 
 from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
+from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS, ReferenceLimitError
 from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
 from bindu.server.workers import manifest_worker as manifest_worker_module
@@ -280,7 +283,8 @@ class TestUnauthenticatedCaller:
 # ---------------------------------------------------------------------------
 
 OWNER_TEXT = "alice-private-history-7f3a"
-WEBHOOK = {"id": "hook-1", "url": "https://hooks.example/notify"}
+# IP literal (TEST-NET-3): webhook validation never needs a DNS lookup.
+WEBHOOK = {"id": "hook-1", "url": "https://203.0.113.7/notify"}
 WAIT = 5.0
 
 
@@ -380,17 +384,31 @@ async def _running_manager(backend):
             yield mgr, manifest
 
 
-WORKER_BACKENDS = [
-    "memory",
-    pytest.param(
-        "postgres",
-        marks=pytest.mark.xfail(
-            reason="DID-schema search_path is lost on pooled connections "
-            "reused under concurrency; tracked separately",
-            strict=False,
-        ),
-    ),
-]
+WORKER_BACKENDS = ["memory", "postgres"]
+
+
+@pytest.fixture(autouse=True)
+def _no_dns(monkeypatch):
+    """Fail any name lookup other than localhost or an IP literal, so these
+    tests never depend on (or leak to) a real resolver."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def guarded(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if name not in (None, "localhost"):
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                raise AssertionError(f"unexpected DNS lookup for {name!r}") from None
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", guarded)
+
+
+def test_dns_guard_blocks_name_lookups():
+    with pytest.raises(AssertionError, match="unexpected DNS lookup"):
+        socket.getaddrinfo("hooks.example", 443)
+    assert socket.getaddrinfo("127.0.0.1", 443)
 
 
 async def _wait_for_state(storage, task_id, state):
@@ -495,6 +513,30 @@ class TestTaskContinuationOwnership:
         assert registered == []
         assert mgr._push_manager.get_push_config(atid) is None
         assert await mgr.storage.load_webhook_config(atid) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ctx_choice", ["callers_own", "task_context", "new"])
+    async def test_other_owners_task_never_gets_push_config(
+        self, backend_manager, ctx_choice
+    ):
+        """End state with the real push manager (no spy): whatever order
+        validation and storage run in, nothing is registered or stored."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        bctx = actx if ctx_choice == "task_context" else uuid4()
+        if ctx_choice == "callers_own":
+            await mgr.send_message(
+                _send_request(uuid4(), bctx, uuid4()), caller_did=BOB
+            )
+
+        resp = await mgr.send_message(
+            _with_push_config(_send_request(uuid4(), bctx, atid), WEBHOOK),
+            caller_did=BOB,
+        )
+        assert "error" in resp and "result" not in resp
+        assert mgr._push_manager.get_push_config(atid) is None
+        assert await mgr.storage.load_webhook_config(atid) is None
+        assert await _snapshot(mgr.storage, atid) == ("input-required", 1)
 
     @pytest.mark.asyncio
     async def test_owner_continues_input_required_task(
@@ -799,6 +841,110 @@ class TestReferenceTaskOwnership:
         blob = json.dumps(history, default=str)
         assert OWNER_TEXT in blob
         assert "next" in blob
+
+
+class TestReferenceTaskLimits:
+    """reference_task_ids is capped and de-duplicated before storage is
+    touched; the worker loads each referenced task once."""
+
+    @staticmethod
+    def _message(context_id, task_id, refs):
+        msg = _send_request(uuid4(), context_id, task_id)["params"]["message"]
+        msg["reference_task_ids"] = refs
+        return msg
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("count", [MAX_REFERENCE_TASK_IDS + 1, 40_000])
+    async def test_over_limit_refused_cleanly(self, backend_manager, count):
+        mgr = backend_manager
+        ctx, tid = uuid4(), uuid4()
+        refs = [str(uuid4()) for _ in range(count)]
+        with pytest.raises(ReferenceLimitError) as exc:
+            await mgr.storage.submit_task(
+                ctx, self._message(ctx, tid, refs), caller_did=ALICE
+            )
+        text = str(exc.value)
+        assert str(MAX_REFERENCE_TASK_IDS) in text
+        for marker in ("SELECT", "WHERE", "sqlalchemy", "asyncpg", "relation"):
+            assert marker not in text
+        assert await mgr.storage.load_task(tid) is None
+        assert await mgr.storage.get_context_owner(ctx) is None
+
+    @pytest.mark.asyncio
+    async def test_duplicates_collapsed_and_limit_counts_raw_list(
+        self, backend_manager
+    ):
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state="completed")
+        other = uuid4()
+        refs = [str(atid)] * (MAX_REFERENCE_TASK_IDS - 1) + [str(other)]
+
+        tid = uuid4()
+        task = await mgr.storage.submit_task(
+            actx, self._message(actx, tid, refs), caller_did=ALICE
+        )
+        assert [str(r) for r in task["history"][0]["reference_task_ids"]] == [
+            str(atid),
+            str(other),
+        ]
+        stored = await mgr.storage.load_task(tid)
+        assert [str(r) for r in stored["history"][0]["reference_task_ids"]] == [
+            str(atid),
+            str(other),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_worker_loads_each_reference_once(self, backend_manager):
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state="completed")
+        tid = uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), actx, tid, "next"), caller_did=ALICE
+        )
+        stored = await mgr.storage.load_task(tid)
+        # A row stored before de-duplication existed.
+        stored["history"][0]["reference_task_ids"] = [atid, str(atid), atid]
+        worker = ManifestWorker(
+            scheduler=mgr.scheduler,
+            storage=mgr.storage,
+            manifest=cast(Any, MockManifest()),
+        )
+        history = await worker._build_complete_message_history(stored)
+        assert json.dumps(history, default=str).count(OWNER_TEXT) == 1
+
+    @pytest.mark.asyncio
+    async def test_worker_ignores_references_when_task_is_gone(self, backend_manager):
+        """With auth off every owner is None; a current task that no longer
+        exists must not be treated as a None owner."""
+        mgr = backend_manager
+        ctx, ref_tid = uuid4(), uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), ctx, ref_tid, OWNER_TEXT), caller_did=None
+        )
+        vanished = {
+            "id": uuid4(),
+            "context_id": ctx,
+            "kind": "task",
+            "status": {"state": "submitted"},
+            "history": [
+                {
+                    "message_id": uuid4(),
+                    "role": "user",
+                    "kind": "message",
+                    "parts": [{"kind": "text", "text": "orphan"}],
+                    "reference_task_ids": [ref_tid],
+                }
+            ],
+        }
+        worker = ManifestWorker(
+            scheduler=mgr.scheduler,
+            storage=mgr.storage,
+            manifest=cast(Any, MockManifest()),
+        )
+        history = await worker._build_complete_message_history(cast(Any, vanished))
+        blob = json.dumps(history, default=str)
+        assert OWNER_TEXT not in blob
+        assert "orphan" in blob
 
 
 class TestOwnershipWithRunningWorker:
