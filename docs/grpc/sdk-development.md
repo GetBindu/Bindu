@@ -70,23 +70,27 @@ Output: RegisterAgentResponse { success, agent_id, did, agent_url, error }
 
 The `config_json` is a JSON string matching the Python `bindufy()` config format. This is intentional — the config schema lives in one place (Python), and SDKs just serialize to JSON.
 
+Only the agent-level part of that format is accepted over gRPC: `author`, `name`, `id`, `description`, `version`, `kind`, `deployment` (`url`, `expose`, `protocol_version`, `cors_origins`), `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url` and `agent_trust`. The core drops every other key and logs its name. Keys like `vault`, `auth`, `storage` or `oltp_endpoint` configure the core process itself, which may serve other agents too, so they come from the core's own environment, never from a registration. Send skills in the request's `skills` field, not in the config. `name` is required.
+
 **Heartbeat** — call every 30 seconds to signal liveness.
 
 ```
 Input: HeartbeatRequest { agent_id, timestamp }
 ```
 
-**UnregisterAgent** — call on shutdown to remove the agent.
+**UnregisterAgent** — call on shutdown (SIGINT/SIGTERM) to remove the agent, with a short deadline (the TypeScript SDK uses 2 seconds) so a dead core cannot block your exit.
 
 ```
 Input: UnregisterAgentRequest { agent_id }
 ```
 
+Why it matters: while an entry is live, the core refuses the same name from a different author. If your agent restarts under the same author, the core accepts the new registration right away, even from a new callback port, so unregistering is not needed for that. It frees the name promptly for everything else and stops the core from routing tasks to a handler that is gone.
+
 ### Authenticate every call with a bearer token
 
-Port 3774 can create agents, pick their DID key folder and remove live agents, so the core checks a shared secret. Your SDK owns that secret:
+Port 3774 can create agents, pick their DID key folder and remove any live agent, so the core checks a shared secret. Whoever holds it administers that core: the token says "you may call this port", not "you own this agent". Your SDK owns that secret:
 
-1. **Generate a token on every launch.** Use at least 32 bytes from a cryptographic RNG (the TypeScript SDK does `crypto.randomBytes(32).toString("base64url")`). If `GRPC__TOKEN` is already set in the environment, use that instead: it means the operator runs the core themselves.
+1. **Generate a token on every launch.** Use at least 32 bytes from a cryptographic RNG; a core bound off loopback refuses tokens shorter than 32 characters (the TypeScript SDK does `crypto.randomBytes(32).toString("base64url")`). If `GRPC__TOKEN` is already set in the environment, use that instead: it means the operator runs the core themselves.
 2. **Pass it to the core through the environment, never argv.** Set `GRPC__TOKEN=<token>` in the child process's environment. Any local user can read another process's arguments with `ps`; they cannot read its environment.
 3. **Send it on every call** as gRPC metadata:
 
@@ -99,13 +103,15 @@ Port 3774 can create agents, pick their DID key folder and remove live agents, s
 
 Compatibility works in both directions. A core without a token ignores the metadata, so a new SDK still works against an old core. A new core on loopback with no token configured accepts calls without metadata, so an old SDK still works locally. Off loopback, a core refuses to start without a token, so an old SDK cannot talk to a networked core until it is upgraded.
 
+**The Kotlin SDK does not send a token yet.** It spawns its core without `GRPC__TOKEN`, so that core runs token-less on loopback (it logs a warning saying so). Your agent works, but any user or process on the same machine can register, heartbeat and unregister agents on that core. On a single-user laptop that is usually fine. On a shared machine, start the core yourself with `GRPC__TOKEN` set and wait for Kotlin SDK support before pointing a Kotlin agent at it: a token-protected core answers the Kotlin SDK with `UNAUTHENTICATED`.
+
 **Errors to handle in RegisterAgent:**
 
 | Status | Meaning |
 |---|---|
 | `UNAUTHENTICATED` | Wrong or missing token. Tell the user to set `GRPC__TOKEN` to the core's token. |
-| `INVALID_ARGUMENT` | The agent name is not a single folder name: it contains `/`, `\` or NUL, is `.`/`..`, is empty, or is longer than 128 characters. Spaces and Unicode are fine. |
-| `ALREADY_EXISTS` | A live agent (heartbeat in the last 90 seconds) with a different author or callback address already holds this name or agent ID. |
+| `INVALID_ARGUMENT` | The name is missing or not a single folder name: it contains `/`, `\`, control characters or line breaks, is `.`/`..`, is empty, or is longer than 128 characters or 255 UTF-8 bytes. Spaces, punctuation and emoji are fine. |
+| `ALREADY_EXISTS` | A live agent (heartbeat in the last 90 seconds) with a *different author* already holds this name or agent ID. The same author re-registers without error. |
 
 ## Step 4: Implement Core Launcher
 
@@ -115,8 +121,9 @@ The SDK needs to start the Python core as a child process. The logic:
 2. If not, check if `uv` is available
 3. If not, fall back to `python3 -m bindu.cli`
 4. Spawn: `<command> serve --grpc --grpc-port 3774`, with `GRPC__TOKEN` and `GRPC__HOST=127.0.0.1` in the child's environment (see Step 3)
-5. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s)
-6. On parent exit (Ctrl+C), kill the child process
+5. If `:3774` already accepts connections before you spawn, do not spawn a second core: register with the one that is running (it needs its own token in `GRPC__TOKEN`). The core sets `SO_REUSEPORT` off, so a second core on a taken port exits instead of sharing it.
+6. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s). If the child exits first, fail at once with its exit code; do not wait for the timeout.
+7. On SIGINT/SIGTERM: call `UnregisterAgent`, then exit; kill the child process on exit
 
 ## Step 5: Implement `bindufy()`
 
@@ -132,6 +139,7 @@ function bindufy(config, handler):
     result = register_agent(config, skills, callback_address="localhost:{callback_port}",
                             metadata={"authorization": "Bearer " + token})
     start_heartbeat_loop(result.agent_id, token)
+    on_signal(SIGINT, SIGTERM): unregister_agent(result.agent_id, token, timeout=2s); exit()
     print("Agent registered! A2A URL: {result.agent_url}")
 ```
 

@@ -60,13 +60,27 @@ That's it. Your agent is now a microservice at `http://localhost:3773` with DID,
 
 When you call `bindufy(config, handler)`, the SDK:
 
-1. **Launches the Bindu Python core** as a child process (gRPC on `:3774`)
+1. **Launches the Bindu Python core** as a child process (gRPC on `127.0.0.1:3774`), handing it a fresh random token
 2. **Starts a gRPC server** for your handler (dynamic port)
 3. **Reads skill files** from your project directory
-4. **Registers your agent** with the core via `RegisterAgent` gRPC call
+4. **Registers your agent** with the core via `RegisterAgent` gRPC call, sending the token
 5. **Core runs full bindufy logic**: DID key generation, auth setup, x402 payments, manifest creation
 6. **Core starts HTTP/A2A server** on the configured port (`:3773`)
 7. **Returns** your agent ID, DID, and A2A URL
+8. **On Ctrl+C / SIGTERM**, unregisters the agent and stops the core
+
+## The core token
+
+The core's registration port (`:3774`) can register, re-register and remove agents, so it only answers callers that know its token. You don't have to do anything about this: on every launch the SDK generates a 256-bit random token, gives it to the core it spawns through the `GRPC__TOKEN` environment variable (never on the command line, where `ps` would show it), and sends it as `authorization: Bearer <token>` on every call.
+
+You only touch it in two cases:
+
+- **You run the core yourself** (`bindu serve --grpc`), for example to share one core between agents. Start the core with `GRPC__TOKEN=<secret>` and run your agent with the same `GRPC__TOKEN`. The SDK sees the port is taken, starts no second core, and registers with yours. Without the right token you get `Registration failed: ... UNAUTHENTICATED`.
+- **The core is on another machine.** The core requires a token of at least 32 characters there (for example `openssl rand -base64 32`). The token travels unencrypted, so keep that link on a private network.
+
+Anyone who has the token can register and remove every agent on that core, so treat it like an admin password. If you start a core by hand on loopback without a token, any user on the machine can do that; the core prints a warning saying so.
+
+Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment.
 
 When a message arrives via A2A HTTP, the core's worker calls your handler over gRPC. Your handler runs, returns a response, and the core sends it back to the client. You never touch gRPC, HTTP, or A2A — it's all handled internally.
 

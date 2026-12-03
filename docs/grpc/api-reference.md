@@ -10,6 +10,8 @@ Lives in the Bindu core. SDKs call this to register and manage agents.
 
 **Authentication.** When the core has `GRPC__TOKEN` set, every BinduService call must carry the metadata `authorization: Bearer <token>`; otherwise it fails with `UNAUTHENTICATED`. The TypeScript SDK generates the token and passes it to the core it spawns, so you only set it yourself when you run the core separately. See [SDK development](sdk-development.md#authenticate-every-call-with-a-bearer-token).
 
+Every caller that gets past this check administers the core: it can register any name, heartbeat any agent and unregister any agent. There is no per-agent ownership. With no token on a loopback core, that means every local user.
+
 #### `RegisterAgent`
 
 The main entry point. SDK sends config + skills, core runs the full bindufy pipeline and returns the agent's identity.
@@ -33,6 +35,10 @@ message RegisterAgentRequest {
   "execution_cost": {"amount": "1000000", "token": "USDC"}
 }
 ```
+
+Only agent-level keys are accepted (`author`, `name`, `id`, `description`, `version`, `kind`, `deployment`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url`, `agent_trust`; inside `deployment`: `url`, `expose`, `protocol_version`, `cors_origins`). Anything else, such as `vault`, `auth`, `storage` or `oltp_endpoint`, is dropped and its name logged. `name` is required.
+
+**Errors:** `INVALID_ARGUMENT` (missing or unusable name), `ALREADY_EXISTS` (a live agent of a *different author* holds the name or agent ID; the same author re-registers fine), `UNAUTHENTICATED` (token).
 
 **Response:**
 ```protobuf
@@ -181,7 +187,7 @@ Environment variables for the gRPC server:
 |----------|---------|-------------|
 | `GRPC__ENABLED` | `false` | Enable gRPC server |
 | `GRPC__HOST` | `127.0.0.1` | Bind address. Loopback by default; anything else needs `GRPC__TOKEN` |
-| `GRPC__TOKEN` | unset | Shared bearer token. When set, every call must send `authorization: Bearer <token>` |
+| `GRPC__TOKEN` | unset | Shared bearer token. When set, every call must send `authorization: Bearer <token>`. Whitespace is trimmed; at least 32 characters off loopback |
 | `GRPC__ALLOW_INSECURE` | `false` | Start on a non-loopback host without a token (logs a loud warning) |
 | `GRPC__PORT` | `3774` | Server port |
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size |

@@ -38,12 +38,13 @@ The SDK finds and launches the Python core automatically. You don't start it man
 1. SDK reads your skill files (yaml/markdown) from disk
 2. SDK starts a gRPC server on a random port — this is where the core will call your handler
 3. SDK generates a random token and spawns `bindu serve --grpc` as a child process, passing the token as `GRPC__TOKEN` in its environment (not on the command line, where `ps` would show it) and binding it to `127.0.0.1`
-4. SDK waits for the core's gRPC server to be ready on `:3774`
+4. SDK waits for the core's gRPC server to be ready on `:3774`. If the core exits first, `bindufy()` fails with the exit code. If something already listens on `:3774`, the SDK starts no core and registers with that one (set `GRPC__TOKEN` to its token if it has one)
 5. SDK calls `RegisterAgent` with your config, skills, and callback address, sending `authorization: Bearer <token>` (heartbeats carry it too)
 6. Core runs the full bindufy pipeline — DID, auth, x402, manifest, HTTP server
 7. SDK receives the agent ID, DID, and A2A URL
 8. SDK starts a heartbeat loop (every 30 seconds)
 9. You see "Waiting for messages..."
+10. On Ctrl+C or SIGTERM, the SDK unregisters the agent, stops its handler server and exits; the core child process stops with it
 
 When a message arrives via A2A HTTP, the core calls your handler over gRPC. You process it, return a string, and the core sends it back to the client with a DID signature.
 

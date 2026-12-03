@@ -22,23 +22,29 @@ For short answers (< 2 seconds), this doesn't matter. For long responses (analys
 3. Update SDK `AgentHandler` to support streaming handlers
 4. Add E2E tests for streaming round-trips
 
-## No TLS (but the port is authenticated)
+## No TLS, and whoever can call port 3774 runs the core
 
 gRPC connections use `grpc.insecure_channel`. Traffic between the core and SDK is unencrypted, and port 3774 has no mTLS wired yet.
 
-**This port is network-exposed if you let it be.** Earlier versions of this page said there was no network exposure. That was wrong: the core used to bind `0.0.0.0:3774` with no authentication, so anyone who could reach the port could register agents, reuse another agent's DID key folder, or unregister live agents. Here is what protects you now:
+**Treat the registration port as an admin port.** Anyone who can call it can register an agent under any name (and so pick which DID key folder it uses), heartbeat any agent, and unregister any agent. The core does not know which caller "owns" which agent: author, name and agent ID are all chosen by the caller and visible in the agent card, so they can be copied. Earlier versions of this page said there was no network exposure. That was wrong: the core used to bind `0.0.0.0:3774` with no authentication. Here is what decides who can call the port now:
 
 | Layer | What it does |
 |---|---|
 | Loopback bind | `GRPC__HOST` defaults to `127.0.0.1`. Other machines cannot connect at all. |
-| Bearer token | With `GRPC__TOKEN` set, every call (`RegisterAgent`, `Heartbeat`, `UnregisterAgent`) must send `authorization: Bearer <token>`, or it gets `UNAUTHENTICATED`. The TypeScript SDK generates a fresh token on every launch and passes it to the core it spawns, so you configure nothing. |
-| Fail-closed startup | If you bind anything other than loopback without a token, the core refuses to start. `GRPC__ALLOW_INSECURE=1` overrides this and logs a loud warning; use it only on a network you fully control. |
-| Name validation | The agent name must be a single folder name under `.bindu/agents/` (no `/`, `\`, `..`, NUL, at most 128 characters). Anything else gets `INVALID_ARGUMENT` before a directory is created. |
-| No takeovers | A name or agent ID held by a live agent with a different author or callback gets `ALREADY_EXISTS`. |
+| Bearer token | With `GRPC__TOKEN` set, every call (`RegisterAgent`, `Heartbeat`, `UnregisterAgent`) must send `authorization: Bearer <token>`, or it gets `UNAUTHENTICATED`. The TypeScript SDK generates a fresh 43-character token on every launch and passes it to the core it spawns, so you configure nothing. Everyone who holds the token is an administrator of that core. |
+| No token on loopback | If you start the core yourself on loopback without `GRPC__TOKEN`, any user or process on the machine can call it. The core logs a warning at startup that says so. On a shared machine, set a token. |
+| Fail-closed startup | Off loopback, the core refuses to start without a token of at least 32 characters (surrounding whitespace is ignored; a blank token counts as none). `GRPC__ALLOW_INSECURE=1` lets it start with no token at all and logs a loud warning; use it only on a network you fully control. |
+| Config allowlist | `RegisterAgent` keeps only the config keys an SDK needs (name, author, description, version, deployment URL, capabilities, execution cost, and similar). Keys that would point the core's own settings somewhere else (`vault`, `auth`, `storage`, `scheduler`, `sentry`, `oltp_*`, `global_webhook_*`, `negotiation`, `private_skills`, `key_password`, `recreate_keys`, ...) are dropped and their names logged. Set those on the core itself, through its environment. |
+| Name validation | The agent name must be a single folder name under `.bindu/agents/`: no `/`, `\`, `..`, control characters or line breaks, at most 128 characters and 255 bytes. Anything else gets `INVALID_ARGUMENT` before a directory is created. |
+| Name collisions | While an agent is live (a heartbeat in the last 90 seconds), a registration with the same name or agent ID and a *different* author gets `ALREADY_EXISTS`. The same author can re-register at once, also from a new callback port, which is what a restarted SDK does. This stops two different agents from sharing a key folder by accident. It does not stop a caller who copies the author, or who unregisters the agent first. |
 
-**Why it's okay for now:** the SDK spawns the core as a child process on the same machine, bound to loopback, with a per-launch token. Nothing leaves the host.
+**Why it's okay for now:** the SDK spawns the core as a child process on the same machine, bound to loopback, with a per-launch token that only it knows. Nothing leaves the host, and no other local user can call the core.
 
-**When it matters:** if you run the core and SDK on different machines. Set the same `GRPC__TOKEN` on both sides and bind `GRPC__HOST` to a private interface. The token still crosses the wire in plaintext, so keep that link on a private network or a VPN until TLS/mTLS lands.
+**When it matters:**
+
+- You run one core for several agents (`bindu serve --grpc` by hand). Every SDK that connects needs the token, and every one of them can unregister the others. Run one core per trust boundary.
+- You run the core and SDK on different machines. Set the same `GRPC__TOKEN` on both sides and bind `GRPC__HOST` to a private interface. The token still crosses the wire in plaintext, so keep that link on a private network or a VPN until TLS/mTLS lands.
+- You stop an agent and someone else registers its name. Once the old entry is gone (unregistered, or no heartbeat for 90 seconds), the name is free, and the new registration uses the same key folder, so it gets the same DID. Per-agent ownership needs a protocol change and is not implemented yet.
 
 ## No Automatic Reconnection
 
@@ -80,7 +86,7 @@ If you run two instances of the same TypeScript agent, each one registers separa
 | Multi-language | Python only | any language |
 | File/binary parts | works (raw A2A parts) | **flattened to text** |
 | Latency overhead | 0ms | 1-5ms |
-| TLS | N/A (in-process) | **not implemented** (loopback + bearer token instead) |
+| TLS | N/A (in-process) | **not implemented** (loopback + bearer token instead; token holders administer the core) |
 | Auto-reconnection | N/A (in-process) | **not implemented** |
 
 The bottom line: gRPC agents have **near-full feature parity** with Python agents for the core functionality (DID, auth, payments, skills). The message contract differs in one important way: Python handlers receive raw A2A messages with `parts` intact (including file bytes), while the gRPC proto `ChatMessage` only carries `{role, content}` strings — so file parts are text-extracted (PDF/txt/docx) or replaced with an `[Unsupported file type: ...]` placeholder at the wire boundary, and messages with no extractable text (e.g. data-part-only) are dropped from the gRPC request. Vision/file agents that need raw bytes must be Python handlers until the proto grows a parts field. The remaining gaps are streaming, security, and resilience — all planned for future releases.

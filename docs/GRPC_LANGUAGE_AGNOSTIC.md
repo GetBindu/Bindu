@@ -320,7 +320,9 @@ flowchart TD
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GRPC__ENABLED` | `false` | Enable gRPC server (set automatically by `bindu serve --grpc`) |
-| `GRPC__HOST` | `0.0.0.0` | gRPC server bind host |
+| `GRPC__HOST` | `127.0.0.1` | gRPC server bind host. Loopback by default; any other host needs `GRPC__TOKEN` |
+| `GRPC__TOKEN` | unset | Bearer token every call must send as `authorization: Bearer <token>` (at least 32 characters off loopback) |
+| `GRPC__ALLOW_INSECURE` | `false` | Start off loopback without a token (logs a loud warning) |
 | `GRPC__PORT` | `3774` | gRPC server port |
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size for gRPC server |
 | `GRPC__MAX_MESSAGE_LENGTH` | `4194304` | Max gRPC message size (4MB) |
@@ -391,7 +393,8 @@ uv run bindu serve --grpc
 You should see:
 
 ```
-INFO  gRPC server started on 0.0.0.0:3774
+WARNING  gRPC registration port on 127.0.0.1 has no GRPC__TOKEN: any user or process on this machine can register, heartbeat and unregister agents on this core. ...
+INFO  gRPC server started on grpc://127.0.0.1:3774 (bearer token not configured)
 INFO  Waiting for SDK agent registrations...
 ```
 
