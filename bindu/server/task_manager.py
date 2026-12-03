@@ -175,6 +175,7 @@ class TaskManager:
             storage=self.storage,
             error_response_creator=self._create_error_response,
             anonymous_list_allowed=self.anonymous_list_allowed,
+            push_manager=self._push_manager,
         )
 
         return self
@@ -356,5 +357,5 @@ class TaskManager:
     ) -> DeleteTaskPushNotificationConfigResponse:
         """Delete a push notification configuration for a task."""
         return await self._push_manager.delete_task_push_notification(
-            request, caller_did=caller_did
+            request, delete_from_storage=True, caller_did=caller_did
         )

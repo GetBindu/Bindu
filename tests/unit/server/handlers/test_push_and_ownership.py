@@ -7,14 +7,17 @@ non-loopback connect.
 
 from __future__ import annotations
 
+import contextlib
 import socket
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
 from bindu.server.handlers.message_handlers import STORAGE_REJECTED_MESSAGE
+from bindu.server.notifications.push_manager import PushNotificationManager
 from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
 from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
 from bindu.server.storage.memory_storage import InMemoryStorage
@@ -180,3 +183,101 @@ class TestErrorMessagesAfterMerge:
         assert response["error"]["message"] == STORAGE_REJECTED_MESSAGE
         assert str(alice_task) not in str(response)
         await _assert_nothing_for(manager, alice_task)
+
+
+@contextlib.contextmanager
+def _stalled_listener():
+    """A loopback port (in this workstream's band) that never answers."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    for port in range(3850, 3860):
+        try:
+            server.bind(("127.0.0.1", port))
+            break
+        except OSError:
+            continue
+    else:
+        server.close()
+        pytest.fail("No free port in 3850-3859")
+    server.listen(64)
+    try:
+        yield port
+    finally:
+        server.close()
+
+
+def _with_url(request, url, config_id):
+    config = request["params"]["configuration"]["push_notification_config"]
+    config["url"] = url
+    config["id"] = config_id
+    return request
+
+
+class TestClearAndDeleteForgetWebhooks:
+    @pytest.mark.asyncio
+    async def test_context_clear_forgets_config_storage_and_queue(self, manager):
+        """TaskManager.clear_context drops the cleared tasks' webhooks entirely."""
+        push = manager._push_manager
+        with _stalled_listener() as port:
+            url = f"http://127.0.0.1:{port}/h"
+            context_id, task_id = uuid4(), uuid4()
+            response = await manager.send_message(
+                _with_url(_request(context_id, task_id), url, str(uuid4())),
+                caller_did=ALICE,
+            )
+            assert "result" in response
+            assert await manager.storage.load_webhook_config(task_id) is not None
+            for i in range(4):
+                await push.notify_lifecycle(task_id, context_id, f"s{i}", False)
+            assert push._dispatcher.pending() == 4  # one being sent, three queued
+
+            clear = {
+                "jsonrpc": "2.0",
+                "id": "clear-1",
+                "method": "contexts/clear",
+                "params": {"context_id": str(context_id)},
+            }
+            # Someone else's clear is refused and forgets nothing.
+            assert "error" in await manager.clear_context(clear, caller_did=BOB)
+            assert push.get_push_config(task_id) is not None
+
+            with patch("bindu.utils.notifications.logger") as mock_logger:
+                assert "result" in await manager.clear_context(clear, caller_did=ALICE)
+
+            assert push.get_push_config(task_id) is None
+            assert await manager.storage.load_webhook_config(task_id) is None
+            assert len(push._dispatcher._queues.get(task_id, [])) <= 1
+            lines = [c.args[0] for c in mock_logger.warning.call_args_list]
+            assert lines == [
+                f"Dropped 3 queued push notifications for destination "
+                f"'127.0.0.1:{port}': the task's webhook was removed or replaced"
+            ]
+            await push.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_deleted_long_running_config_stays_deleted_after_restart(
+        self, manager
+    ):
+        """tasks/pushNotificationConfig/delete also removes the stored copy."""
+        context_id, task_id, config_id = uuid4(), uuid4(), str(uuid4())
+        response = await manager.send_message(
+            _with_url(_request(context_id, task_id), WEBHOOK_URL, config_id),
+            caller_did=ALICE,
+        )
+        assert "result" in response
+        assert await manager.storage.load_webhook_config(task_id) is not None
+
+        delete = {
+            "jsonrpc": "2.0",
+            "id": "del-1",
+            "method": "tasks/pushNotificationConfig/delete",
+            "params": {"id": task_id, "push_notification_config_id": config_id},
+        }
+        result = await manager.delete_task_push_notification(delete, caller_did=ALICE)
+        assert "error" not in result
+
+        assert await manager.storage.load_webhook_config(task_id) is None
+        restarted = PushNotificationManager(
+            manifest=manager.manifest, storage=manager.storage
+        )
+        await restarted.initialize()
+        assert restarted.get_push_config(task_id) is None

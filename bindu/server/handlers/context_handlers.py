@@ -41,6 +41,7 @@ class ContextHandlers:
     # Whether a caller without an identity may list contexts. The
     # application decides this once at startup from its bind URL.
     anonymous_list_allowed: bool = False
+    push_manager: Any | None = None
 
     async def list_contexts(
         self,
@@ -112,12 +113,18 @@ class ContextHandlers:
             )
 
         try:
+            removed = await self.storage.list_tasks_by_context(context_id)
             await self.storage.clear_context(context_id)
         except ValueError as e:
             # Context not found (e.g. in-memory impl raises for missing ID)
             return self.error_response_creator(
                 ClearContextsResponse, request["id"], ContextNotFoundError, str(e)
             )
+
+        # Cleared tasks lose their webhooks too: config, stored copy, queue.
+        if self.push_manager is not None:
+            for task in removed:
+                await self.push_manager.forget_task(task["id"])
 
         # The declared response type is `JSONRPCResponse[Context, ...]` but
         # this endpoint returns a simple success message rather than a Context
