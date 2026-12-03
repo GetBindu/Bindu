@@ -1,15 +1,24 @@
-// Tests for the SDK <-> core bearer-token handshake (GHSA-cppq-53fg-28gf).
+// Tests for the SDK <-> core bearer-token handshake and the core lifecycle.
 // Run with `npm test` (builds first, then `node --test test/`).
 "use strict";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("fs");
+const net = require("net");
+const os = require("os");
 const path = require("path");
+const { spawn } = require("child_process");
 const grpc = require("@grpc/grpc-js");
 const protoLoader = require("@grpc/proto-loader");
 
 const { resolveCoreToken, authMetadata, CORE_TOKEN_ENV } = require("../dist/auth");
-const { buildCoreSpawnSpec } = require("../dist/core-launcher");
+const {
+  buildCoreSpawnSpec,
+  isPortOpen,
+  launchCore,
+  CorePortInUseError,
+} = require("../dist/core-launcher");
 const { registerAgent, sendHeartbeat, unregisterAgent } = require("../dist/client");
 
 const PROTO_PATH = path.resolve(__dirname, "..", "proto", "agent_handler.proto");
@@ -17,12 +26,12 @@ const binduGrpc = grpc.loadPackageDefinition(
   protoLoader.loadSync(PROTO_PATH, { keepCase: true, defaults: true })
 ).bindu.grpc;
 
-/** Start a fake core that records the authorization metadata of each call. */
+/** Start a fake core that records each call's method and authorization. */
 function startFakeCore(requiredToken) {
   const seen = [];
   const check = (call) => {
     const values = call.metadata.get("authorization");
-    seen.push({ method: call.getPath(), authorization: values[0] });
+    seen.push({ method: call.getPath(), authorization: values[0], request: call.request });
     if (requiredToken && values[0] !== `Bearer ${requiredToken}`) {
       return { code: grpc.status.UNAUTHENTICATED, message: "bad token" };
     }
@@ -49,7 +58,17 @@ function startFakeCore(requiredToken) {
   return new Promise((resolve, reject) => {
     server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, port) => {
       if (err) return reject(err);
-      resolve({ server, address: `127.0.0.1:${port}`, seen });
+      resolve({ server, port, address: `127.0.0.1:${port}`, seen });
+    });
+  });
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
     });
   });
 }
@@ -59,6 +78,7 @@ test("resolveCoreToken generates a fresh 256-bit token per launch", () => {
   const b = resolveCoreToken({});
   assert.notEqual(a, b);
   assert.equal(Buffer.from(a, "base64url").length, 32);
+  assert.ok(a.length >= 32, "long enough for a non-loopback core");
 });
 
 test("resolveCoreToken honours an operator-provided GRPC__TOKEN", () => {
@@ -70,7 +90,7 @@ test("authMetadata sets a Bearer header only when there is a token", () => {
   assert.deepEqual(authMetadata(undefined).get("authorization"), []);
 });
 
-test("B-S12: token goes to the core via env, never argv", () => {
+test("the token goes to the core via env, never argv", () => {
   const token = "super-secret-token-value";
   for (const [binduPath, uv] of [["/usr/local/bin/bindu", false], [null, true], [null, false]]) {
     const spec = buildCoreSpawnSpec(3824, token, { PATH: "/bin" }, binduPath, uv);
@@ -120,13 +140,124 @@ test("a token-protected core rejects a wrong token with a helpful error", async 
   }
 });
 
-test("B-S10: calls without a token still work against a token-less core", async () => {
+test("calls without a token still work against a token-less core", async () => {
   const core = await startFakeCore(null);
   try {
     const result = await registerAgent(core.address, "{}", [], "localhost:1");
     assert.equal(result.agentId, "id-1");
     assert.equal(core.seen[0].authorization, undefined);
   } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("unregisterAgent gives up after its deadline", async () => {
+  // A listener that accepts TCP but never speaks HTTP/2.
+  const sockets = [];
+  const silent = net.createServer((sock) => sockets.push(sock));
+  await new Promise((r) => silent.listen(0, "127.0.0.1", r));
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      unregisterAgent(`127.0.0.1:${silent.address().port}`, "id-1", "t", 300)
+    );
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    sockets.forEach((sock) => sock.destroy());
+    silent.close();
+  }
+});
+
+test("isPortOpen tells a listening port from a free one", async () => {
+  const core = await startFakeCore(null);
+  try {
+    assert.equal(await isPortOpen(core.port, "127.0.0.1"), true);
+  } finally {
+    core.server.forceShutdown();
+  }
+  assert.equal(await isPortOpen(await freePort(), "127.0.0.1"), false);
+});
+
+test("launchCore does not start a second core on a port that is taken", async () => {
+  const core = await startFakeCore(null);
+  try {
+    await assert.rejects(launchCore(core.port, 3773, "t"), (err) => {
+      assert.ok(err instanceof CorePortInUseError);
+      assert.match(err.message, /already in use/);
+      assert.match(err.message, /GRPC__TOKEN/);
+      return true;
+    });
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("launchCore fails clearly when the core exits before its port is ready", async () => {
+  // A fake `bindu` executable that dies at once, like a core that cannot bind.
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "bindu-fake-"));
+  const fake = path.join(binDir, "bindu");
+  fs.writeFileSync(fake, "#!/bin/sh\necho 'cannot bind' >&2\nexit 3\n", { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${savedPath}`;
+  const started = Date.now();
+  try {
+    await assert.rejects(launchCore(await freePort(), 3773, "t"), (err) => {
+      assert.match(err.message, /exited \(code 3\) before its gRPC port \d+ was ready/);
+      return true;
+    });
+    assert.ok(Date.now() - started < 10000, "did not wait for the 30s timeout");
+  } finally {
+    process.env.PATH = savedPath;
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("bindufy() registers with the token and unregisters on SIGTERM", async () => {
+  const token = resolveCoreToken({});
+  const core = await startFakeCore(token);
+  const script = `
+    const { bindufy } = require(${JSON.stringify(path.resolve(__dirname, "..", "dist"))});
+    bindufy({
+      author: "dev@example.com",
+      name: "lifecycle-agent",
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "127.0.0.1:${core.port}",
+    }, async () => "ok").then(() => console.log("READY"));
+  `;
+  const child = spawn(process.execPath, ["-e", script], {
+    env: { ...process.env, [CORE_TOKEN_ENV]: token },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (d) => (output += d));
+  child.stderr.on("data", (d) => (output += d));
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no READY:\n${output}`)), 15000);
+      child.stdout.on("data", () => {
+        if (output.includes("READY")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once("exit", (code) => reject(new Error(`exited ${code}:\n${output}`)));
+    });
+    assert.match(output, /already in use/, "used the running core, did not spawn one");
+
+    const exitCode = await new Promise((resolve) => {
+      child.once("exit", (code) => resolve(code));
+      child.kill("SIGTERM");
+    });
+    assert.equal(exitCode, 0, output);
+
+    const methods = core.seen.map((s) => s.method.split("/").pop());
+    assert.deepEqual(methods, ["RegisterAgent", "UnregisterAgent"]);
+    assert.ok(core.seen.every((s) => s.authorization === `Bearer ${token}`));
+    assert.equal(core.seen[1].request.agent_id, "id-1");
+    const sent = JSON.parse(core.seen[0].request.config_json);
+    assert.equal(sent.name, "lifecycle-agent");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
     core.server.forceShutdown();
   }
 });

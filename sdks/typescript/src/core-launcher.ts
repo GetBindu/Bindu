@@ -13,47 +13,69 @@ import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
 import { CORE_TOKEN_ENV } from "./auth";
 
-/** Check if a port is open (gRPC server is ready). */
+/** Return true if something already accepts TCP connections on the port. */
+export function isPortOpen(
+  port: number,
+  host: string = "localhost",
+  timeoutMs: number = 1000
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    const done = (open: boolean) => {
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+    socket.once("timeout", () => done(false));
+    socket.connect(port, host);
+  });
+}
+
+/**
+ * Poll until the port accepts connections.
+ *
+ * Rejects after `timeoutMs`; stops quietly (resolving) once `stopped()`
+ * returns true, so a lost race leaves no timer running.
+ */
 function waitForPort(
   port: number,
   host: string = "localhost",
-  timeoutMs: number = 30000
+  timeoutMs: number = 30000,
+  stopped: () => boolean = () => false
 ): Promise<void> {
+  const startTime = Date.now();
   return new Promise((resolve, reject) => {
-    const startTime = Date.now();
-
-    const tryConnect = () => {
-      const socket = new net.Socket();
-      socket.setTimeout(1000);
-
-      socket.on("connect", () => {
-        socket.destroy();
-        resolve();
-      });
-
-      socket.on("error", () => {
-        socket.destroy();
-        if (Date.now() - startTime > timeoutMs) {
-          reject(
-            new Error(
-              `Bindu core did not start within ${timeoutMs / 1000}s on port ${port}`
-            )
-          );
-        } else {
-          setTimeout(tryConnect, 500);
-        }
-      });
-
-      socket.on("timeout", () => {
-        socket.destroy();
-        setTimeout(tryConnect, 500);
-      });
-
-      socket.connect(port, host);
+    const tick = async () => {
+      if (stopped()) return resolve();
+      if (await isPortOpen(port, host)) return resolve();
+      if (Date.now() - startTime > timeoutMs) {
+        return reject(
+          new Error(
+            `Bindu core did not start within ${timeoutMs / 1000}s on port ${port}`
+          )
+        );
+      }
+      setTimeout(tick, 500);
     };
-
-    tryConnect();
+    tick();
   });
+}
+
+/**
+ * The gRPC port already has a listener, so no core was started. bindufy()
+ * then registers with whatever core is listening there.
+ */
+export class CorePortInUseError extends Error {
+  constructor(public readonly port: number) {
+    super(
+      `Port ${port} is already in use, so no new Bindu core was started. ` +
+        "The SDK will register with the core already listening there; if " +
+        "that core requires a token, set GRPC__TOKEN to its token."
+    );
+    this.name = "CorePortInUseError";
+  }
 }
 
 /** Find the bindu executable (checks pip-installed bindu CLI). */
@@ -144,16 +166,25 @@ export function buildCoreSpawnSpec(
  *   2. `uv run bindu serve --grpc` (uv-managed)
  *   3. `python -m bindu.cli serve --grpc` (fallback)
  *
+ * The child is killed when this process exits. Signal handling (and
+ * unregistering the agent first) is left to bindufy().
+ *
  * @param grpcPort - Port for the gRPC server (default: 3774).
  * @param httpPort - Port for the HTTP A2A server (default: 3773).
  * @param token - Bearer token the core should require (passed via env).
  * @returns The child process and the actual ports.
+ * @throws CorePortInUseError if the port is taken before we start.
+ * @throws Error if the core exits, or is not ready within 30s.
  */
 export async function launchCore(
   grpcPort: number = 3774,
   httpPort: number = 3773,
   token?: string
 ): Promise<{ process: ChildProcess; grpcPort: number; httpPort: number }> {
+  if (await isPortOpen(grpcPort)) {
+    throw new CorePortInUseError(grpcPort);
+  }
+
   const { command, args, env } = buildCoreSpawnSpec(grpcPort, token);
 
   console.log(`Starting Bindu core: ${command} ${args.join(" ")}`);
@@ -183,31 +214,43 @@ export async function launchCore(
     process.exit(1);
   });
 
+  let exited = false;
+  const exitedEarly = new Promise<never>((_, reject) => {
+    child.once("exit", (code: number | null, signal: string | null) => {
+      exited = true;
+      reject(
+        new Error(
+          `Bindu core exited (${code !== null ? `code ${code}` : signal}) ` +
+            `before its gRPC port ${grpcPort} was ready. ` +
+            "See the [bindu-core] lines above for the reason."
+        )
+      );
+    });
+  });
+  exitedEarly.catch(() => undefined); // handled by the race below
+
   child.on("exit", (code: number | null) => {
     if (code !== null && code !== 0) {
       console.error(`Bindu core exited with code ${code}`);
     }
   });
 
-  // Kill child process when parent exits
-  const cleanup = () => {
-    if (!child.killed) {
+  // Kill the child when this process exits, however it exits.
+  process.on("exit", () => {
+    if (!child.killed && child.exitCode === null) {
       child.kill("SIGTERM");
     }
-  };
-  process.on("exit", cleanup);
-  process.on("SIGINT", () => {
-    cleanup();
-    process.exit(0);
-  });
-  process.on("SIGTERM", () => {
-    cleanup();
-    process.exit(0);
   });
 
-  // Wait for gRPC server to be ready
+  // Wait for the gRPC server to be ready, or for the child to die first.
   console.log(`Waiting for Bindu core gRPC on port ${grpcPort}...`);
-  await waitForPort(grpcPort);
+  await Promise.race([
+    waitForPort(grpcPort, "localhost", 30000, () => exited),
+    exitedEarly,
+  ]);
+  if (exited) {
+    await exitedEarly;
+  }
   console.log("Bindu core is ready.");
 
   return { process: child, grpcPort, httpPort };

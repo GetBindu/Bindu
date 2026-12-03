@@ -118,15 +118,20 @@ export function sendHeartbeat(
 /**
  * Unregister an agent from the Bindu core.
  *
+ * bindufy() calls this on SIGINT/SIGTERM so a restarted agent finds its
+ * name free at once instead of waiting for the old entry to go stale.
+ *
  * @param coreAddress - Bindu core gRPC address.
  * @param agentId - Registered agent ID.
  * @param token - Bearer token sent as `authorization` metadata.
+ * @param timeoutMs - Give up after this long (default 2000 ms).
  * @returns True if the core knew the agent and removed it.
  */
 export function unregisterAgent(
   coreAddress: string,
   agentId: string,
-  token?: string
+  token?: string,
+  timeoutMs: number = 2000
 ): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
@@ -137,6 +142,7 @@ export function unregisterAgent(
     client.UnregisterAgent(
       { agent_id: agentId },
       authMetadata(token),
+      { deadline: Date.now() + timeoutMs },
       (err: grpc.ServiceError | null, response: any) => {
         client.close();
         if (err) reject(err);

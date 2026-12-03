@@ -21,8 +21,8 @@ import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "yaml" ;
 import { resolveCoreToken } from "./auth";
-import { launchCore } from "./core-launcher";
-import { registerAgent, sendHeartbeat } from "./client";
+import { CorePortInUseError, launchCore } from "./core-launcher";
+import { registerAgent, sendHeartbeat, unregisterAgent } from "./client";
 import { startAgentHandlerServer } from "./server";
 import type {
   BinduConfig,
@@ -150,14 +150,40 @@ export async function bindufy(
   try {
     await launchCore(grpcPort, httpPort, coreToken);
   } catch (err: any) {
-    // Core might already be running — try to connect anyway
-    console.log("Core may already be running, attempting to connect...");
+    if (!(err instanceof CorePortInUseError)) {
+      throw err;
+    }
+    // A core is already listening on that port: register with it.
+    console.log(`  ${err.message}`);
   }
 
   // Step 2: Start AgentHandler gRPC server (receives HandleMessages from core)
   const { server: agentServer, port: boundPort } =
     await startAgentHandlerServer(handler, callbackPort);
   console.log(`  AgentHandler gRPC server on :${boundPort}`);
+
+  // On Ctrl+C / SIGTERM: unregister (so a restart finds the name free at
+  // once), stop the handler server, then exit. Exiting also stops the core
+  // child process started above.
+  let agentId: string | undefined;
+  let heartbeatInterval: NodeJS.Timeout | undefined;
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (heartbeatInterval) clearInterval(heartbeatInterval);
+    if (agentId) {
+      try {
+        await unregisterAgent(coreAddress, agentId, coreToken);
+      } catch {
+        // The core may already be gone (it shares our Ctrl+C); exit anyway.
+      }
+    }
+    agentServer.forceShutdown();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 
   // Step 3: Load skills from filesystem
   const skills = loadSkills(config.skills, callerDir);
@@ -206,20 +232,14 @@ export async function bindufy(
   console.log("  Waiting for messages...\n");
 
   // Step 6: Start heartbeat loop
-  const heartbeatInterval = setInterval(async () => {
+  agentId = result.agentId;
+  heartbeatInterval = setInterval(async () => {
     try {
       await sendHeartbeat(coreAddress, result.agentId, coreToken);
     } catch {
       // Silently ignore heartbeat failures
     }
   }, 30000);
-
-  // Clean up on exit
-  process.on("SIGINT", () => {
-    clearInterval(heartbeatInterval);
-    agentServer.forceShutdown();
-    process.exit(0);
-  });
 
   return result;
 }
