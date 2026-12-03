@@ -656,6 +656,11 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
 
     ``session_id`` is encoded for each context it lands in: HTML-escaped
     in the markup, JSON/JS-escaped in the script.
+
+    The x402 paywall shows this page by assigning it to
+    ``document.documentElement.innerHTML``, which never runs its script. So
+    the id is selectable with one click without any script, and the Copy
+    button stays hidden until the script runs and wires it up.
     """
     additional_styles = """
         .icon {
@@ -670,6 +675,11 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
             justify-content: space-between;
             gap: 0.75rem;
         }
+        .session-id-label {
+            color: #374151;
+            font-size: 0.9rem;
+            white-space: nowrap;
+        }
         .session-id {
             font-family: monospace;
             font-size: 0.9rem;
@@ -677,6 +687,11 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
             color: #374151;
             flex: 1;
             text-align: left;
+            user-select: all;
+            -webkit-user-select: all;
+        }
+        .copy-btn[hidden] {
+            display: none;
         }
         .copy-btn {
             background: #667eea;
@@ -719,10 +734,9 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
             <h1>Payment Successful!</h1>
             <p>Your payment has been captured and is ready to use.</p>
             <div class="session-id-container">
-                <div class="session-id" id="session-id-text">
-                    Session ID: {html.escape(session_id)}
-                </div>
-                <button class="copy-btn" id="copy-btn" type="button">
+                <span class="session-id-label">Session ID:</span>
+                <code class="session-id" id="session-id-text">{html.escape(session_id)}</code>
+                <button class="copy-btn" id="copy-btn" type="button" hidden>
                     Copy
                 </button>
             </div>
@@ -756,7 +770,9 @@ def _get_success_html(session_id: str, nonce: str = "") -> str:
                     }}, 2000);
                 }});
             }}
-            document.getElementById('copy-btn').addEventListener('click', copySessionId);
+            const copyBtn = document.getElementById('copy-btn');
+            copyBtn.addEventListener('click', copySessionId);
+            copyBtn.hidden = false;
         </script>
     """
 

@@ -1769,3 +1769,22 @@ class TestAuthorizationLapse:
         assert manager._purge_expired(manager._sessions) == 0
         assert manager._stored_bytes == 0
         assert session.session_id in manager._sessions
+
+
+class TestCopyWithoutScript:
+    """The success page works when the paywall inserts it via innerHTML.
+
+    Scripts inserted that way never run, so nothing on the page may depend
+    on its script to be usable.
+    """
+
+    def test_copy_button_hidden_until_script_runs(self):
+        body = _get_success_html("abc", nonce="n0nce")
+        button = re.search(r"<button[^>]*id=\"copy-btn\"[^>]*>", body)
+        assert button is not None and " hidden" in button.group(0)
+        assert "copyBtn.hidden = false;" in body
+
+    def test_session_id_selectable_on_its_own(self):
+        body = _get_success_html("abc", nonce="n0nce")
+        assert '<code class="session-id" id="session-id-text">abc</code>' in body
+        assert "user-select: all;" in body
