@@ -220,6 +220,8 @@ class TestSubmitTaskContinuation:
 
         assert task["id"] == tid
         assert task["status"]["state"] == "submitted"
+        read = str(session.statements[0].compile(dialect=postgresql.dialect()))
+        assert read.rstrip().endswith("FOR UPDATE")
         (stmt,) = session.writes
         assert isinstance(stmt, Update)
         sql = str(stmt.compile(dialect=postgresql.dialect()))

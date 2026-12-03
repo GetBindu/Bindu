@@ -381,8 +381,15 @@ class PostgresStorage(Storage[dict[str, Any]]):
         async def _submit():
             async with self._get_session_with_schema() as session:
                 async with session.begin():
-                    # Check if task exists
-                    stmt = select(tasks_table).where(tasks_table.c.id == task_id)
+                    # Check if task exists. FOR UPDATE: once the ownership
+                    # check below passes, the row cannot be deleted, replaced
+                    # or finished by another transaction until this append
+                    # commits.
+                    stmt = (
+                        select(tasks_table)
+                        .where(tasks_table.c.id == task_id)
+                        .with_for_update()
+                    )
                     result = await session.execute(stmt)
                     existing = result.first()
 
@@ -433,9 +440,10 @@ class PostgresStorage(Storage[dict[str, Any]]):
                             f"Continuing existing task {task_id} from state '{current_state}'"
                         )
 
-                        # Guard on state: the row was read without a lock,
-                        # so the worker may have finished the task since.
-                        # Zero rows means it is terminal now.
+                        # Guard on state as well. The row lock above already
+                        # prevents a concurrent change, so zero rows here
+                        # means the task is terminal; refuse it in this same
+                        # transaction.
                         terminal_states = app_settings.agent.terminal_states
                         stmt = (
                             update(tasks_table)

@@ -13,6 +13,7 @@ to one cross-tenant attack vector that the fix closes.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import os
@@ -647,44 +648,38 @@ class TestTaskContinuationOwnership:
         _assert_no_task_data(resp, atid, actx, OWNER_TEXT, "completed", "terminal")
         assert await _snapshot(mgr.storage, atid) == ("completed", 1)
 
-    @pytest.mark.asyncio
-    async def test_continuation_does_not_reopen_task_completed_meanwhile(
-        self, backend_manager, monkeypatch
-    ):
-        """Postgres reads the task without a lock; if the worker completes it
-        before the continuation's UPDATE, the UPDATE must not reset it."""
-        mgr = backend_manager
-        storage = mgr.storage
-        if isinstance(storage, InMemoryStorage):
-            pytest.skip("in-memory submit_task has no await between read and write")
+    @staticmethod
+    async def _continue_during_other_write(storage, monkeypatch, actx, atid, sql):
+        """Continue Alice's task; right after submit_task's first read, start
+        ``sql`` (a list of (statement, params)) in another transaction.
+
+        Waits up to a second for that transaction before letting
+        submit_task go on: with no row lock it finishes inside the window,
+        with one it waits until submit_task commits. Returns submit_task's
+        result or the exception it raised."""
         from sqlalchemy import text
 
-        actx, atid = await _alice_task(mgr, state="working")
         engine = storage._engine
         assert engine is not None
         real_session = storage._get_session_with_schema
+        writer: asyncio.Task | None = None
+
+        async def other_transaction():
+            async with engine.begin() as conn:
+                for statement, params in sql:
+                    await conn.execute(text(statement), params)
 
         @asynccontextmanager
-        async def session_with_concurrent_completion():
+        async def session_with_concurrent_write():
             async with real_session() as session:
                 real_execute = session.execute
-                fired = False
 
                 async def execute(stmt, *args, **kwargs):
-                    nonlocal fired
+                    nonlocal writer
                     result = await real_execute(stmt, *args, **kwargs)
-                    if not fired:
-                        # Right after submit_task's first read, complete the
-                        # task on another connection, as the worker would.
-                        fired = True
-                        async with engine.begin() as conn:
-                            await conn.execute(
-                                text(
-                                    f'UPDATE "{storage.schema_name}".tasks '
-                                    "SET state = 'completed' WHERE id = :id"
-                                ),
-                                {"id": atid},
-                            )
+                    if writer is None:
+                        writer = asyncio.ensure_future(other_transaction())
+                        await asyncio.wait({writer}, timeout=1.0)
                     return result
 
                 session.execute = execute
@@ -694,19 +689,102 @@ class TestTaskContinuationOwnership:
         # DNS guard on the outer monkeypatch stays in place.
         with monkeypatch.context() as patch_session:
             patch_session.setattr(
-                storage,
-                "_get_session_with_schema",
-                session_with_concurrent_completion,
+                storage, "_get_session_with_schema", session_with_concurrent_write
             )
-            with pytest.raises(ValueError, match="terminal state 'completed'"):
-                await storage.submit_task(
+            try:
+                outcome = await storage.submit_task(
                     actx,
                     _send_request(uuid4(), actx, atid, "late")["params"]["message"],
                     caller_did=ALICE,
                 )
+            except Exception as exc:
+                outcome = exc
         assert storage._get_session_with_schema == real_session
         assert socket.getaddrinfo.__name__ == "guarded"
-        assert await _snapshot(storage, atid) == ("completed", 1)
+        assert writer is not None
+        await asyncio.wait_for(writer, timeout=10)
+        return outcome
+
+    @pytest.mark.asyncio
+    async def test_concurrent_completion_is_not_undone(
+        self, backend_manager, monkeypatch
+    ):
+        """The worker completing the task at the same moment must end with
+        the task completed, never reset to submitted by the continuation."""
+        storage = backend_manager.storage
+        if isinstance(storage, InMemoryStorage):
+            pytest.skip("in-memory submit_task has no await between read and write")
+        actx, atid = await _alice_task(backend_manager, state="working")
+
+        outcome = await self._continue_during_other_write(
+            storage,
+            monkeypatch,
+            actx,
+            atid,
+            [
+                (
+                    f'UPDATE "{storage.schema_name}".tasks '
+                    "SET state = 'completed' WHERE id = :id",
+                    {"id": atid},
+                )
+            ],
+        )
+
+        # The row lock orders the completion after the continuation commits.
+        assert not isinstance(outcome, Exception), outcome
+        assert outcome["status"]["state"] == "submitted"
+        assert await _snapshot(storage, atid) == ("completed", 2)
+
+    @pytest.mark.asyncio
+    async def test_continuation_never_appends_to_a_replaced_task(
+        self, backend_manager, monkeypatch
+    ):
+        """If the task is deleted and its id re-created by another owner
+        while the continuation is in flight, the new row is left alone."""
+        storage = backend_manager.storage
+        if isinstance(storage, InMemoryStorage):
+            pytest.skip("in-memory submit_task has no await between read and write")
+        actx, atid = await _alice_task(backend_manager, state="input-required")
+        schema = storage.schema_name
+        bctx = uuid4()
+        bob_history = json.dumps(
+            [
+                {
+                    "kind": "message",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "bob-msg"}],
+                }
+            ]
+        )
+
+        outcome = await self._continue_during_other_write(
+            storage,
+            monkeypatch,
+            actx,
+            atid,
+            [
+                (f'DELETE FROM "{schema}".tasks WHERE id = :id', {"id": atid}),
+                (
+                    f'INSERT INTO "{schema}".contexts (id, owner_did) '
+                    "VALUES (:ctx, :owner)",
+                    {"ctx": bctx, "owner": BOB},
+                ),
+                (
+                    f'INSERT INTO "{schema}".tasks (id, context_id, owner_did, '
+                    "kind, state, state_timestamp, history) VALUES (:id, :ctx, "
+                    ":owner, 'task', 'input-required', now(), CAST(:h AS jsonb))",
+                    {"id": atid, "ctx": bctx, "owner": BOB, "h": bob_history},
+                ),
+            ],
+        )
+
+        assert not isinstance(outcome, Exception), outcome
+        assert await storage.get_task_owner(atid) == BOB
+        replaced = await storage.load_task(atid)
+        assert replaced["context_id"] == bctx
+        assert replaced["status"]["state"] == "input-required"
+        assert "late" not in json.dumps(replaced["history"], default=str)
+        assert len(replaced["history"]) == 1
 
 
 class TestReferenceTaskOwnership:
