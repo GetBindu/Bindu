@@ -193,7 +193,7 @@ A webhook URL comes from the client, but your agent is the one that sends the re
 | `fd20:ce::254`, `fd00:c1::a9fe:a9fe` | GCP and Oracle Cloud IPv6 metadata |
 | `100.100.100.200` | Alibaba Cloud metadata |
 | `168.63.129.16` | Azure WireServer |
-| `::ffff:a.b.c.d`, `64:ff9b::a.b.c.d` | Any of the IPv4 addresses above, written in IPv4-mapped or NAT64 form |
+| `::ffff:a.b.c.d`, `::a.b.c.d`, `2002:AABB:CCDD::`, `64:ff9b::a.b.c.d`, `64:ff9b:1::a.b.c.d` | Any of the IPv4 addresses above, written in IPv4-mapped, IPv4-compatible, 6to4 or NAT64 form (for the local-use NAT64 prefix, only the /96 form is unwrapped) |
 
 IPv6 link-local addresses (`fe80::/10`) are skipped rather than rejected, because `.local` names on a LAN often return one next to a normal private address. Bindu uses the first address that isn't skipped. A name that returns only `fe80::` addresses is rejected.
 
@@ -201,20 +201,36 @@ A rejected config gets JSON-RPC error `-32602` with a generic message: the resol
 
 **How DNS lookups are shared.** Webhook lookups run on their own threads, not on the event loop's default executor, so a slow DNS server can't hold up the rest of the agent. An IP-literal URL (`http://127.0.0.1:3787/...`) skips the lookup entirely. For names, each agent process allows:
 
-- **16 lookups at once in total, and 4 at once per destination domain** (the last two labels of the hostname, so `a.slow.example` and `b.slow.example` share one allowance) **and per authenticated caller.** A lookup waits up to 2 seconds for a free slot before it is refused.
+- **16 lookups at once in total.** A lookup waits up to 2 seconds for a free slot before it is refused.
 - **A 5 second limit per lookup.** The caller gets its error and its slot back at 5 seconds. The OS resolver can't be interrupted, though, so its thread keeps running in the background until the resolver gives up (often 20–30 seconds).
-- **At most 2 of those background threads per domain or caller.** Past that, new lookups for that domain or caller are refused at once, so one slow domain or caller can't take the slots everyone else needs.
-- **At most 48 resolver threads per process.** If that limit is ever reached, new lookups for names are refused at once until a stuck thread returns. IP-literal URLs keep working.
+- **At most 2 resolver threads per hostname, and per authenticated caller.** Threads still stuck from earlier timed-out lookups count, and the check runs before a new lookup starts. So a hostname (or caller) whose lookups hang is refused at once, while other hostnames are unaffected, including siblings like `shop.co.uk` next to `a.evil.co.uk`.
+- **At most 64 resolver threads per process.** That limit is shared. Someone with 32 or more distinct hostnames that never answer can reach it, and from then on every new name lookup is refused at once until a stuck thread returns (often 20–30 seconds). IP-literal URLs keep working, and so does the operator's global webhook, which resolves on its own small resolver.
 
 A refused lookup at registration gets JSON-RPC error `-32603` with a "retry later" message. Nothing is stored.
 
-**How events are delivered.** Your agent's task execution never waits for a webhook. When a task changes state or produces an artifact, the event goes into that task's queue and the worker moves on. A background sender then delivers each task's events **in the order they were produced**, one at a time per task:
+**How events are delivered.** Your agent's task execution never waits for a webhook. When a task changes state or produces an artifact, the event is serialized, added to that task's queue, and the worker moves on. A background sender delivers each task's events **in the order they were produced**, one at a time per task. For each event it resolves the hostname, then waits for a slot for the **resolved address and port**, then for a shared slot.
 
-- **Slots are shared fairly.** At most 16 deliveries run at once across all task webhooks, and at most **2 of them per destination host**. An event waits in its queue until its host has a free slot, so a slow or stalled receiver only delays its own events.
-- **The operator's global webhook has 2 reserved slots** that task webhooks can't use.
-- **Final events are retried.** If a terminal status (`completed`, `failed`, …) or a complete artifact can't be delivered for a temporary reason (no answer, a 5xx, a 429, a DNS failure, or a full lookup allowance), it is retried twice, after 0.5 and 2 seconds. A `4xx` or a refused address isn't retried.
-- **Intermediate events may be dropped.** Intermediate events (`working`, streamed artifact chunks) get one attempt. A destination host can have at most 256 events queued. Past that, new intermediate events for that host are dropped, and the log gets one warning line naming the host and how many were dropped. Final events are still queued, up to a limit of 4,096 queued events per process.
-- **Shutdown doesn't hang.** When the server stops, events still queued are cancelled with the event loop. If you embed Bindu, call `PushNotificationManager.aclose()` first: it lets queued events go out for up to 5 seconds, then cancels the rest and logs how many weren't delivered. Delivery and lookup threads are daemon threads, so even one stuck in the OS resolver can't keep the process from exiting.
+What is isolated:
+
+- **Per resolved address.** At most 16 deliveries run at once across all task webhooks, and at most **2 per resolved `IP:port`**. Many hostnames that point at one address share those 2 slots. An event waiting for a busy address holds no shared slot.
+- **Dead addresses are cooled down.** After 3 attempts in a row to one `IP:port` get no HTTP response (a timeout or a connection error), its events are dropped without an attempt for 60 seconds, and the log gets one warning line. Any HTTP response, even an error status, resets the count.
+- **The operator's global webhook is kept apart.** It has 2 reserved delivery slots, its own queue allowance (256 events, 8 MB), and its own resolver. Tenants' queues, slots and lookups don't count against it.
+
+What is not isolated:
+
+- **The shared slots.** Every address can use 2 of the 16 shared slots, so 8 or more distinct addresses that never answer can occupy all of them. Each attempt holds a slot for at most 10 seconds, plus retries for final events, until the cool-down starts. Other events wait in their queues meanwhile; they aren't dropped for lack of a slot.
+- **The shared queue.** Admission is capped per destination `hostname:port` at 256 queued events, final events included. Overall, tenant events are capped at 4,096 events and 64 MB of serialized bodies. A caller using 16 or more destination names can fill the overall cap, and after that new tenant events, final ones included, are dropped until the queue drains. The global webhook's allowance is not affected.
+
+**What is dropped, and when.** Each drop is counted, and the log gets one warning line per destination naming it and the count.
+
+- An event over its destination's 256-event cap, over the overall 4,096 events, or over the 64 MB budget is dropped when it is produced.
+- An event for an address in its 60 second cool-down is dropped when it reaches the front of its task's queue.
+- When a task's webhook is deleted or replaced, its queued events are dropped. An event already being sent finishes its attempt.
+- At shutdown, queued intermediate events are dropped at once, and final events get up to 3 seconds. Whatever is left is cancelled, and the log gets one line with the total dropped.
+
+**Retries.** A final event (a terminal status, or a complete artifact) that fails for a temporary reason is retried twice, after 0.5 and 2 seconds. Temporary reasons are no response, a 5xx, a 429, a DNS failure or a full lookup allowance. Intermediate events (`working`, streamed artifact chunks) get one attempt. A `4xx`, a refused address, or a cooled-down address isn't retried.
+
+Delivery and lookup threads are daemon threads, so even one stuck in the OS resolver can't keep the process from exiting.
 
 **Each delivery attempt** works like this:
 
