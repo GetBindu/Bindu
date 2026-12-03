@@ -728,6 +728,19 @@ class TestThroughBinduApplication:
         with TestClient(app) as c:
             yield c
 
+    def test_metrics_do_not_expose_session_ids(self, app_client):
+        c = app_client
+        sid, poll = _start(c)
+        assert _status(c, sid, poll).status_code == 200
+        assert _status(c, sid, None).status_code == 404
+        c.get(f"/payment-capture?session_id={sid}")
+
+        metrics = c.get("/metrics")
+        assert metrics.status_code == 200
+        assert 'endpoint="/api/payment-status/{id}"' in metrics.text
+        assert sid not in metrics.text
+        assert poll not in metrics.text
+
     def test_full_flow(self, app_client):
         c = app_client
         (requirement,) = c.app._payment_requirements
