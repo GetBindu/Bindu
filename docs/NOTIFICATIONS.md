@@ -221,12 +221,12 @@ What is not isolated:
 - **The shared slots.** Every address can use 2 of the 16 shared slots, so 8 or more distinct addresses that never answer can occupy all of them. Each attempt holds a slot for at most 10 seconds, plus retries for final events, until the cool-down starts. Other events wait in their queues meanwhile; they aren't dropped for lack of a slot.
 - **The shared queue.** Admission is capped per destination `hostname:port` at 256 queued events, final events included. Overall, tenant events are capped at 4,096 events and 64 MB of serialized bodies. A caller using 16 or more destination names can fill the overall cap, and after that new tenant events, final ones included, are dropped until the queue drains. The global webhook's allowance is not affected.
 
-**What is dropped, and when.** Each drop is counted, and the log gets one warning line per destination naming it and the count.
+**What is dropped, and when.** Each drop is counted. The log gets one warning line per destination per 5 seconds, with the destination (`host:port`) and the count in the message text.
 
 - An event over its destination's 256-event cap, over the overall 4,096 events, or over the 64 MB budget is dropped when it is produced.
 - An event for an address in its 60 second cool-down is dropped when it reaches the front of its task's queue.
 - When a task's webhook is deleted or replaced, its queued events are dropped. An event already being sent finishes its attempt.
-- At shutdown, queued intermediate events are dropped at once, and final events get up to 3 seconds. Whatever is left is cancelled, and the log gets one line with the total dropped.
+- At shutdown, delivery stops at once; an intermediate event that is mid-send is abandoned. Then every task's queued final events are sent, all tasks at once and in order within each task, for up to 3 seconds in total, one attempt each. Everything else is dropped, and the log gets one line with the number of final events sent and the number dropped. A final event that was mid-send when shutdown began is sent again, so a receiver can see it twice (with the same `event_id`).
 
 **Retries.** A final event (a terminal status, or a complete artifact) that fails for a temporary reason is retried twice, after 0.5 and 2 seconds. Temporary reasons are no response, a 5xx, a 429, a DNS failure or a full lookup allowance. Intermediate events (`working`, streamed artifact chunks) get one attempt. A `4xx`, a refused address, or a cooled-down address isn't retried.
 
