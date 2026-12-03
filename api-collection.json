@@ -158,7 +158,7 @@
 								""
 							]
 						},
-						"description": "List all tasks. Optional params: limit (1-100), offset (0+)."
+						"description": "List all tasks. Optional params: limit (1-100), offset (0+). Send the bearer token: without one the caller is anonymous, and an agent bound beyond loopback answers -32009 unless its operator set AUTH__ALLOW_ANONYMOUS_LIST=true."
 					}
 				},
 				{
@@ -248,7 +248,7 @@
 								""
 							]
 						},
-						"description": "List conversation contexts. Optional param: length (1-100)."
+						"description": "List conversation contexts. Optional param: length (1-100). Send the bearer token: without one the caller is anonymous, and an agent bound beyond loopback answers -32009 unless its operator set AUTH__ALLOW_ANONYMOUS_LIST=true."
 					}
 				},
 				{

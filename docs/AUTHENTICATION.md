@@ -147,7 +147,7 @@ The agent's middleware reads this object, decides whether to let the request thr
 
 ## Turning authentication on in Bindu
 
-> **⚠️ Warning: authentication is off by default.** Out of the box `AUTH__ENABLED=false`, so every caller is anonymous. Anonymous callers share one task and context namespace: anyone who can reach the agent can run it, read any task with `tasks/get`, cancel it with `tasks/cancel`, wipe a conversation with `contexts/clear`, and list every task and context the agent holds with `tasks/list` and `contexts/list`.
+> **⚠️ Warning: authentication is off by default.** Out of the box `AUTH__ENABLED=false`, so every caller is anonymous. Anonymous callers share one task and context namespace: anyone who can reach the agent can run it, and anyone who knows a task or context ID can read the task with `tasks/get`, cancel it with `tasks/cancel`, or wipe the conversation with `contexts/clear`. On a loopback bind they can also list every task and context the agent holds with `tasks/list` and `contexts/list`. On any other bind those two calls are refused to anonymous callers, unless you set `AUTH__ALLOW_ANONYMOUS_LIST=true`.
 >
 > The default bind is `localhost`, which keeps other machines out but is not a security boundary on its own. A web page open in your browser can send requests to `localhost:3773`, and a tunnel or reverse proxy you run yourself (ngrok, cloudflared, `ssh -R`) makes the agent public without Bindu noticing. So turn authentication on before you bind to `0.0.0.0`, open a tunnel, or deploy, and keep anything sensitive out of an agent that runs without it.
 >
@@ -191,9 +191,17 @@ Every task and context row records an owner: the `client_id` of the token that c
 
 **Point operations** (`tasks/get`, `tasks/cancel`, `tasks/feedback`, `contexts/clear`, the push-notification config methods) compare the row's owner with the caller. Two anonymous callers match each other, because empty equals empty. So with auth off, if Alice and Bob both call your agent without tokens and Bob learns Alice's task ID, he can read it, cancel it, or clear its context. Through these methods, an anonymous caller cannot reach a row that an authenticated caller owns: that comes back as "not found."
 
-**List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller gets no filter at all, so the list holds **every** row in the store, including rows owned by authenticated callers. With auth on this can't happen through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them through the point operations above any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
+**List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller would get no filter at all: the list would hold **every** row in the store, including rows owned by authenticated callers. On a paid agent, that means anyone could read other customers' paid answers without paying. So the agent decides once at startup, from the URL it was configured with, whether it is bound to loopback:
 
-The fix is the same in every case: turn authentication on. Every caller then gets an owner identity, and the point and list operations above are scoped to it. If you run mTLS in `mtls` mode, switch to `MTLS__MODE=hybrid` as well: `mtls` mode skips Hydra, and the agent refuses to start with `AUTH__ENABLED=true` in that mode.
+- On a loopback bind (`localhost`, `127.0.0.1`, `::1`), anonymous listing works, so local development is unchanged.
+- On any other bind, including `0.0.0.0` and a tunnel URL, an anonymous `tasks/list` or `contexts/list` gets a JSON-RPC error with code `-32009` (authentication required). The message names the two ways out. A host the agent can't parse counts as "not loopback."
+- If every caller of your public agent may see every other caller's tasks, opt back in with `AUTH__ALLOW_ANONYMOUS_LIST=true`.
+
+The decision never reads request headers such as `Host` or `X-Forwarded-For`, because the caller controls those. mTLS without Hydra counts as anonymous here: the certificate authenticates the connection, but it gives the caller no owner identity.
+
+With auth on none of this applies through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`, so every list is scoped to its caller. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them through the point operations above any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
+
+The fix is the same in every case: turn authentication on. Every caller then gets an owner identity, and the point and list operations above are scoped to it. If you run mTLS, use `MTLS__MODE=hybrid` together with `AUTH__ENABLED=true`. `mtls` mode on its own cannot serve authenticated A2A calls in this release: it skips Hydra, so the agent refuses to start in that mode with `AUTH__ENABLED=true`, and with auth off its certificate bootstrap has no Hydra credentials to request a certificate with.
 
 ---
 
