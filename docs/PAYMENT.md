@@ -96,6 +96,37 @@ Sometimes you want options — maybe you'll take USDC on Base, OR a small amount
 
 When a caller is unpaid, your agent's 402 response includes both options and they pick one. Same code, just more flexibility for the caller.
 
+## Streaming is paid too
+
+Your agent answers on two methods. `message/send` returns the finished task in one response. `message/stream` runs the *same* task, through the same worker and the same handler, and pushes the status updates and the result to the caller over Server-Sent Events as they happen. The caller gets exactly the same output either way, so it costs exactly the same.
+
+That's why both methods are on the paid list out of the box:
+
+```python
+# bindu/settings.py — X402Settings
+protected_methods: list[str] = ["message/send", "message/stream"]
+```
+
+If your agent charges 0.01 USDC, a caller who opens a stream without an `X-PAYMENT` header gets the same 402 as a caller who uses `message/send`. No task is created and your handler never runs. With a valid payment, the stream opens, Bindu settles the payment once before your handler runs, and the receipt lands in `task.metadata["x402.payment.receipts"]`, just like a `message/send` task.
+
+One payment buys one message, whichever method carries it. Every `message/send` or `message/stream` call needs its own fresh authorization, and that includes follow-ups: if your agent answers with `input-required` and the caller replies to continue the same task, the reply is a new message and needs a new payment. An authorization the caller already spent on `message/send` can't be reused to open a stream, and the reverse is also blocked. The second request gets `"Payment nonce already used (replay)"`.
+
+Reading results back is never charged. `tasks/get`, `tasks/list` and `contexts/list` stay free, so a caller who paid can poll as often as they like. Control methods are free too: `tasks/cancel`, `contexts/clear`, `tasks/feedback` and the push-notification config methods.
+
+Be clear about what that means. x402 decides who can *run* your agent, not who can *read* what it produced. With authentication off, anyone who can reach your agent can call `tasks/get` and `tasks/list` and read every task's result, paid or not. If your output is worth charging for, turn authentication on as well, so only callers you have given credentials to can read results. See [`docs/AUTHENTICATION.md`](./AUTHENTICATION.md).
+
+**Want streaming to be free?** Maybe you want to show off your agent live and only charge for the plain request. Set the list yourself with an environment variable:
+
+```bash
+X402__PROTECTED_METHODS='["message/send"]'
+```
+
+Do this only if you mean it. Your agent then runs `message/stream` requests without payment and returns the full output, so it only makes sense when that output is something you are happy to give away. Bindu logs a warning for each task-running method you leave off the list, so the choice shows up in your logs.
+
+Bindu checks the list when the agent starts. Names must match exactly: `"Message/Send"` or `" message/stream "` (with spaces) stop the agent from starting, with an error, instead of quietly charging nothing. Only `message/send` and `message/stream` can be on the list, because they are the only methods that run a task, and settlement happens when the task runs. Putting `tasks/get` on the list is refused too: the payment would be verified and used up, but never settled.
+
+> **Upgrading?** `message/stream` is now on the default paid list. Streaming callers need to send `X-PAYMENT` on `message/stream`, the same way they do on `message/send`. If you want streaming to stay free, set the variable above.
+
 ## Going beyond Base (SKALE, Polygon, anything else)
 
 Out of the box, Bindu's underlying x402 library only knows about Base mainnet and Base Sepolia. That's because Base is where Coinbase runs the default facilitator, and the SDK ships the asset info for Base USDC baked in.
@@ -480,7 +511,10 @@ That's it. Same code, same wallet, same payment shape — just real USDC on Base
 
 * Caller gets 402 forever, never reaches the handler → check that `X-PAYMENT` is being sent. The 402 body tells you exactly what's missing.
 * `"error": "Payment verification failed"` → the facilitator said no. Either the signature is wrong, the chain is wrong, or your facilitator doesn't know the chain you're asking for. Check the agent's server logs for the underlying error.
-* `"error": "Payment nonce already used (replay)"` → the caller is sending the same authorization twice. They need to sign a fresh one for each request.
+* `"error": "Payment nonce already used (replay)"` → the caller is sending the same authorization twice. They need to sign a fresh one for each request. This includes reusing a `message/send` authorization on `message/stream`.
+* Streaming callers started getting 402 after an upgrade → `message/stream` is paid by default now. See [Streaming is paid too](#streaming-is-paid-too).
+* A request was refused after its payment was verified (for example, a 4xx from the agent, or a request that failed validation) → the caller was not charged, because settlement only happens when a task runs. But the authorization is used up: Bindu has recorded its nonce. Sign a fresh one and send the request again.
+* The agent won't start and says `X402__PROTECTED_METHODS lists unknown JSON-RPC method(s)` or `do not run a task` → fix the variable. See [Streaming is paid too](#streaming-is-paid-too) for what the list may hold.
 * `"error": "No matching payment requirements found"` → the payment payload doesn't match anything in your `execution_cost`. Usually a network or asset mismatch.
 * Task ends in `failed` with message `Payment settlement failed; task not executed.` → verify passed but `/settle` did not, so we didn't run your agent. No LLM cost, no artifact. Look at `task.metadata` — `x402.payment.error` is the facilitator's reason; `x402_nonce`, `x402_authorization`, and `x402_network` are the fields you need if you want to ask the facilitator whether the on-chain transfer actually went through (rare facilitator-timeout / chain-confirmation race).
 * Task ends in `failed` with `metadata["x402.payment.status"] == "payment-orphaned"` → settle succeeded (the payer was debited), but your agent code raised. The tx hash is in `x402.payment.receipts`. If you want to refund the payer, issue a manual USDC transfer back to the address in `x402_authorization.from`.
