@@ -493,34 +493,108 @@ class TestRoundFiveLimits:
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
-    async def test_dead_destination_is_cooled_down_and_its_events_dropped(self):
-        """After 3 attempts with no response, the rest drop at once, one warning."""
+    async def test_dead_webhook_is_cooled_down_for_its_own_registration(self):
+        """After 3 attempts with no response, that task's later events drop at once."""
         stall = _Webhook(hang=True)
         with _webhook(stall) as port:
             manager = _manager(final_retries=0, cooldown_after=3, drop_report_delay=0.1)
             manager.notification_service.delivery_deadline = 0.3
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://n.test:{port}/h")
             with patch("bindu.utils.notifications.logger") as mock_logger:
                 for i in range(12):
-                    task_id = uuid4()
-                    await _register(manager, task_id, f"http://n{i}.test:{port}/h")
-                    await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+                    await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
                 started = time.monotonic()
                 assert await _until(lambda: manager._dispatcher.pending() == 0, 4)
                 elapsed = time.monotonic() - started
                 await asyncio.sleep(0.2)
 
             cooled = [
-                c
+                c.args[0]
                 for c in mock_logger.warning.call_args_list
                 if "not responding" in c.args[0]
             ]
-            assert len(cooled) == 1
-            line = cooled[0].args[0]
-            assert f"(127.0.0.1:{port})" in line and ".test:" in line
-            assert "dropping its events for 60s" in line
-            # 2 slots x 2 rounds of 0.3 s timeouts, then everything else drops.
+            assert cooled == [
+                f"Webhook destination 'n.test:{port}' is not responding for this "
+                "task's webhook; dropping that webhook's events for 60s"
+            ]
+            # 3 timed-out attempts of 0.3 s, then the other 9 drop at once.
+            assert stall.received == 3
             assert elapsed < 1.5
-            assert stall.received <= 4
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_one_failing_registration_does_not_cool_down_another(self):
+        """Wrong-scheme registrations for an IP:port don't stop other webhooks there.
+
+        The attacker's URL uses https against a plain-HTTP receiver, so its
+        attempts fail without an HTTP status. Another task's webhook and the
+        operator's global webhook on the same IP:port keep receiving every
+        event.
+        """
+        hook = _Webhook()
+        with _webhook(hook) as port:
+            manager = _manager(
+                global_url=f"http://inbox.test:{port}/g",
+                final_retries=0,
+                cooldown_after=3,
+            )
+            for _ in range(3):
+                attacker = uuid4()
+                await _register(manager, attacker, f"https://evil.test:{port}/x")
+                for i in range(2):
+                    await manager.notify_lifecycle(attacker, uuid4(), f"s{i}", False)
+                await manager.notify_lifecycle(attacker, uuid4(), "completed", True)
+            assert await _until(lambda: manager._dispatcher.pending() == 0, 3)
+
+            victim = uuid4()
+            await _register(manager, victim, f"http://victim.test:{port}/v")
+            global_tasks = [uuid4() for _ in range(5)]
+            started = time.monotonic()
+            for i in range(10):
+                await manager.notify_lifecycle(victim, uuid4(), f"v{i}", i == 9)
+            for task_id in global_tasks:
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert await _until(lambda: len(hook.events) == 15, timeout=3)
+            assert time.monotonic() - started < 1.0
+
+        victim_events = [e for e in hook.events if e["task_id"] == str(victim)]
+        assert [e["sequence"] for e in victim_events] == list(range(1, 11))
+        assert {e["task_id"] for e in hook.events} - {str(victim)} == {
+            str(t) for t in global_tasks
+        }
+        await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_final_event_evicts_an_intermediate_at_a_full_queue(self):
+        """300 working events then completed, at a cap of 3: completed is queued."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager(
+                max_pending_per_destination=3, drop_report_delay=0.1, final_retries=0
+            )
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://stall.test:{port}/h")
+            with patch("bindu.utils.notifications.logger") as mock_logger:
+                for i in range(300):
+                    await manager.notify_lifecycle(task_id, uuid4(), f"w{i}", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+                queued = list(manager._dispatcher._queues[task_id])
+                await asyncio.sleep(0.3)
+
+            assert len(queued) == 3
+            assert (
+                queued[-1].final and queued[-1].event["status"]["state"] == "completed"
+            )
+            assert not queued[0].final  # the one being sent is never evicted
+            drops = [
+                c.args[0]
+                for c in mock_logger.warning.call_args_list
+                if "push notifications for destination" in c.args[0]
+            ]
+            assert drops == [
+                f"Dropped 298 push notifications for destination 'stall.test:{port}'"
+            ]
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio

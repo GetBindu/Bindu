@@ -685,19 +685,15 @@ class NotificationService:
                 self._post_once, url, resolved_ip, headers, payload, deadline
             )
             logger.debug(
-                "Delivered push notification",
-                event_id=event.get("event_id"),
-                task_id=event.get("task_id"),
-                status=status,
+                f"Delivered push notification to {describe_destination(url)} "
+                f"(status {status})"
             )
             self.total_success += 1
         except NotificationDeliveryError as exc:
-            logger.warning(
-                "Failed to deliver push notification",
-                event_id=event.get("event_id"),
-                task_id=event.get("task_id"),
-                status=exc.status,
-                message=str(exc),
+            # The caller logs the failure as a warning; keep this one quiet.
+            logger.debug(
+                f"Push notification to {describe_destination(url)} failed: "
+                f"{exc.status or 'no response'}"
             )
             self.total_failures += 1
             raise
@@ -824,6 +820,26 @@ class NotificationService:
         }
 
 
+def describe_destination(config_or_url: PushNotificationConfig | str) -> str:
+    """Return ``'host:port'`` of a webhook for log text, never the full URL.
+
+    The path and query can carry secrets, so they are left out.
+    """
+    url = config_or_url if isinstance(config_or_url, str) else config_or_url.get("url")
+    try:
+        parsed = urlparse(str(url))
+        host = parsed.hostname or "?"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return "'<invalid URL>'"
+    return _shown(f"{host}:{port}")
+
+
+def shown_for_log(text: str, limit: int = 200) -> str:
+    """Return a short ``repr`` of *text* (an error message) for a log line."""
+    return _shown(text, limit)
+
+
 def _shown(text: str, limit: int = 80) -> str:
     """Return a short ``repr`` of *text* for a log line.
 
@@ -843,6 +859,9 @@ class _QueuedEvent:
     reserved: bool
     label: str
     context: dict[str, Any]
+    # Failure counting and cool-down are per registration: this task's
+    # webhook as registered (or the global webhook), never shared by address.
+    registration: str
 
 
 class _DestinationCoolingDown(Exception):
@@ -975,23 +994,28 @@ class NotificationDispatcher:
         if self._closed:
             self._record_drop(label)
             return False
-        if reserved:
-            if (
-                self._reserved_pending >= self._reserved_max_pending
-                or self._reserved_bytes + size > self._reserved_max_bytes
-            ):
-                self._record_drop(label)
-                return False
-        elif (
-            self._pending_by_label[label] >= self._max_pending_per_destination
-            or self._pending_total >= self._max_pending_total
-            or self._pending_bytes + size > self._max_pending_bytes
+        # A final event at a full queue makes room by evicting a queued
+        # intermediate event for the same destination.
+        while (
+            final
+            and self._over_cap(label, size, reserved)
+            and self._evict_intermediate(label, reserved)
         ):
+            pass
+        if self._over_cap(label, size, reserved):
             self._record_drop(label)
             return False
 
+        registration = ("global" if reserved else f"task:{key}") + "|" + config["url"]
         item = _QueuedEvent(
-            config, event, payload, final, reserved, label, context or {}
+            config,
+            event,
+            payload,
+            final,
+            reserved,
+            label,
+            context or {},
+            registration,
         )
         self._queues.setdefault(key, deque()).append(item)
         self._count(item, +1)
@@ -1015,11 +1039,49 @@ class NotificationDispatcher:
         sending = consumer is not None and not consumer.done()
         keep = [queue[0]] if sending else []
         dropped = [item for item in queue if not any(item is k for k in keep)]
+        by_label: Counter[str] = Counter()
         for item in dropped:
             self._count(item, -1)
+            by_label[item.label] += 1
         queue.clear()
         queue.extend(keep)
+        prefix = f"task:{key}|"
+        for registration in [r for r in self._failures if r.startswith(prefix)]:
+            del self._failures[registration]
+        for registration in [r for r in self._cooling_until if r.startswith(prefix)]:
+            del self._cooling_until[registration]
+        for label, count in by_label.items():
+            logger.warning(
+                f"Dropped {count} queued push notifications for destination "
+                f"{_shown(label)}: the task's webhook was removed or replaced"
+            )
         return len(dropped)
+
+    def _over_cap(self, label: str, size: int, reserved: bool) -> bool:
+        if reserved:
+            return (
+                self._reserved_pending >= self._reserved_max_pending
+                or self._reserved_bytes + size > self._reserved_max_bytes
+            )
+        return (
+            self._pending_by_label[label] >= self._max_pending_per_destination
+            or self._pending_total >= self._max_pending_total
+            or self._pending_bytes + size > self._max_pending_bytes
+        )
+
+    def _evict_intermediate(self, label: str, reserved: bool) -> bool:
+        """Drop one queued intermediate event for *label*; False if none."""
+        for key, queue in self._queues.items():
+            consumer = self._consumers.get(key)
+            start = 1 if consumer is not None and not consumer.done() else 0
+            for index in range(start, len(queue)):
+                item = queue[index]
+                if item.label == label and item.reserved == reserved and not item.final:
+                    del queue[index]
+                    self._count(item, -1)
+                    self._record_drop(label)
+                    return True
+        return False
 
     async def aclose(self, timeout: float = 3.0) -> int:
         """Stop accepting events and send queued final events first.
@@ -1141,7 +1203,9 @@ class NotificationDispatcher:
                 except _DestinationCoolingDown:
                     self._record_drop(item.label)
                 except Exception as exc:  # noqa: BLE001 - reported, then next event
-                    self._on_error(item.context, exc)
+                    self._on_error(
+                        {**item.context, "destination": _shown(item.label)}, exc
+                    )
                 # purge() may have emptied the queue (and uncounted this event)
                 # while it was being sent.
                 if queue and queue[0] is item:
@@ -1165,28 +1229,35 @@ class NotificationDispatcher:
                 delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
                 await asyncio.sleep(delay)
 
-    def _check_cooldown(self, dest: str) -> None:
-        until = self._cooling_until.get(dest)
+    def _check_cooldown(self, registration: str) -> None:
+        until = self._cooling_until.get(registration)
         if until is None:
             return
         if time.monotonic() < until:
-            raise _DestinationCoolingDown(dest)
-        del self._cooling_until[dest]
+            raise _DestinationCoolingDown(registration)
+        del self._cooling_until[registration]
 
-    def _note_result(self, dest: str, label: str, exc: BaseException) -> None:
+    def _note_result(self, item: _QueuedEvent, exc: BaseException) -> None:
         if not isinstance(exc, NotificationDeliveryError):
             return
+        registration = item.registration
         if exc.status is not None:
             # Any HTTP response means the destination is answering.
-            self._failures.pop(dest, None)
+            self._failures.pop(registration, None)
             return
-        self._failures[dest] += 1
-        if self._failures[dest] >= self._cooldown_after:
-            self._failures.pop(dest, None)
-            self._cooling_until[dest] = time.monotonic() + self._cooldown_seconds
+        self._failures[registration] += 1
+        if self._failures[registration] >= self._cooldown_after:
+            self._failures.pop(registration, None)
+            now = time.monotonic()
+            if len(self._cooling_until) > 1024:
+                for expired in [r for r, t in self._cooling_until.items() if t <= now]:
+                    del self._cooling_until[expired]
+            self._cooling_until[registration] = now + self._cooldown_seconds
+            whose = "the global webhook" if item.reserved else "this task's webhook"
             logger.warning(
-                f"Webhook destination {_shown(label)} ({dest}) is not responding; "
-                f"dropping its events for {self._cooldown_seconds:g}s"
+                f"Webhook destination {_shown(item.label)} is not responding for "
+                f"{whose}; dropping that webhook's events for "
+                f"{self._cooldown_seconds:g}s"
             )
 
     async def _resolve_destination(self, item: _QueuedEvent) -> tuple[str, str]:
@@ -1198,7 +1269,7 @@ class NotificationDispatcher:
         dest = (
             f"[{resolved_ip}]:{port}" if ":" in resolved_ip else f"{resolved_ip}:{port}"
         )
-        self._check_cooldown(dest)
+        self._check_cooldown(item.registration)
         return resolved_ip, dest
 
     async def _deliver_once(self, item: _QueuedEvent) -> None:
@@ -1217,7 +1288,7 @@ class NotificationDispatcher:
             # Wait for the destination's slot first, so events for a slow
             # address queue without holding any of the shared slots.
             async with sem:
-                self._check_cooldown(dest)
+                self._check_cooldown(item.registration)
                 async with self._shared:
                     await self._send(item, resolved_ip, dest)
         finally:
@@ -1232,6 +1303,6 @@ class NotificationDispatcher:
                 item.config, item.event, resolved_ip=resolved_ip, payload=item.payload
             )
         except Exception as exc:
-            self._note_result(dest, item.label, exc)
+            self._note_result(item, exc)
             raise
-        self._failures.pop(dest, None)
+        self._failures.pop(item.registration, None)
