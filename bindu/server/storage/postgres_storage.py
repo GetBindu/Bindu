@@ -156,6 +156,18 @@ class PostgresStorage(Storage[dict[str, Any]]):
             masked_url = mask_database_url(self.database_url)
             logger.info("Connecting to PostgreSQL database with SQLAlchemy...")
 
+            # Scope every pooled connection to the DID schema by passing
+            # search_path as a connection startup parameter. Unlike a SET run
+            # from a connect hook, a startup parameter is the session default:
+            # transaction rollbacks (including the pool's reset-on-return)
+            # cannot undo it.
+            connect_args: dict[str, Any] = {}
+            if self.schema_name:
+                sanitized_schema = sanitize_identifier(self.schema_name)
+                connect_args["server_settings"] = {
+                    "search_path": f'"{sanitized_schema}"'
+                }
+
             # Create async engine
             self._engine = create_async_engine(
                 self.database_url,
@@ -164,19 +176,8 @@ class PostgresStorage(Storage[dict[str, Any]]):
                 pool_timeout=self.timeout,
                 pool_pre_ping=True,  # Verify connections before using
                 echo=False,  # Set to True for SQL query logging
+                connect_args=connect_args,
             )
-
-            # Set up event listener to set search_path for DID schema
-            if self.schema_name:
-                from sqlalchemy import event
-
-                sanitized_schema = sanitize_identifier(self.schema_name)
-
-                @event.listens_for(self._engine.sync_engine, "connect")
-                def set_search_path(dbapi_conn, connection_record):
-                    cursor = dbapi_conn.cursor()
-                    cursor.execute(f'SET search_path TO "{sanitized_schema}"')
-                    cursor.close()
 
             # Create session factory
             self._session_factory = async_sessionmaker(
