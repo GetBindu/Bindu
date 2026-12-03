@@ -283,7 +283,7 @@ class LoggingSettings(BaseSettings):
 
     # Rich Console Settings
     traceback_width: int = 120
-    show_locals: bool = True
+    show_locals: bool = False
 
 
 class ObservabilitySettings(BaseSettings):

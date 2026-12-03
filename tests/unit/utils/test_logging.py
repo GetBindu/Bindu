@@ -137,3 +137,9 @@ class TestLoggingSinkSafety:
         output = buffer.getvalue()
         assert "push failed" in output
         assert marker not in output
+
+    def test_rich_traceback_hook_hides_locals_by_default(self):
+        """Uncaught exceptions don't print local values unless an operator opts in."""
+        from bindu.settings import LoggingSettings
+
+        assert LoggingSettings.model_fields["show_locals"].default is False
