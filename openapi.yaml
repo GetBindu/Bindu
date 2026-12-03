@@ -157,7 +157,7 @@ info:
     | Code | Name | HTTP | When |
     |---|---|---|---|
     | `-32008` | TaskImmutable | 400 | Attempted to modify a terminal task |
-    | `-32009` | AuthenticationRequired | 401 | No bearer token on a protected method |
+    | `-32009` | AuthenticationRequired | 401 | No bearer token on a protected method. Also returned (HTTP 200) for an anonymous `tasks/list` / `contexts/list` on an agent bound beyond loopback |
     | `-32010` | InvalidToken | 401 | Token introspection returned `active: false` |
     | `-32011` | TokenExpired | 401 | `exp` in the past |
     | `-32012` | InvalidTokenSignature | 403 | X-DID-Signature failed verification |
@@ -419,6 +419,15 @@ paths:
                   array inside each returned task — it does NOT
                   cap the number of tasks returned. *Spec bug we've
                   flagged — see below.*
+
+                  When Hydra authentication is enabled
+                  (`AUTH__ENABLED=true`), send the bearer token and
+                  the list holds only your tasks. With authentication
+                  off, a token gives no caller identity: a loopback
+                  agent lists every caller's tasks, and any other
+                  agent answers `-32009` unless its operator enables
+                  authentication or sets
+                  `AUTH__ALLOW_ANONYMOUS_LIST=true`.
                 value:
                   jsonrpc: "2.0"
                   method: "tasks/list"
@@ -458,6 +467,15 @@ paths:
                 description: |
                   `history_length` caps tasks-per-context in the
                   returned view. Does not cap number of contexts.
+
+                  When Hydra authentication is enabled
+                  (`AUTH__ENABLED=true`), send the bearer token and
+                  the list holds only your contexts. With
+                  authentication off, a token gives no caller
+                  identity: a loopback agent lists every caller's
+                  contexts, and any other agent answers `-32009`
+                  unless its operator enables authentication or sets
+                  `AUTH__ALLOW_ANONYMOUS_LIST=true`.
                 value:
                   jsonrpc: "2.0"
                   method: "contexts/list"
@@ -754,6 +772,19 @@ paths:
                     error:
                       code: -32009
                       message: "Authentication required for method 'message/send'"
+
+                errorAnonymousList:
+                  summary: Error — anonymous list refused (-32009)
+                  description: |
+                    `tasks/list` or `contexts/list` without a caller
+                    identity, on an agent bound beyond loopback. The
+                    HTTP status is 200; the error is in the body.
+                  value:
+                    jsonrpc: "2.0"
+                    id: "550e8400-e29b-41d4-a716-446655440013"
+                    error:
+                      code: -32009
+                      message: "tasks/list requires an authenticated caller on this agent. The operator can enable authentication (AUTH__ENABLED=true) or allow anonymous listing (AUTH__ALLOW_ANONYMOUS_LIST=true)."
 
                 errorInsufficientPermissions:
                   summary: Error — InsufficientPermissions (-32013)

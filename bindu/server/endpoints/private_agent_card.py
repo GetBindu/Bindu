@@ -35,6 +35,7 @@ from .agent_card import (
     DEFAULT_AGENT_DESCRIPTION,
     DEFAULT_INPUT_MODES,
     DEFAULT_OUTPUT_MODES,
+    _security_fields,
     _serialize_extensions,
 )
 from .utils import get_client_ip, handle_endpoint_errors
@@ -71,7 +72,9 @@ def _create_private_agent_card(app: BinduApplication) -> AgentCard:
     capabilities = dict(manifest.capabilities)
     _serialize_extensions(capabilities)
 
-    return AgentCard(
+    security_schemes, security = _security_fields(app)
+
+    card = AgentCard(
         id=agent_id,
         name=manifest.name,
         description=manifest.description or DEFAULT_AGENT_DESCRIPTION,
@@ -92,6 +95,10 @@ def _create_private_agent_card(app: BinduApplication) -> AgentCard:
         default_input_modes=DEFAULT_INPUT_MODES,
         default_output_modes=DEFAULT_OUTPUT_MODES,
     )
+    if security_schemes:
+        card["security_schemes"] = security_schemes
+        card["security"] = security
+    return card
 
 
 @handle_endpoint_errors("private agent card")

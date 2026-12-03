@@ -1,5 +1,6 @@
 """Minimal tests for context handlers."""
 
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 import pytest
 
@@ -18,8 +19,8 @@ class TestContextHandlers:
             {"id": "ctx2", "name": "Context 2"},
         ]
 
-        handler = ContextHandlers(storage=mock_storage)
-        request = {"jsonrpc": "2.0", "id": "1", "params": {"length": 10}}
+        handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
+        request: Any = {"jsonrpc": "2.0", "id": "1", "params": {"length": 10}}
 
         response = await handler.list_contexts(request)
 
@@ -27,7 +28,7 @@ class TestContextHandlers:
         assert response["id"] == "1"
         assert len(response["result"]) == 2
         # caller_did defaults to None → storage receives owner_did=None,
-        # which means "no owner filter" (dev-mode behavior).
+        # which means "no owner filter" (allowed anonymous listing).
         mock_storage.list_contexts.assert_called_once_with(10, owner_did=None)
 
     @pytest.mark.asyncio
@@ -36,8 +37,8 @@ class TestContextHandlers:
         mock_storage = AsyncMock()
         mock_storage.list_contexts.return_value = None
 
-        handler = ContextHandlers(storage=mock_storage)
-        request = {"jsonrpc": "2.0", "id": "2", "params": {}}
+        handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
+        request: Any = {"jsonrpc": "2.0", "id": "2", "params": {}}
 
         response = await handler.list_contexts(request)
 
@@ -49,8 +50,8 @@ class TestContextHandlers:
         mock_storage = AsyncMock()
         mock_storage.list_contexts.return_value = None
 
-        handler = ContextHandlers(storage=mock_storage)
-        request = {"jsonrpc": "2.0", "id": "2"}
+        handler = ContextHandlers(storage=mock_storage, anonymous_list_allowed=True)
+        request: Any = {"jsonrpc": "2.0", "id": "2"}
 
         response = await handler.list_contexts(request)
 

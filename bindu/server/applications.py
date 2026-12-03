@@ -17,11 +17,14 @@ that serves AI agents following the A2A (Agent-to-Agent) protocol.
 
 from __future__ import annotations as _annotations
 
+import ipaddress
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, AsyncIterator, Callable, Sequence
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
+from rich.markup import escape
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -52,6 +55,67 @@ UNKNOWN_AUTH_PROVIDER_ERROR = (
     "Unknown authentication provider: '{provider}'. Supported providers: {supported}"
 )
 TASKMANAGER_NOT_INITIALIZED_ERROR = "TaskManager was not properly initialized."
+
+
+_LOG_URL_MAX = 200
+
+
+def _url_for_log(url: str) -> str:
+    """Return ``url`` in a form that cannot forge or flood log lines.
+
+    The URL can come from a gRPC registrant's ``deployment.url``. A plain,
+    short URL is logged as is; anything with a newline or other unprintable
+    character, or longer than ``_LOG_URL_MAX``, is logged as a truncated
+    ``repr`` so it stays on one line. Rich markup tags are escaped because
+    the console handler renders markup.
+    """
+    if url.isprintable() and len(url) <= _LOG_URL_MAX:
+        return escape(url)
+    suffix = "..." if len(url) > _LOG_URL_MAX else ""
+    return escape(repr(url[:_LOG_URL_MAX])) + suffix
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True when ``host`` only accepts connections from this machine.
+
+    Unknown or empty hosts count as non-loopback, so the caller errs on the
+    side of the louder warning.
+    """
+    if not host:
+        return False
+    host = host.strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class AuthConfigurationError(ValueError):
+    """The auth and mTLS settings cannot serve A2A calls."""
+
+
+def check_auth_mtls_settings() -> None:
+    """Refuse auth/mTLS settings that cannot serve A2A calls.
+
+    bindufy calls this before it creates any key, Hydra client or
+    certificate, so a refused start leaves nothing behind; the application
+    calls it again when it installs its middleware.
+    """
+    mtls_only = app_settings.mtls.enabled and app_settings.mtls.mode == "mtls"
+    if mtls_only and app_settings.auth.enabled:
+        # mtls mode skips Hydra, but AUTH__ENABLED=true makes the A2A
+        # endpoint demand request.state.user, which only Hydra sets. With
+        # auth off the certificate bootstrap has no Hydra credentials, so
+        # that is no way out either: only hybrid mode works.
+        raise AuthConfigurationError(
+            "MTLS__MODE=mtls cannot be combined with AUTH__ENABLED=true: mtls "
+            "mode skips the Hydra middleware, so the A2A endpoint would "
+            "reject every call with 401. MTLS__MODE=mtls cannot serve "
+            "authenticated A2A calls in this release. Use MTLS__MODE=hybrid "
+            "with AUTH__ENABLED=true."
+        )
 
 
 class BinduApplication(Starlette):
@@ -108,6 +172,16 @@ class BinduApplication(Starlette):
         # set so the cert is re-issued before expiry without the operator
         # having to run a sidecar process.
         self._mtls_extension = mtls_extension
+        # Which inbound auth layers are installed. Set by _setup_middleware;
+        # read by the startup warning and the agent card's security fields.
+        self._hydra_auth_active = False
+        self._mtls_auth_active = False
+        self._auth_posture_logged = False
+        # Decided once at startup from ``self.url`` (see _decide_bind). Until
+        # then anonymous list calls are refused.
+        self._bind_decided = False
+        self._loopback_bind = False
+        self._anonymous_list_allowed = False
 
         # Create default lifespan if none provided
         if lifespan is None:
@@ -140,6 +214,12 @@ class BinduApplication(Starlette):
             middleware=middleware_list if middleware_list else None,
             lifespan=lifespan,
         )
+
+        # Log the auth posture once at startup, whichever lifespan runs.
+        # Wrapping the router's normalized lifespan covers a caller-supplied
+        # ``lifespan=`` too, and runs after bindufy may have swapped
+        # ``self.url`` for a tunnel URL.
+        self._wrap_lifespan_with_auth_posture()
 
         self.penguin_id = penguin_id
         self.url = url
@@ -412,7 +492,10 @@ class BinduApplication(Starlette):
                 if manifest:
                     logger.info("🔧 Starting TaskManager...")
                     task_manager = TaskManager(
-                        scheduler=scheduler, storage=storage, manifest=manifest
+                        scheduler=scheduler,
+                        storage=storage,
+                        manifest=manifest,
+                        anonymous_list_allowed=app._anonymous_list_allowed,
                     )
                     async with task_manager:
                         app.task_manager = task_manager
@@ -729,6 +812,7 @@ class BinduApplication(Starlette):
         # the token's client_id against it. In mtls-only mode this is the sole
         # auth layer; in hybrid mode both run; off/disabled is a no-op.
         mtls_runs = app_settings.mtls.enabled and app_settings.mtls.mode != "off"
+        self._mtls_auth_active = mtls_runs
         if mtls_runs:
             from .middleware.auth import MTLSMiddleware
 
@@ -741,6 +825,18 @@ class BinduApplication(Starlette):
         # so that enabling auth via config always installs the middleware).
         # In mtls-only mode we skip Hydra: the cert is the credential.
         hydra_skipped = mtls_runs and app_settings.mtls.mode == "mtls"
+        if auth_enabled and not app_settings.auth.enabled:
+            # The A2A endpoint reads the caller from request.state.user only
+            # when AUTH__ENABLED is true. Installing Hydra without it would
+            # check tokens, then file every caller's tasks under one anonymous
+            # owner while the agent card advertises OAuth2.
+            raise AuthConfigurationError(
+                "BinduApplication(auth_enabled=True) requires AUTH__ENABLED=true. "
+                "Without it the A2A endpoint ignores the token's client_id, so "
+                "authenticated callers would share one anonymous task namespace. "
+                "Set AUTH__ENABLED=true, or pass auth_enabled=False."
+            )
+        check_auth_mtls_settings()
         if (auth_enabled or app_settings.auth.enabled) and not hydra_skipped:
             if app_settings.auth.enabled:
                 # ensure config value drives logging
@@ -748,6 +844,7 @@ class BinduApplication(Starlette):
             auth_middleware = self._create_auth_middleware()
             # Add auth middleware after CORS and X402
             middleware_list.append(auth_middleware)
+            self._hydra_auth_active = True
         elif hydra_skipped:
             logger.info("mTLS-only mode — skipping Hydra auth middleware")
 
@@ -759,6 +856,124 @@ class BinduApplication(Starlette):
         logger.info("Metrics middleware enabled for Prometheus monitoring")
 
         return middleware_list
+
+    def _wrap_lifespan_with_auth_posture(self) -> None:
+        """Make the router's lifespan log the auth posture before startup."""
+        inner = self.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan_with_auth_posture(app: Any) -> AsyncIterator[Any]:
+            # Logging decides the bind first, so the TaskManager the inner
+            # lifespan builds sees the final anonymous-list decision.
+            self._log_auth_posture()
+            async with inner(app) as state:
+                yield state
+
+        self.router.lifespan_context = lifespan_with_auth_posture
+
+    @property
+    def _caller_identity_active(self) -> bool:
+        """True when Hydra gives each caller an owner for tasks and contexts.
+
+        The A2A endpoint derives ``caller_did`` from the Hydra token's
+        ``client_id``, and only when ``AUTH__ENABLED`` is true. mTLS does not
+        feed it: the peer DID is never read for row ownership.
+        """
+        return self._hydra_auth_active and app_settings.auth.enabled
+
+    def _decide_bind(self) -> None:
+        """Decide once whether this agent is bound to loopback.
+
+        Runs at startup, after bindufy may have swapped ``self.url`` for a
+        tunnel URL. The answer comes from the configured URL only, never from
+        a request's ``Host`` or forwarded headers, which the caller controls.
+        An unknown or malformed host counts as not loopback.
+        """
+        if self._bind_decided:
+            return
+        self._bind_decided = True
+
+        url = getattr(self, "url", None) or ""
+        try:
+            host = urlparse(url).hostname
+        except ValueError:
+            host = None
+        self._loopback_bind = _is_loopback_host(host)
+        self._anonymous_list_allowed = (
+            self._loopback_bind or app_settings.auth.allow_anonymous_list
+        )
+
+    def _log_auth_posture(self) -> None:
+        """Log once at startup when callers get no per-caller identity.
+
+        Without Hydra every caller is anonymous and they share one
+        task/context namespace. That is a supported posture (local
+        development, public pay-per-call x402 agents), so the server still
+        starts. The line is informational on a loopback bind and a warning on
+        anything else, where anonymous list calls are refused unless
+        ``AUTH__ALLOW_ANONYMOUS_LIST`` is set.
+        """
+        self._decide_bind()
+        if self._auth_posture_logged:
+            return
+        self._auth_posture_logged = True
+
+        if self._caller_identity_active:
+            return
+
+        url = _url_for_log(getattr(self, "url", None) or "")
+
+        mtls_note = (
+            " mTLS is on: it authenticates the transport but does not separate "
+            "callers' tasks."
+            if self._mtls_auth_active
+            else ""
+        )
+
+        # The fix must work when followed: mtls mode skips Hydra, so turning
+        # auth on there alone would reject every call (check_auth_mtls_settings
+        # refuses it).
+        if self._mtls_auth_active and app_settings.mtls.mode == "mtls":
+            fix = "Set MTLS__MODE=hybrid together with AUTH__ENABLED=true"
+        else:
+            fix = "Set AUTH__ENABLED=true"
+
+        if self._loopback_bind:
+            logger.info(
+                f"No per-caller identity (Hydra auth is off) on loopback {url}. "
+                "Every caller is anonymous and shares one task/context "
+                f"namespace.{mtls_note} tasks/list and contexts/list work here "
+                "because the bind is loopback; on any other bind they are "
+                "refused to anonymous callers unless "
+                "AUTH__ALLOW_ANONYMOUS_LIST=true. Loopback is not a security "
+                "boundary: a web page open in your browser can send requests "
+                "to this port, and a tunnel or reverse proxy you run yourself "
+                f"(ngrok, cloudflared, ssh -R) is not detected. {fix} before "
+                "anyone else can reach this agent. See docs/AUTHENTICATION.md."
+            )
+            return
+
+        if app_settings.auth.allow_anonymous_list:
+            lists = (
+                "AUTH__ALLOW_ANONYMOUS_LIST=true is set, so tasks/list and "
+                "contexts/list return every caller's rows."
+            )
+        else:
+            lists = (
+                "Anonymous tasks/list and contexts/list calls are refused "
+                "(AUTH__ALLOW_ANONYMOUS_LIST=true would return every caller's "
+                "rows)."
+            )
+        logger.warning(
+            "SECURITY: no per-caller identity (Hydra auth is off) and this "
+            f"agent is reachable beyond loopback at {url or '<unknown host>'}."
+            f"{mtls_note} Anyone who can reach it can run the agent, and "
+            "anyone who knows a task or context id can read, cancel or clear "
+            f"it, whoever created it. {lists} x402 payment gates running the "
+            f"agent, not reading tasks. {fix} so "
+            "each caller gets an owner identity and the task and context point "
+            "and list operations are scoped to it. See docs/AUTHENTICATION.md."
+        )
 
     def _create_auth_middleware(self) -> Middleware:
         """Create authentication middleware based on provider.
