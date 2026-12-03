@@ -679,3 +679,20 @@ class TestTokenLeakage:
         assert "--grpc-token" not in source
         assert "--token" not in source
         assert os.environ.get("GRPC__TOKEN") != TOKEN
+
+
+class TestRegistrationErrorLogging:
+    """A failure message containing braces must not crash the error path."""
+
+    def test_braces_in_error_do_not_escape_handler(self, workdir: Path) -> None:
+        """Loguru formats the message when kwargs are passed; braces must survive."""
+        service = BinduServiceImpl(AgentRegistry())
+        context = MagicMock()
+        with patch(
+            "bindu.penguin.bindufy._bindufy_core",
+            side_effect=ValueError("bad input_value={'x402Version': 2}"),
+        ):
+            response = service.RegisterAgent(_register_request(name="ok"), context)
+        assert response.success is False
+        assert "Registration failed" in response.error
+        assert "x402Version" in response.error

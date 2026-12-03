@@ -267,7 +267,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
             except Exception as e:
                 error_msg = f"Registration failed: {e}"
-                logger.error(error_msg, exc_info=True)
+                # opt(exception=True), not exc_info=True: loguru would run
+                # str.format on a message that may echo caller-supplied braces.
+                logger.opt(exception=True).error("Registration failed: {}", e)
                 return agent_handler_pb2.RegisterAgentResponse(
                     success=False, error=error_msg
                 )
