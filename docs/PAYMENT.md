@@ -113,7 +113,7 @@ One payment buys one message, whichever method carries it. Every `message/send` 
 
 Reading results back is never charged. `tasks/get`, `tasks/list` and `contexts/list` stay free, so a caller who paid can poll as often as they like. Control methods are free too: `tasks/cancel`, `contexts/clear`, `tasks/feedback` and the push-notification config methods.
 
-Be clear about what that means. x402 decides who can *run* your agent, not who can *read* what it produced. With authentication off, anyone who can reach your agent can call `tasks/get` and `tasks/list` and read every task's result, paid or not. If your output is worth charging for, turn authentication on as well, so only callers you have given credentials to can read results. See [`docs/AUTHENTICATION.md`](./AUTHENTICATION.md).
+Be clear about what that means. x402 decides who can *run* your agent, not who can *read* what it produced. With authentication off, anyone who can reach your agent and knows a task's id can call `tasks/get` and read its result, paid or not. (`tasks/list` and `contexts/list` refuse callers without an identity unless the agent is bound to loopback or you set `AUTH__ALLOW_ANONYMOUS_LIST=true`; with that set, they return every caller's tasks.) If your output is worth charging for, turn authentication on as well, so only callers you have given credentials to can read results. See [`docs/AUTHENTICATION.md`](./AUTHENTICATION.md).
 
 **Want streaming to be free?** Maybe you want to show off your agent live and only charge for the plain request. Set the list yourself with an environment variable:
 
@@ -489,6 +489,8 @@ curl -s -X POST https://agent.example.com/api/start-payment-session
 You get two values that do different jobs. `browser_url` is for the person who pays — send it to them. `poll_token` is for you, and only you: it's the only way to read the payment back, it's shown only in this response, and it never appears in the link. Treat it like a password.
 
 **2. The person pays.** They open the link, connect a wallet, and sign. The page sends the signed payment back to Bindu, and Bindu checks it before keeping it: it has to pay your agent's price, to your wallet, on your network, inside its validity window, and be signed by the wallet it claims to come from. Anything else is refused and the session simply stays pending, so a wrong or forged payment can't spoil it for the real payer. Once a session holds a payment, a different payment sent to the same link is turned away with "this payment link has already been used", so nobody is told they paid when they didn't.
+
+A signed payment doesn't last as long as the session. The paywall signs it for your agent's payment timeout, 60 seconds by default, and the facilitator refuses it after that. So once the payment's `validBefore` is 6 seconds away, Bindu drops it: `status` goes back to `pending`, the status call stops returning the stale `payment_token`, and the person can open the same link and pay again. Use `wait=true` and send the token on `message/send` as soon as you get it.
 
 Two details if you're building your own client. The page accepts the payment the way x402 clients send it — base64-encoded JSON in a `PAYMENT-SIGNATURE` or `X-PAYMENT` header — and raw JSON works too. And the signature check happens without talking to a blockchain, so it only understands ordinary wallet signatures; payments from smart-contract wallets are refused here. Those payers can send `X-PAYMENT` straight to `message/send` instead.
 

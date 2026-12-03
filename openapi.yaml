@@ -1239,7 +1239,10 @@ paths:
           description: |
             Payment session state. Once a response has included
             `payment_token`, the session is kept for 60 more seconds and
-            then removed.
+            then removed. A captured payment is valid only until its
+            authorization's `validBefore` (less 6 seconds); after that it is
+            dropped, `status` returns to `pending` and the payer can pay
+            again on the same link.
           headers:
             Cache-Control:
               schema: { type: string, example: no-store }
@@ -1307,9 +1310,9 @@ paths:
           description: Link expired or not valid; the page asks for a new link.
         '409':
           description: |
-            The session already holds a different payment. The page says
-            the link was already used and the new payment was not
-            recorded.
+            The session already holds a different payment whose
+            authorization is still valid. The page says the link was
+            already used and the new payment was not recorded.
         '413':
           description: Payment payload larger than 4 KiB.
 

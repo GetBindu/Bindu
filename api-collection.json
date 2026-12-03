@@ -571,7 +571,7 @@
 								}
 							]
 						},
-						"description": "Retrieves the status of a payment session. Requires the X-Payment-Poll-Token header with the poll_token from Start Payment Session; a missing or wrong token gets 404, the same as an unknown session. When completed, payment_token is returned (base64, NOT consumed) for use as the X-PAYMENT header on message/send. The session is removed 60 seconds after the first response that includes payment_token.\n\n**Query Parameters:**\n- wait: Set to 'true' to wait for completion (up to 5 minutes)"
+						"description": "Retrieves the status of a payment session. Requires the X-Payment-Poll-Token header with the poll_token from Start Payment Session; a missing or wrong token gets 404, the same as an unknown session. When completed, payment_token is returned (base64, NOT consumed) for use as the X-PAYMENT header on message/send. The session is removed 60 seconds after the first response that includes payment_token. If the payment's authorization lapses (its validBefore, less 6 seconds) before you use it, it is dropped and status returns to pending so the payer can pay again on the same link.\n\n**Query Parameters:**\n- wait: Set to 'true' to wait for completion (up to 5 minutes)"
 					}
 				},
 				{
