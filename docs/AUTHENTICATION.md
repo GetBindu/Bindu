@@ -149,7 +149,9 @@ The agent's middleware reads this object, decides whether to let the request thr
 
 > **⚠️ Warning: authentication is off by default.** Out of the box `AUTH__ENABLED=false`, so every caller is anonymous. Anonymous callers share one task and context namespace: anyone who can reach the agent can run it, read any task with `tasks/get`, cancel it with `tasks/cancel`, wipe a conversation with `contexts/clear`, and list every task and context the agent holds with `tasks/list` and `contexts/list`.
 >
-> The default bind is `localhost`, so on your laptop only you can reach the agent, and that is fine. The moment you bind to `0.0.0.0`, open a tunnel, or deploy, turn authentication on. The agent tells you at startup which case you are in: an `INFO` line on a loopback bind, a `SECURITY` warning on anything else. It still starts either way, because a public pay-per-call x402 agent may run without auth on purpose. If that is you, remember that x402 gates running the agent, not reading tasks. See [What anonymous callers can see](#what-anonymous-callers-can-see) below.
+> The default bind is `localhost`, which keeps other machines out but is not a security boundary on its own. A web page open in your browser can send requests to `localhost:3773`, and a tunnel or reverse proxy you run yourself (ngrok, cloudflared, `ssh -R`) makes the agent public without Bindu noticing. So turn authentication on before you bind to `0.0.0.0`, open a tunnel, or deploy, and keep anything sensitive out of an agent that runs without it.
+>
+> The agent tells you at startup which case it can see: an `INFO` line on a loopback bind, a `SECURITY` warning on anything else. It still starts either way, because a public pay-per-call x402 agent may run without auth on purpose. If that is you, remember that x402 gates running the agent, not reading tasks. mTLS does not change this: it authenticates the connection, but only a Hydra token gives a caller its own tasks. See [What anonymous callers can see](#what-anonymous-callers-can-see) below.
 
 To turn it on, set environment variables that tell Bindu which Hydra to talk to.
 
@@ -173,15 +175,21 @@ When your agent starts with these set, the middleware automatically:
 2. Rejects any incoming request without a valid `Authorization: Bearer ...` header, and any token whose introspection carries no `client_id` (that would make the caller anonymous; see below).
 3. Attaches the introspection result to the request so downstream code knows who's calling.
 
-The agent card at `/.well-known/agent.json` also starts telling clients how to authenticate. With auth on, it carries an OAuth2 `securitySchemes` entry that points at your Hydra token URL (`$HYDRA__PUBLIC_URL/oauth2/token`, client-credentials flow), plus a `security` requirement that names it. With mTLS on, a `mutualTLS` scheme appears as well. In hybrid mode both are listed in one requirement, because a caller needs both. With auth off, the card lists no schemes, so it never promises protection the agent doesn't have.
+The agent card at `/.well-known/agent.json` also starts telling clients how to authenticate. It lists exactly what a client must present for a call to `POST /` to succeed:
+
+- With auth on, an OAuth2 `securitySchemes` entry that points at your Hydra token URL (`$HYDRA__PUBLIC_URL/oauth2/token`, client-credentials flow), plus a `security` requirement that names it.
+- A `mutualTLS` scheme only when the agent itself serves TLS with a required client certificate (`MTLS__ENABLED=true`, `MTLS__REQUIRE_CLIENT_CERT=true`). An optional certificate, or mTLS settings on a plain-HTTP bind, add nothing, because a client can succeed without a cert. When both schemes apply they share one requirement, because a caller needs both.
+- With auth off and no required certificate, nothing. The card never promises protection the agent doesn't have.
+
+Because the card publishes `HYDRA__PUBLIC_URL`, set it to the issuer URL your callers can reach, not an address that only works inside your cluster (such as `http://hydra:4444`). Otherwise clients that read the card will try to fetch tokens from a host they can't resolve.
 
 ### What anonymous callers can see
 
 Every task and context row records an owner: the `client_id` of the token that created it. When there is no token, the owner is empty (`NULL`). Here is what that means for the two kinds of operations.
 
-**Point operations** (`tasks/get`, `tasks/cancel`, `tasks/feedback`, `contexts/clear`, the push-notification config methods) compare the row's owner with the caller. Two anonymous callers match each other, because empty equals empty. So with auth off, if Alice and Bob both call your agent without tokens and Bob learns Alice's task ID, he can read it, cancel it, or clear its context. An anonymous caller cannot reach a row that an authenticated caller owns: that comes back as "not found."
+**Point operations** (`tasks/get`, `tasks/cancel`, `tasks/feedback`, `contexts/clear`, the push-notification config methods) compare the row's owner with the caller. Two anonymous callers match each other, because empty equals empty. So with auth off, if Alice and Bob both call your agent without tokens and Bob learns Alice's task ID, he can read it, cancel it, or clear its context. Through these methods, an anonymous caller cannot reach a row that an authenticated caller owns: that comes back as "not found."
 
-**List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller gets no filter at all, so the list holds **every** row in the store, including rows owned by authenticated callers. With auth on this can't happen through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
+**List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller gets no filter at all, so the list holds **every** row in the store, including rows owned by authenticated callers. With auth on this can't happen through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them through the point operations above any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
 
 The fix is the same in every case: turn authentication on, so every caller gets an owner and its own namespace.
 
