@@ -12,6 +12,7 @@ import base64
 import json
 import re
 import socket
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -413,14 +414,50 @@ class TestStatusApi:
         assert resp.json() == {"session_id": sid, "status": "pending"}
         _assert_not_echoed(resp.text)
 
-    def test_waiting_creator_is_not_woken_by_unreadable_payment(self, client):
+    def test_waiting_creator_is_not_woken_by_unreadable_payment(
+        self, client, fake_app, monkeypatch
+    ):
+        manager = fake_app._payment_session_manager
         sid, poll = _start(client)
-        _capture(client, sid, MARKUP_VERSION_PAYLOAD)
-        assert _capture(client, sid, _valid_json()).status_code == 200
-        status = _status(client, sid, poll, "?wait=true").json()
+
+        # Synchronisation point: the long-poll has started waiting.
+        waiting = threading.Event()
+        real_wait = manager.wait_for_completion
+
+        async def wait_for_completion(*args, **kwargs):
+            waiting.set()
+            return await real_wait(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "wait_for_completion", wait_for_completion)
+
+        result = {}
+        waiter = threading.Thread(
+            target=lambda: result.update(
+                response=_status(client, sid, poll, "?wait=true")
+            )
+        )
+        waiter.start()
+        try:
+            assert waiting.wait(timeout=5)
+
+            assert _capture(client, sid, MARKUP_VERSION_PAYLOAD).status_code == 400
+            # Longer than the 1 s poll interval: the waiter saw the session
+            # after the invalid capture and kept waiting.
+            time.sleep(1.5)
+            assert waiter.is_alive()
+            assert "response" not in result
+
+            assert _capture(client, sid, _valid_json()).status_code == 200
+            waiter.join(timeout=5)
+            assert not waiter.is_alive()
+        finally:
+            waiter.join(timeout=10)
+
+        status = result["response"].json()
         assert status["status"] == "completed"
         assert "error" not in status
-        assert "payment_token" in status
+        token = base64.b64decode(status["payment_token"])
+        assert PaymentPayload.model_validate_json(token) == _valid_payload()
 
     def test_start_session_response_not_cacheable(self, client):
         resp = client.post("/api/start-payment-session")
@@ -1114,9 +1151,24 @@ class TestAuthorizationCheck:
         junk = _valid_payload().model_copy(update={"payload": inner})
         assert _capture(client, sid, _b64(junk), "header").status_code == 400
 
-    def test_recipient_compared_case_insensitively(self, client):
+    def test_recipient_compared_case_insensitively(self, client, fake_app):
+        requirement = REQUIREMENT.model_copy(
+            update={"pay_to": "0x00000000000000000000000000000000000abcde"}
+        )
+        fake_app._payment_requirements = [requirement]
+        payload = _valid_payload(requirement)
+        authorization = {
+            **payload.payload["authorization"],
+            "to": "0x00000000000000000000000000000000000ABCDE",
+        }
+        payload = _sign(
+            payload.model_copy(
+                update={"payload": {**payload.payload, "authorization": authorization}}
+            ),
+            requirement,
+        )
+        assert payload.payload["authorization"]["to"] != requirement.pay_to
         sid = _new_session(client)
-        payload = self._with_authorization(to="0x" + REQUIREMENT.pay_to[2:].upper())
         assert _capture(client, sid, _b64(payload), "header").status_code == 200
 
     def test_real_payer_completes_after_junk(self, client):
