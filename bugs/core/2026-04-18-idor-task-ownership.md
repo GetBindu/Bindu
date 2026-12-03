@@ -112,6 +112,17 @@ be incremental:
   and all four push-notification handlers compare
   `get_*_owner(id)` vs `caller_did` and return
   `TaskNotFoundError` / `ContextNotFoundError` on mismatch.
+- What this means for a caller with no identity
+  (`caller_did=None`, which is every caller when auth is off):
+  point operations match only rows whose owner is also `NULL`,
+  so all anonymous callers share one namespace, and a row owned
+  by an authenticated DID reads as "not found". List operations
+  are different: `owner_did=None` means *no filter*, not "filter
+  to `NULL` owners", so `tasks/list` and `contexts/list` return
+  every row in the store. An anonymous caller does not "see only
+  `NULL`-owner rows"; that holds for point reads only. The fix
+  isolates tenants only when every caller is authenticated. See
+  `docs/AUTHENTICATION.md` § "What anonymous callers can see".
 
 **Phase 3 — operator tooling** (commit `7db5945`)
 
@@ -183,6 +194,33 @@ appears without an adjacent ownership check. In this codebase:
   procedure has not yet been updated to include it, so existing
   DID schemas need a manual `ALTER TABLE ... ADD COLUMN
   owner_did VARCHAR(255)` + index. Tracked as a follow-up below.
+
+## Addendum (2026-12): the auth-off default
+
+A later security report pointed out that auth is off
+by default, and with it off every caller is anonymous, so the
+row-level checks above isolate nobody. That was true at filing and
+is the expected consequence of the `caller_did=None` semantics
+described under Phase 2. Running without auth stays a supported
+posture (local development, public pay-per-call x402 agents), so
+the server still starts. The response hardened the defaults
+around it instead:
+
+- The server logs a one-time startup line when neither Hydra nor
+  mTLS is active: informational on a loopback bind, a `SECURITY`
+  warning naming the risk on any other bind (including a tunnel
+  URL).
+- With auth on, the agent card advertises `securitySchemes` and
+  `security` (Hydra OAuth2 client-credentials, plus `mutualTLS`
+  when mTLS runs). With auth off, it advertises none.
+- With auth on, Hydra rejects an active token whose introspection
+  has no `client_id` with a 401. Before, such a token became
+  `caller_did=None` and got the unfiltered list view.
+- `docs/AUTHENTICATION.md` carries a warning box and documents
+  the anonymous-row semantics.
+
+Auth-on-by-default, the scope model, and how the principal is
+derived are being rebuilt on Ory Kratos and are out of scope here.
 
 ## Follow-ups
 

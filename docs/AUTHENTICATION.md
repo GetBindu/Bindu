@@ -147,7 +147,11 @@ The agent's middleware reads this object, decides whether to let the request thr
 
 ## Turning authentication on in Bindu
 
-Authentication is **off by default** in development. To turn it on, set environment variables that tell Bindu which Hydra to talk to.
+> **⚠️ Warning: authentication is off by default.** Out of the box `AUTH__ENABLED=false`, so every caller is anonymous. Anonymous callers share one task and context namespace: anyone who can reach the agent can run it, read any task with `tasks/get`, cancel it with `tasks/cancel`, wipe a conversation with `contexts/clear`, and list every task and context the agent holds with `tasks/list` and `contexts/list`.
+>
+> The default bind is `localhost`, so on your laptop only you can reach the agent, and that is fine. The moment you bind to `0.0.0.0`, open a tunnel, or deploy, turn authentication on. The agent tells you at startup which case you are in: an `INFO` line on a loopback bind, a `SECURITY` warning on anything else. It still starts either way, because a public pay-per-call x402 agent may run without auth on purpose. If that is you, remember that x402 gates running the agent, not reading tasks. See [What anonymous callers can see](#what-anonymous-callers-can-see) below.
+
+To turn it on, set environment variables that tell Bindu which Hydra to talk to.
 
 ```bash
 # Flip the master switch
@@ -166,8 +170,20 @@ The double-underscore (`__`) is how Bindu flattens nested config into environmen
 When your agent starts with these set, the middleware automatically:
 
 1. Configures itself to talk to Hydra admin for introspection.
-2. Rejects any incoming request without a valid `Authorization: Bearer ...` header.
+2. Rejects any incoming request without a valid `Authorization: Bearer ...` header, and any token whose introspection carries no `client_id` (that would make the caller anonymous; see below).
 3. Attaches the introspection result to the request so downstream code knows who's calling.
+
+The agent card at `/.well-known/agent.json` also starts telling clients how to authenticate. With auth on, it carries an OAuth2 `securitySchemes` entry that points at your Hydra token URL (`$HYDRA__PUBLIC_URL/oauth2/token`, client-credentials flow), plus a `security` requirement that names it. With mTLS on, a `mutualTLS` scheme appears as well. In hybrid mode both are listed in one requirement, because a caller needs both. With auth off, the card lists no schemes, so it never promises protection the agent doesn't have.
+
+### What anonymous callers can see
+
+Every task and context row records an owner: the `client_id` of the token that created it. When there is no token, the owner is empty (`NULL`). Here is what that means for the two kinds of operations.
+
+**Point operations** (`tasks/get`, `tasks/cancel`, `tasks/feedback`, `contexts/clear`, the push-notification config methods) compare the row's owner with the caller. Two anonymous callers match each other, because empty equals empty. So with auth off, if Alice and Bob both call your agent without tokens and Bob learns Alice's task ID, he can read it, cancel it, or clear its context. An anonymous caller cannot reach a row that an authenticated caller owns: that comes back as "not found."
+
+**List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller gets no filter at all, so the list holds **every** row in the store, including rows owned by authenticated callers. With auth on this can't happen through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
+
+The fix is the same in every case: turn authentication on, so every caller gets an owner and its own namespace.
 
 ---
 
@@ -254,6 +270,7 @@ Errors are where newcomers lose the most time. Here's a map — if you see one o
 |---|---|---|
 | `401 Unauthorized`, no `Authorization` header | You forgot to attach the token | Add `Authorization: Bearer <token>` |
 | `401 Unauthorized`, introspection says `active:false` | Token expired | Re-run step 2 to get a fresh token |
+| `401 Unauthorized`, introspection says `active:true` but has no `client_id` | The token isn't tied to an OAuth client, so the agent can't give the caller an owner | Get the token through the client-credentials flow in step 2 |
 | `401 Unauthorized`, introspection says token doesn't exist | Token belongs to a different Hydra than the agent uses | Check `HYDRA__ADMIN_URL` — agent and client must point at the same Hydra |
 | `invalid_client` at the token endpoint | Wrong `client_secret`, or wrong `client_id`, or the client doesn't exist on this Hydra | Register the client first, or double-check the secret |
 | `invalid_scope` at the token endpoint | Requesting a scope the client wasn't registered with | Either register the client with more scopes, or request less |
