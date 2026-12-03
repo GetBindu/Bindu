@@ -1106,3 +1106,25 @@ class TestStorageValueErrorMapping:
         with pytest.raises(ValueError, match="scheduler broke"):
             await getattr(handler, method)(self._request(task_id, context_id))
         storage.submit_task.assert_awaited_once()
+
+
+class TestUnparseablePushUrl:
+    """URLs that urlparse rejects get the generic invalid-params answer."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    @pytest.mark.parametrize("url", ["http://[::1/x", "http://[zz]/x"])
+    async def test_unparseable_url_is_invalid_params(self, method, url):
+        storage, scheduler = AsyncMock(), AsyncMock()
+        handler, request = TestPushConfigValidatedBeforeSubmit._handler(
+            storage, scheduler
+        )
+        request["params"]["configuration"]["push_notification_config"]["url"] = url
+
+        response = await getattr(handler, method)(request)
+
+        assert response["error"] == {
+            "code": -32602,
+            "message": INVALID_PUSH_CONFIG_MESSAGE,
+        }
+        storage.submit_task.assert_not_called()

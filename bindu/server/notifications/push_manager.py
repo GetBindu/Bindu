@@ -105,8 +105,11 @@ class PushNotificationManager:
             self.notification_service, on_error=self._on_delivery_error
         )
 
-    async def aclose(self, timeout: float = 5.0) -> int:
-        """Deliver queued events for up to *timeout* seconds, then cancel the rest.
+    async def aclose(self, timeout: float = 3.0) -> int:
+        """Stop delivery: drop queued intermediate events, flush final ones.
+
+        Final events get up to *timeout* seconds; the rest are cancelled. One
+        log line reports how many events were dropped.
 
         Returns:
             The number of events that were not delivered.
@@ -137,20 +140,24 @@ class PushNotificationManager:
         config = task_config or self.get_global_webhook_config()
         if config is None:
             return
-        self._dispatcher.enqueue(
-            task_id,
-            config,
-            event,
-            final=final,
-            # The operator's global webhook has its own reserved slots.
-            reserved=task_config is None,
-            context={
-                "kind": kind,
-                "task_id": task_id,
-                "context_id": context_id,
-                "extra": extra,
-            },
-        )
+        try:
+            self._dispatcher.enqueue(
+                task_id,
+                config,
+                event,
+                final=final,
+                # The operator's global webhook has its own reserved capacity.
+                reserved=task_config is None,
+                context={
+                    "kind": kind,
+                    "task_id": task_id,
+                    "context_id": context_id,
+                    "extra": extra,
+                },
+            )
+        except InvalidPushConfigError as exc:
+            # A stored config that no longer passes the checks.
+            self._log_notification_error(kind, task_id, context_id, exc, **extra)
 
     async def initialize(self) -> None:
         """Initialize the push notification manager.
@@ -158,6 +165,11 @@ class PushNotificationManager:
         Loads persisted webhook configurations from storage to restore
         state after server restarts. Should be called during startup.
         """
+        if self._dispatcher.closed:
+            # Started again after aclose(): deliver with a fresh dispatcher.
+            self._dispatcher = NotificationDispatcher(
+                self.notification_service, on_error=self._on_delivery_error
+            )
         if self.storage is None:
             logger.debug(
                 "No storage configured, skipping webhook config initialization"
@@ -299,6 +311,9 @@ class PushNotificationManager:
         config_copy = self._sanitize_push_config(config)
         if not already_checked:
             await self.notification_service.resolve_config(config_copy)
+        if task_id in self._push_notification_configs:
+            # Replacing the webhook: don't send queued events to the old URL.
+            self._dispatcher.purge(task_id)
         self._push_notification_configs[task_id] = config_copy
         self._notification_sequences.setdefault(task_id, 0)
 
@@ -320,12 +335,21 @@ class PushNotificationManager:
         """
         self._notification_sequences.pop(task_id, None)
         config = self._push_notification_configs.pop(task_id, None)
+        # Queued events would otherwise still go to the removed URL.
+        self._dispatcher.purge(task_id)
 
         if delete_from_storage and self.storage is not None:
             await self.storage.delete_webhook_config(task_id)
             logger.debug(f"Deleted webhook config from storage for task {task_id}")
 
         return config
+
+    async def forget_task(self, task_id: uuid.UUID) -> None:
+        """Forget a cleared task: drop its config (also from storage) and its queue.
+
+        Call this for every task removed by a task or context clear.
+        """
+        await self.remove_push_config(task_id, delete_from_storage=True)
 
     def get_push_config(self, task_id: uuid.UUID) -> PushNotificationConfig | None:
         """Get push notification configuration for a task."""

@@ -506,6 +506,8 @@ class TestPushConfigGuards:
             ({"url": "http://hooks.example/h"}, "169.254.169.254"),
             ({"url": "http://hooks.example:0/h"}, "93.184.216.34"),
             ({"url": "http://hooks.example:70000/h"}, "93.184.216.34"),
+            ({"url": "http://[::1/x"}, "93.184.216.34"),
+            ({"url": "http://[zz]/x"}, "93.184.216.34"),
             (
                 {"url": "http://hooks.example/h", "token": "a\r\nX-Injected: 1"},
                 "93.184.216.34",

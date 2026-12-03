@@ -79,6 +79,7 @@ class _Webhook:
         self.events: list[dict[str, Any]] = []
         self.in_flight = 0
         self.max_in_flight = 0
+        self.received = 0
         self.lock = threading.Lock()
 
 
@@ -88,6 +89,7 @@ def _webhook(hook: _Webhook):
         def do_POST(self):  # noqa: N802 - stdlib handler naming
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             with hook.lock:
+                hook.received += 1
                 hook.in_flight += 1
                 hook.max_in_flight = max(hook.max_in_flight, hook.in_flight)
                 status = hook.statuses.pop(0) if hook.statuses else 204
@@ -267,7 +269,7 @@ class TestBackgroundDelivery:
             manager = _manager(
                 global_url=f"http://inbox.test:{operator_port}/events",
                 shared_slots=3,
-                per_host_slots=2,
+                per_destination_slots=2,
                 reserved_slots=1,
                 final_retries=0,
             )
@@ -310,12 +312,12 @@ class TestBackgroundDelivery:
         await manager.aclose(timeout=1)
 
     @pytest.mark.asyncio
-    async def test_full_destination_queue_drops_intermediate_and_reports_once(self):
-        """Over the per-host cap, intermediate events drop with one warning line."""
+    async def test_full_destination_queue_drops_and_reports_once(self):
+        """Over the per-destination cap, events (final ones too) drop with one line."""
         stall = _Webhook(hang=True)
         with _webhook(stall) as port:
             manager = _manager(
-                max_pending_per_host=3, drop_report_delay=0.1, final_retries=0
+                max_pending_per_destination=3, drop_report_delay=0.1, final_retries=0
             )
             manager.notification_service.delivery_deadline = 0.5
             task_id = uuid4()
@@ -325,7 +327,7 @@ class TestBackgroundDelivery:
                 for i in range(10):
                     await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
                 await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
-                assert manager._dispatcher.pending() == 4  # 3 queued + the final
+                assert manager._dispatcher.pending() == 3
                 await asyncio.sleep(0.3)
 
             drop_lines = [
@@ -334,7 +336,10 @@ class TestBackgroundDelivery:
                 if "Dropped push notifications" in c.args[0]
             ]
             assert len(drop_lines) == 1
-            assert drop_lines[0].kwargs == {"host": "stall.test", "count": 7}
+            assert drop_lines[0].kwargs == {
+                "destination": f"stall.test:{port}",
+                "count": 8,
+            }
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
@@ -458,4 +463,191 @@ class TestWorkerIsNotHeldByWebhooks:
             # lifecycle event; queued delivery lets every task finish at once.
             assert elapsed < 3
             assert manager._dispatcher.pending() > 0
+            await manager.aclose(timeout=0.1)
+
+
+class TestRoundFiveLimits:
+    """Per-address slots, dead destinations, byte budget, purging, shutdown."""
+
+    @pytest.mark.asyncio
+    async def test_many_names_for_one_address_share_its_two_slots(self):
+        """Names that resolve to one IP:port can't take more than 2 slots together."""
+        stall, fast = _Webhook(hang=True), _Webhook()
+        with _webhook(stall) as stall_port, _webhook(fast) as fast_port:
+            manager = _manager(final_retries=0)
+            for i in range(20):
+                task_id = uuid4()
+                await _register(
+                    manager, task_id, f"http://alias{i}.test:{stall_port}/h"
+                )
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            await asyncio.sleep(0.2)
+            assert stall.max_in_flight == 2
+
+            victim = uuid4()
+            await _register(manager, victim, f"http://victim.test:{fast_port}/h")
+            started = time.monotonic()
+            await manager.notify_lifecycle(victim, uuid4(), "completed", True)
+            assert await _until(lambda: len(fast.events) == 1, timeout=2)
+            assert time.monotonic() - started < 1.0
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_dead_destination_is_cooled_down_and_its_events_dropped(self):
+        """After 3 attempts with no response, the rest drop at once, one warning."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager(final_retries=0, cooldown_after=3, drop_report_delay=0.1)
+            manager.notification_service.delivery_deadline = 0.3
+            with patch("bindu.utils.notifications.logger") as mock_logger:
+                for i in range(12):
+                    task_id = uuid4()
+                    await _register(manager, task_id, f"http://n{i}.test:{port}/h")
+                    await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+                started = time.monotonic()
+                assert await _until(lambda: manager._dispatcher.pending() == 0, 4)
+                elapsed = time.monotonic() - started
+                await asyncio.sleep(0.2)
+
+            cooled = [
+                c
+                for c in mock_logger.warning.call_args_list
+                if "not responding" in c.args[0]
+            ]
+            assert len(cooled) == 1
+            assert cooled[0].kwargs["address"] == f"127.0.0.1:{port}"
+            # 2 slots x 2 rounds of 0.3 s timeouts, then everything else drops.
+            assert elapsed < 1.5
+            assert stall.received <= 4
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_global_webhook_has_its_own_queue_capacity(self):
+        """A full destination or global queue doesn't stop the operator's events."""
+        stall, operator = _Webhook(hang=True), _Webhook()
+        with _webhook(stall) as stall_port, _webhook(operator) as operator_port:
+            manager = _manager(
+                global_url=f"http://inbox.test:{operator_port}/g",
+                max_pending_total=5,
+                final_retries=0,
+            )
+            for i in range(8):
+                task_id = uuid4()
+                await _register(manager, task_id, f"http://s{i}.test:{stall_port}/h")
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            # Tenant queue is full: a further tenant final is refused...
+            victim = uuid4()
+            await _register(manager, victim, f"http://late.test:{stall_port}/h")
+            await manager.notify_lifecycle(victim, uuid4(), "completed", True)
+            assert victim not in manager._dispatcher._queues
+            # ...but a global-webhook final is still queued and delivered.
+            await manager.notify_lifecycle(uuid4(), uuid4(), "completed", True)
+            assert await _until(lambda: len(operator.events) == 1, timeout=2)
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_byte_budget_refuses_large_events(self):
+        """Queued bodies are capped in bytes, not only in count."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager(max_pending_bytes=4000, final_retries=0)
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://stall.test:{port}/h")
+            artifact = {"artifact_id": str(uuid4()), "name": "big", "parts": []}
+            await manager.notify_artifact(
+                task_id, uuid4(), {**artifact, "x": "a" * 3000}
+            )
+            await manager.notify_artifact(
+                task_id, uuid4(), {**artifact, "x": "b" * 3000}
+            )
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert manager._dispatcher.pending() == 2  # big + small; second big refused
+            assert manager._dispatcher._pending_bytes <= 4000
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_removed_or_replaced_config_purges_queued_events(self):
+        """Deleting or replacing a webhook stops queued events going to the old URL."""
+        stall, other = _Webhook(hang=True), _Webhook()
+        with _webhook(stall) as stall_port, _webhook(other) as other_port:
+            manager = _manager(final_retries=0)
+            # Purging drops queued events; one already being sent runs to its
+            # deadline, so keep that short here.
+            manager.notification_service.delivery_deadline = 0.3
+            deleted, replaced, cleared = uuid4(), uuid4(), uuid4()
+            for task_id in (deleted, replaced, cleared):
+                await _register(manager, task_id, f"http://old.test:{stall_port}/h")
+                for i in range(4):
+                    await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
+            await asyncio.sleep(0.1)
+            assert manager._dispatcher.pending() == 12
+
+            await manager.remove_push_config(deleted)
+            await _register(manager, replaced, f"http://new.test:{other_port}/h")
+            await manager.forget_task(cleared)
+
+            # At most the one event per task already being sent remains.
+            assert manager._dispatcher.pending() <= 3
+            assert manager.get_push_config(cleared) is None
+            await manager.notify_lifecycle(replaced, uuid4(), "completed", True)
+            assert await _until(lambda: len(other.events) == 1, timeout=2)
+            assert other.events[0]["status"]["state"] == "completed"
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_flushes_finals_drops_intermediates_and_logs_once(self):
+        """aclose: intermediates dropped at once, finals flushed, one count line."""
+        fast = _Webhook(delay=0.05)
+        with _webhook(fast) as port:
+            manager = _manager()
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://hooks.test:{port}/h")
+            for i in range(5):
+                await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+
+            with patch("bindu.utils.notifications.logger") as mock_logger:
+                dropped = await manager.aclose(timeout=2)
+
+            states = [e["status"]["state"] for e in fast.events]
+            assert states[-1] == "completed"
+            assert dropped == 6 - len(states)
+            lines = [
+                c
+                for c in mock_logger.warning.call_args_list
+                if "dropped at shutdown" in c.args[0]
+            ]
+            assert [c.kwargs for c in lines] == [{"count": dropped}]
+
+    @pytest.mark.asyncio
+    async def test_task_manager_exit_closes_push_delivery(self):
+        """TaskManager.__aexit__ runs the push manager's bounded flush."""
+        from unittest.mock import AsyncMock
+
+        from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
+        from bindu.server.storage.memory_storage import InMemoryStorage
+        from bindu.server.task_manager import TaskManager
+
+        task_manager = TaskManager(
+            scheduler=InMemoryScheduler(), storage=InMemoryStorage(), manifest=None
+        )
+        with patch.object(
+            task_manager._push_manager, "aclose", AsyncMock(return_value=0)
+        ) as aclose:
+            async with task_manager:
+                pass
+        aclose.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    async def test_restart_after_close_delivers_again(self):
+        """initialize() after aclose() gives a working dispatcher."""
+        fast = _Webhook()
+        with _webhook(fast) as port:
+            manager = _manager()
+            await manager.aclose(timeout=0.1)
+            await manager.initialize()
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://hooks.test:{port}/h")
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert await _until(lambda: len(fast.events) == 1, timeout=2)
             await manager.aclose(timeout=0.1)

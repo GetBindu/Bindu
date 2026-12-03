@@ -145,6 +145,10 @@ class TestNotificationService:
             "64:ff9b::a9fe:a9fe",  # NAT64 well-known prefix -> 169.254.169.254
             "64:ff9b::6464:64c8",  # NAT64 -> 100.100.100.200
             "64:ff9b::a83f:8110",  # NAT64 -> 168.63.129.16
+            "64:ff9b:1::a9fe:a9fe",  # local-use NAT64 -> 169.254.169.254
+            "2002:a9fe:a9fe::",  # 6to4 -> 169.254.169.254
+            "2002:6464:64c8::1",  # 6to4 -> 100.100.100.200
+            "::169.254.169.254",  # IPv4-compatible -> 169.254.169.254
         ],
     )
     def test_validate_config_blocks_cloud_metadata(self, metadata_ip):
@@ -196,6 +200,9 @@ class TestNotificationService:
             ("::ffff:169.254.169.254", "169.254.169.254"),
             ("64:ff9b::a9fe:a9fe", "169.254.169.254"),
             ("64:ff9b::6464:64c8", "100.100.100.200"),
+            ("64:ff9b:1::a9fe:a9fe", "169.254.169.254"),
+            ("2002:a9fe:a9fe::", "169.254.169.254"),
+            ("::169.254.169.254", "169.254.169.254"),
         ],
     )
     def test_embedded_ipv4_is_unwrapped_explicitly(self, mapped, embedded):
@@ -401,6 +408,19 @@ class TestNotificationService:
             with pytest.raises(InvalidPushConfigError, match="lookup exceeded"):
                 await service.resolve_config(config)
         assert time.monotonic() - started < 0.8
+
+    @pytest.mark.parametrize(
+        "url",
+        ["http://[::1/x", "http://[zz]/x", "http://ex\uff03ample.com/x"],
+    )
+    def test_unparseable_url_is_an_invalid_config(self, url):
+        """urlparse ValueErrors become InvalidPushConfigError, before any lookup."""
+        service = NotificationService()
+        config = cast(PushNotificationConfig, {"id": uuid4(), "url": url})
+        with patch("socket.getaddrinfo") as mock_getaddrinfo:
+            with pytest.raises(InvalidPushConfigError):
+                service.validate_config(config)
+        mock_getaddrinfo.assert_not_called()
 
     def test_validate_config_hostname_resolution_fails(self):
         """Test validation handles hostname resolution failure."""
@@ -766,20 +786,14 @@ class TestResolverFairness:
 
     @pytest.mark.asyncio
     async def test_stuck_lookups_do_not_delay_unrelated_to_thread_work(self):
-        """20 hanging lookups leave asyncio.to_thread jobs and other domains alone.
+        """20 hanging lookups leave asyncio.to_thread jobs and other hosts alone.
 
         The loop's default executor is shrunk to 2 threads, so if webhook
         lookups used it, the unrelated job would wait for a stuck lookup.
         """
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
-        resolver = _Resolver(
-            max_active=8,
-            max_active_per_key=4,
-            max_abandoned_per_key=2,
-            max_threads=12,
-            slot_wait=0.1,
-        )
+        resolver = _Resolver(max_active=8, max_threads=12, slot_wait=0.1)
         service = NotificationService(resolve_timeout=0.2, resolver=resolver)
         release = threading.Event()
 
@@ -798,19 +812,12 @@ class TestResolverFairness:
                 await asyncio.to_thread(lambda: None)
                 assert time.monotonic() - started < 0.2
 
-                # One domain's share is 4 running lookups; the rest waited
-                # briefly and were refused instead of queueing forever.
+                # 8 global slots: 8 lookups started and timed out; the other
+                # 12 waited briefly and were refused instead of queueing.
                 timed_out = [r for r in results if isinstance(r, WebhookLookupError)]
                 busy = [r for r in results if isinstance(r, WebhookBusyError)]
-                assert (len(timed_out), len(busy)) == (4, 16)
-                assert resolver.stats() == {"threads": 4, "abandoned": 4}
-
-                # That domain is now refused at once...
-                started = time.monotonic()
-                with pytest.raises(WebhookBusyError):
-                    await service.resolve_config(self._config("x.slow.example"))
-                assert time.monotonic() - started < 0.05
-                # ...while every other destination still resolves.
+                assert (len(timed_out), len(busy)) == (8, 12)
+                assert resolver.stats() == {"threads": 8, "abandoned": 8}
                 assert (
                     await service.resolve_config(self._config("hooks.other.example"))
                     == "93.184.216.34"
@@ -841,7 +848,7 @@ class TestResolverFairness:
             await self._wait_threads_done(resolver)
 
     @pytest.mark.asyncio
-    async def test_concurrent_fast_lookups_for_one_domain_all_succeed(self):
+    async def test_concurrent_fast_lookups_for_one_host_all_succeed(self):
         """8 registrations with a 50 ms resolver wait for slots, none refused."""
         service = NotificationService(resolver=_Resolver())
 
@@ -852,17 +859,48 @@ class TestResolverFairness:
         with patch("socket.getaddrinfo", side_effect=slow_50ms):
             results = await asyncio.gather(
                 *(
-                    service.resolve_config(self._config(f"t{i}.hooks.example"))
-                    for i in range(8)
+                    service.resolve_config(self._config("hooks.example"))
+                    for _ in range(8)
                 ),
                 return_exceptions=True,
             )
         assert results == ["93.184.216.34"] * 8
 
     @pytest.mark.asyncio
+    async def test_hostname_share_counts_stuck_threads_before_starting(self):
+        """Two stuck lookups for one name refuse a third at once; siblings are fine.
+
+        Limits are keyed on the full hostname, so ``shop.co.uk`` isn't charged
+        for ``a.evil.co.uk``.
+        """
+        resolver = _Resolver(max_threads_per_key=2, slot_wait=0.05)
+        service = NotificationService(resolve_timeout=0.1, resolver=resolver)
+        release = threading.Event()
+        try:
+            with patch(
+                "socket.getaddrinfo", side_effect=self._blocking_resolver(release)
+            ) as mock_getaddrinfo:
+                for _ in range(2):
+                    with pytest.raises(WebhookLookupError):
+                        await service.resolve_config(self._config("tarpit.evil.co.uk"))
+                calls = mock_getaddrinfo.call_count
+                started = time.monotonic()
+                with pytest.raises(WebhookBusyError, match="not answered"):
+                    await service.resolve_config(self._config("tarpit.evil.co.uk"))
+                assert time.monotonic() - started < 0.05
+                assert mock_getaddrinfo.call_count == calls  # no third thread
+                assert (
+                    await service.resolve_config(self._config("shop.co.uk"))
+                    == "93.184.216.34"
+                )
+        finally:
+            release.set()
+            await self._wait_threads_done(resolver)
+
+    @pytest.mark.asyncio
     async def test_caller_share_is_bounded(self):
         """A caller whose lookups hang is refused; other callers are not."""
-        resolver = _Resolver(max_abandoned_per_key=2, slot_wait=0.05)
+        resolver = _Resolver(max_threads_per_key=2, slot_wait=0.05)
         service = NotificationService(resolve_timeout=0.1, resolver=resolver)
         release = threading.Event()
         try:
@@ -874,12 +912,12 @@ class TestResolverFairness:
                         await service.resolve_config(
                             self._config(f"tarpit.zone{i}.example"), caller="did:a"
                         )
-                # Different domain, same caller: refused at once.
+                # Different host, same caller: refused at once.
                 with pytest.raises(WebhookBusyError):
                     await service.resolve_config(
                         self._config("hooks.fresh.example"), caller="did:a"
                     )
-                # Another caller, same domain: fine.
+                # Another caller, same host: fine.
                 assert (
                     await service.resolve_config(
                         self._config("hooks.fresh.example"), caller="did:b"
@@ -891,9 +929,10 @@ class TestResolverFairness:
             await self._wait_threads_done(resolver)
 
     @pytest.mark.asyncio
-    async def test_global_thread_cap_refuses_fast_and_ip_literals_still_work(self):
-        """At the thread cap, names are refused at once; IP literals skip lookups."""
-        resolver = _Resolver(max_abandoned_per_key=1, max_threads=2, slot_wait=0.05)
+    async def test_global_thread_cap_spares_ip_literals_and_the_global_webhook(self):
+        """At the thread cap, names are refused at once; IP literals and the
+        reserved resolver (used for the operator's global webhook) still work."""
+        resolver = _Resolver(max_threads=2, slot_wait=0.05)
         service = NotificationService(resolve_timeout=0.1, resolver=resolver)
         release = threading.Event()
         try:
@@ -911,6 +950,12 @@ class TestResolverFairness:
                     await service.resolve_config(self._config("hooks.c.example"))
                 assert time.monotonic() - started < 0.05
 
+                assert (
+                    await service.resolve_config(
+                        self._config("inbox.example"), reserved=True
+                    )
+                    == "93.184.216.34"
+                )
                 calls_before = mock_getaddrinfo.call_count
                 assert (
                     await service.resolve_config(self._config("10.0.0.5:8080"))
