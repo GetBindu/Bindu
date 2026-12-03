@@ -92,11 +92,15 @@ If your SDK forwards the developer's whole config (the Kotlin SDK does), the dev
 
 **Other checks.** `author` must be a single line of at most 256 characters (it becomes part of the DID). `execution_cost` fields (`amount`, `token`, `network`, `pay_to_address`) must be single lines of at most 128 characters. Any other unknown key is dropped and its name logged (at most 20 names, each cut to 64 characters). A `config_json` that is not a JSON object, or nests deeper than 32 levels, is refused with `INVALID_ARGUMENT`.
 
+**Paid agents.** For `execution_cost`, the error tells a config mistake (`execution_cost is invalid: ...`, for example a non-numeric amount, an unknown network or a missing `pay_to_address`) apart from a facilitator the core cannot reach (`x402 payment setup failed while contacting the payment facilitator at ...`).
+
 **RegisterAgent answers when the agent is serving.** The core waits (up to 30 seconds) until the agent's HTTP server has bound its port and finished starting. If it fails to start (port taken, an application startup error, timeout), the registration fails with a short message, no registry entry is kept, and a key folder created by this registration is removed.
 
 **Busy core.** At most half of the core's gRPC workers run registrations at once; the rest of the pool except one worker may wait up to 2 seconds for a slot (with the default 10 workers: 5 run, 4 wait). Anything beyond gets `RESOURCE_EXHAUSTED`: retry with backoff (the TypeScript SDK keeps retrying for about 30 seconds: 0.5 s doubling, at most 5 s between tries, with jitter).
 
-**Heartbeat** — call every 30 seconds to signal liveness.
+**Callback address.** Send it as plain `host:port` (an IPv6 host in brackets), for example `127.0.0.1:50052`. The core trims surrounding white space and accepts an optional `dns:` scheme; anything with `%`, inner white space, control characters or another scheme gets `INVALID_ARGUMENT`.
+
+**Heartbeat** — call every 30 seconds to signal liveness. Send the callback address you registered with as gRPC metadata `bindu-callback-address`, on Heartbeat and on UnregisterAgent. If the same agent was registered again from another process (another callback), the core answers your Heartbeat with `FAILED_PRECONDITION` and does not count it, and refuses your UnregisterAgent (`success=false` with the reason), so your shutdown cannot take the new process down. Handle the answers like this: `acknowledged=false` means the core forgot the agent (it restarted, say), so register again once and exit non-zero if that fails; `FAILED_PRECONDITION` means you were replaced, so stop without unregistering. Requests without the metadata behave as before.
 
 ```
 Input: HeartbeatRequest { agent_id, timestamp }
@@ -110,7 +114,7 @@ Input: UnregisterAgentRequest { agent_id }
 
 Why it matters: while an entry is live, the core refuses the same name from a different author. If your agent restarts under the same author, the core accepts the new registration right away, even from a new callback port, so unregistering is not needed for that. It frees the name promptly for everything else and stops the core from routing tasks to a handler that is gone.
 
-**Restarting on a shared core.** When your SDK spawns its own core (the default), the core stops with your process and a restart starts clean. When several agents share one long-running core (`bindu serve --grpc` started by hand), the core keeps a handle to each agent's HTTP server. `UnregisterAgent` stops it, and a new registration of the same agent (same author and name, for example after a restart on a new callback port) stops the previous one before starting its own, so the restarted agent serves on the same port and reaches the new callback. If the new server fails to start, the agent ends up unregistered (not half-registered), and keys that already existed are kept.
+**Restarting on a shared core.** When your SDK spawns its own core (the default), the core stops with your process and a restart starts clean. When several agents share one long-running core (`bindu serve --grpc` started by hand), the core keeps a handle to each agent's HTTP server. `UnregisterAgent` stops it, and a new registration of the same agent (same author and name, for example after a restart on a new callback port) stops the previous one, but only after the new config has passed every check, right before the new server starts. So a bad new config never stops the running agent. If the new server then fails to start, the agent ends up unregistered (not half-registered), and keys that already existed are kept. Tasks in flight on the old server are lost.
 
 ### Authenticate every call with a bearer token
 

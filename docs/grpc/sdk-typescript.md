@@ -52,6 +52,12 @@ When you press `Ctrl+C`, the SDK kills the Python core and exits.
 
 **Running the core yourself?** If you start `bindu serve --grpc` separately with `GRPC__TOKEN` set, set the same `GRPC__TOKEN` in your agent's environment; the SDK uses it instead of generating one. Agent names may contain spaces and Unicode, but not `/`, `\`, NUL, or be `.`/`..`, and must be at most 128 characters.
 
+## Running Several Agents on One Machine
+
+**Two agents on one machine.** When `bindufy()` starts a core, it also writes that launch's token to `~/.bindu/core-<port>.token`. Only you can read it (mode 0600, in a 0700 folder; the SDK never follows a symlink there and never logs the token), and it is removed when that agent exits. A second agent of yours with the default settings finds the core already on the port, reads the token from that file and registers with the same core, as on earlier releases. The first agent owns that core: when it stops, the core stops with it, and the second agent loses its core (its heartbeats fail and it says so once). Restart the second agent then, and it starts its own core. If there is no file (another user started the core, or it was started by hand), `bindufy()` stops with a message giving the two options: set the same `GRPC__TOKEN` for both agents (and the core), or give this agent another `coreAddress`.
+
+**Starting the same agent twice.** A new process of the same agent (same author and name) takes over from the old one. The old process notices at its next heartbeat (within 30 seconds) and stops without unregistering. If you stop it before that, its unregister is refused, so it never takes the new one down. If the core forgets the agent (for example, it restarted), the SDK registers again once, and exits with code 1 if that fails.
+
 ## Handler Patterns
 
 ### Simple response

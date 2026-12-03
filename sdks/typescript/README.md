@@ -73,9 +73,13 @@ When you call `bindufy(config, handler)`, the SDK:
 
 The core's registration port (`:3774`) can register, re-register and remove agents, so it only answers callers that know its token. You don't have to do anything about this: on every launch the SDK generates a 256-bit random token, gives it to the core it spawns through the `GRPC__TOKEN` environment variable (never on the command line, where `ps` would show it), and sends it as `authorization: Bearer <token>` on every call.
 
-You only touch it in two cases:
-
 The SDK always talks to a local core on `127.0.0.1`: if you set `coreAddress: "localhost:3774"` (or `localhost.`, `dns:///localhost:3774`, ...), it dials `127.0.0.1:3774`, because `localhost` can resolve to `::1`, which may belong to a different process. If `coreAddress` points at another machine, the SDK starts no local core and needs `GRPC__TOKEN` set to that core's token; without it, `bindufy()` fails with a message saying so.
+
+**Two agents on one machine.** When `bindufy()` starts a core, it also writes that launch's token to `~/.bindu/core-<port>.token`. Only you can read it (mode 0600, in a 0700 folder; the SDK never follows a symlink there and never logs the token), and it is removed when that agent exits. A second agent of yours with the default settings finds the core already on the port, reads the token from that file and registers with the same core, as on earlier releases. The first agent owns that core: when it stops, the core stops with it, and the second agent loses its core (its heartbeats fail and it says so once). Restart the second agent then, and it starts its own core. If there is no file (another user started the core, or it was started by hand), `bindufy()` stops with a message giving the two options: set the same `GRPC__TOKEN` for both agents (and the core), or give this agent another `coreAddress`.
+
+**Starting the same agent twice.** A new process of the same agent (same author and name) takes over from the old one. The old process notices at its next heartbeat (within 30 seconds) and stops without unregistering. If you stop it before that, its unregister is refused, so it never takes the new one down. If the core forgets the agent (for example, it restarted), the SDK registers again once, and exits with code 1 if that fails.
+
+You only set `GRPC__TOKEN` yourself in two cases:
 
 - **You run the core yourself** (`bindu serve --grpc`), for example to share one core between agents. Start the core with `GRPC__TOKEN=<secret>` and run your agent with the same `GRPC__TOKEN`. The SDK sees the port is taken, starts no second core, and registers with yours. Without the right token you get `Registration failed: ... UNAUTHENTICATED`.
 - **The core is on another machine.** The core requires a token of at least 32 characters there (for example `openssl rand -base64 32`). The token travels unencrypted, so keep that link on a private network.

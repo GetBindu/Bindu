@@ -48,6 +48,14 @@ gRPC connections use `grpc.insecure_channel`. Traffic between the core and SDK i
 - You run the core and SDK on different machines. Set the same `GRPC__TOKEN` on both sides and bind `GRPC__HOST` to a private interface. The token still crosses the wire in plaintext, so keep that link on a private network or a VPN until TLS/mTLS lands.
 - You stop an agent and someone else registers its name. Once the old entry is gone (unregistered, or no heartbeat for 90 seconds), the name is free, and the new registration uses the same key folder, so it gets the same DID. Per-agent ownership needs a protocol change and is not implemented yet.
 
+**Measured, and staying as they are for now:**
+
+- When an agent is replaced (registered again) or unregistered, tasks still running on its previous HTTP server are lost, and a stream that is still open can delay the replacement by about 10 seconds while that server shuts down.
+- An agent that has sent no heartbeat for 90 seconds can be replaced by a different author, even if it is still answering requests.
+- Under a flood of valid re-registrations of one name by a token holder, other registrations can fail even with the TypeScript SDK's 30-second retry.
+
+Refused registrations, heartbeats for unknown or replaced agents, and unauthenticated calls are logged at most once per kind every 10 seconds, with a count of the ones in between, so a flood does not fill the disk with log lines.
+
 ## No Automatic Reconnection
 
 If the SDK process crashes mid-execution, the `GrpcAgentClient` doesn't retry. The task fails, and the agent must be re-registered.
