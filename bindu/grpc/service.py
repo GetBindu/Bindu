@@ -20,12 +20,14 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID
 
 import grpc
 
+from bindu.common.models import AgentManifest
 from bindu.extensions.did.did_agent_extension import SDK_AGENTS_ROOT, is_within
 from bindu.grpc.client import GrpcAgentClient
 from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
@@ -50,13 +52,9 @@ MAX_AGENT_NAME_BYTES = 255
 #: NUL, ...) and the line/paragraph separators U+2028/U+2029.
 _FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 
-#: Top-level config keys an SDK may send in RegisterAgent. On this path the
-#: config comes from whoever called the port, so everything that would point
-#: the core's own settings, secrets or files somewhere (vault, auth, storage,
-#: scheduler, sentry, oltp_* telemetry, global_webhook_*, negotiation,
-#: private_skills, key_password, recreate_keys, ...) is dropped before
-#: _bindufy_core sees it. Python bindufy() is not affected. Skills arrive in
-#: the request's own ``skills`` field, not in the config.
+#: Top-level config keys an SDK may send in RegisterAgent. Python bindufy()
+#: is not affected by any of the checks below. Skills arrive in the request's
+#: own ``skills`` field, not in the config.
 SDK_CONFIG_KEYS = frozenset(
     {
         "author",
@@ -81,21 +79,110 @@ SDK_CONFIG_KEYS = frozenset(
     }
 )
 
+#: Keys that configure the core process itself (where keys are stored and
+#: backed up, how callers authenticate, storage, telemetry export, outbound
+#: webhooks, ...). On a gRPC registration they come from whoever called the
+#: port, and silently ignoring them would leave an agent without the auth,
+#: key encryption or storage its developer asked for, so the registration is
+#: refused instead. Any ``oltp_*`` key counts as well.
+CORE_LEVEL_CONFIG_KEYS = frozenset(
+    {
+        "vault",
+        "auth",
+        "storage",
+        "scheduler",
+        "sentry",
+        "tunnel",
+        "global_webhook_url",
+        "global_webhook_token",
+        "negotiation",
+        "private_skills",
+        "allowed_dids",
+        "key_password",
+        "recreate_keys",
+    }
+)
+
 #: Keys allowed inside ``deployment`` (where the agent's own HTTP server
 #: listens and which browser origins it allows).
 SDK_DEPLOYMENT_KEYS = frozenset({"url", "expose", "protocol_version", "cors_origins"})
 
+#: ``extra_metadata`` keys are also set as attributes on the AgentManifest
+#: (see create_manifest), so a key that names anything the manifest already
+#: has (``id``, ``run``, ``global_webhook_url``, ``did_extension``, ...)
+#: would overwrite what the core set. Those, and private names, are refused.
+_RESERVED_METADATA_KEYS = frozenset(dir(AgentManifest)) | frozenset(
+    f.name for f in dataclass_fields(AgentManifest)
+)
+MAX_METADATA_KEY_LENGTH = 64
+
+#: Deepest JSON nesting accepted in ``config_json``.
+MAX_CONFIG_DEPTH = 32
+
+#: At most this many config key names are echoed in logs and errors, each
+#: cut to MAX_LOGGED_KEY_LENGTH characters.
+MAX_LOGGED_KEYS = 20
+MAX_LOGGED_KEY_LENGTH = 64
+
+
+class InvalidSdkConfigError(ValueError):
+    """The registration config cannot be accepted over gRPC."""
+
+
+def _key_list(keys: list[str]) -> str:
+    """Render key names for a log line or error, bounded in size."""
+    shown = [
+        k if len(k) <= MAX_LOGGED_KEY_LENGTH else k[:MAX_LOGGED_KEY_LENGTH] + "..."
+        for k in keys[:MAX_LOGGED_KEYS]
+    ]
+    more = len(keys) - len(shown)
+    return ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
+
+
+def _json_depth(value: Any) -> int:
+    """Nesting depth of a parsed JSON value (iterative, no recursion)."""
+    depth = 0
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, dict):
+            depth = max(depth, level)
+            stack.extend((v, level + 1) for v in item.values())
+        elif isinstance(item, list):
+            depth = max(depth, level)
+            stack.extend((v, level + 1) for v in item)
+    return depth
+
+
+def _is_core_level_key(key: str) -> bool:
+    return key in CORE_LEVEL_CONFIG_KEYS or key.startswith("oltp_")
+
 
 def filter_sdk_config(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Keep only the config keys an SDK may set; report what was dropped.
+    """Validate a registration config and keep only SDK-level keys.
 
     Args:
         config: The parsed ``config_json`` of a RegisterAgent request.
 
     Returns:
-        A new config with only allowed keys, and the sorted dropped key names
-        (``deployment.<key>`` for nested ones). Values are never reported.
+        A new config with only allowed keys, and the sorted names of unknown
+        keys that were dropped (``deployment.<key>`` for nested ones).
+        Values are never reported.
+
+    Raises:
+        InvalidSdkConfigError: The config sets core-level keys (see
+            ``CORE_LEVEL_CONFIG_KEYS``), or ``extra_metadata`` is not an
+            object or has a key that names a manifest attribute.
     """
+    core_level = sorted(k for k in config if _is_core_level_key(k))
+    if core_level:
+        raise InvalidSdkConfigError(
+            f"Config keys {_key_list(core_level)} configure the Bindu core itself "
+            "and cannot be set through RegisterAgent. Set them on the core through "
+            "its environment (for example STORAGE_TYPE, AUTH__ENABLED, "
+            "VAULT__ENABLED) and remove them from the agent config."
+        )
+
     kept = {k: v for k, v in config.items() if k in SDK_CONFIG_KEYS}
     dropped = [k for k in config if k not in SDK_CONFIG_KEYS]
     deployment = kept.get("deployment")
@@ -106,6 +193,24 @@ def filter_sdk_config(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]
         dropped += [
             f"deployment.{k}" for k in deployment if k not in SDK_DEPLOYMENT_KEYS
         ]
+
+    metadata = kept.get("extra_metadata")
+    if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise InvalidSdkConfigError("extra_metadata must be a JSON object")
+        reserved = sorted(
+            k
+            for k in metadata
+            if k in _RESERVED_METADATA_KEYS
+            or k.startswith("_")
+            or len(k) > MAX_METADATA_KEY_LENGTH
+        )
+        if reserved:
+            raise InvalidSdkConfigError(
+                f"extra_metadata keys {_key_list(reserved)} are not allowed: they "
+                "name agent manifest fields, start with '_', or are longer than "
+                f"{MAX_METADATA_KEY_LENGTH} characters"
+            )
     return kept, sorted(str(k) for k in dropped)
 
 
@@ -278,8 +383,16 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         registry: Thread-safe agent registry for tracking registered agents.
     """
 
-    def __init__(self, registry: AgentRegistry) -> None:  # noqa: D107
+    def __init__(
+        self, registry: AgentRegistry, max_concurrent_registrations: int = 2
+    ) -> None:
+        """Serve ``registry``; allow this many registrations at once."""
         self.registry = registry
+        # Non-blocking: a registration over the limit fails fast with
+        # RESOURCE_EXHAUSTED instead of parking a worker thread.
+        self._registration_slots = threading.BoundedSemaphore(
+            max(1, max_concurrent_registrations)
+        )
         # Per name / agent_id: registrations of different agents never wait
         # for each other, and slow ones cannot tie up every worker thread.
         self._register_locks = _KeyedLocks()
@@ -292,8 +405,12 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         """Register a remote agent and start its A2A HTTP server.
 
         This method:
-        1. Parses the config JSON from the SDK and drops every key outside
-           ``SDK_CONFIG_KEYS`` (logged by name at warning level)
+        0. Fails fast with RESOURCE_EXHAUSTED when too many registrations
+           are already in progress
+        1. Parses the config JSON from the SDK (INVALID_ARGUMENT if it is
+           not an object or nests deeper than ``MAX_CONFIG_DEPTH``), refuses
+           core-level keys and manifest-shadowing ``extra_metadata`` keys
+           (INVALID_ARGUMENT), and drops other unknown keys with a warning
         2. Validates the agent name as one folder under ``.bindu/agents``
            (INVALID_ARGUMENT otherwise, before any directory is created)
         3. Refuses a name or agent_id held by a live agent with a different
@@ -313,14 +430,33 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         Returns:
             RegisterAgentResponse with agent_id, DID, and A2A URL.
         """
+        # Registrations get a bounded share of the worker pool, so heartbeats
+        # and unregistrations always find a free thread.
+        if not self._registration_slots.acquire(blocking=False):
+            return self._reject(
+                context,
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "Too many registrations in progress on this core; retry shortly",
+            )
+        try:
+            return self._register(request, context)
+        finally:
+            self._registration_slots.release()
+
+    def _register(
+        self,
+        request: agent_handler_pb2.RegisterAgentRequest,
+        context: grpc.ServicerContext,
+    ) -> agent_handler_pb2.RegisterAgentResponse:
         # 1. Parse config from JSON
         try:
             raw_config = json.loads(request.config_json)
-        except json.JSONDecodeError as e:
-            error_msg = f"Invalid config_json: {e}"
-            logger.error(error_msg)
-            return agent_handler_pb2.RegisterAgentResponse(
-                success=False, error=error_msg
+        except (ValueError, RecursionError) as e:
+            # RecursionError: nesting deep enough to exhaust the parser.
+            return self._reject(
+                context,
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Invalid config_json: {str(e)[:200]}",
             )
         if not isinstance(raw_config, dict):
             return self._reject(
@@ -328,12 +464,20 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Invalid config_json: expected a JSON object",
             )
+        if _json_depth(raw_config) > MAX_CONFIG_DEPTH:
+            return self._reject(
+                context,
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Invalid config_json: nested deeper than {MAX_CONFIG_DEPTH} levels",
+            )
 
-        config, dropped = filter_sdk_config(raw_config)
+        try:
+            config, dropped = filter_sdk_config(raw_config)
+        except InvalidSdkConfigError as e:
+            return self._reject(context, grpc.StatusCode.INVALID_ARGUMENT, str(e))
         if dropped:
             logger.warning(
-                "RegisterAgent ignored config keys an SDK may not set: "
-                + ", ".join(dropped)
+                "RegisterAgent ignored unknown config keys: " + _key_list(dropped)
             )
 
         agent_name = config.get("name")

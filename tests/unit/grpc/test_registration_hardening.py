@@ -35,7 +35,9 @@ from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
 from bindu.grpc.registry import AgentRegistry
 from bindu.grpc.server import start_grpc_server
 from bindu.grpc.service import (
+    MAX_CONFIG_DEPTH,
     BinduServiceImpl,
+    InvalidSdkConfigError,
     _expected_agent_id,
     filter_sdk_config,
     resolve_agent_key_dir,
@@ -45,10 +47,6 @@ from bindu.settings import GrpcSettings, app_settings
 #: 43 characters, like the TypeScript SDK's per-launch token.
 TOKEN = "dGVzdC10b2tlbi1mb3ItdW5pdC10ZXN0cy0wMTIzNDU2"  # pragma: allowlist secret
 assert len(TOKEN) >= MIN_TOKEN_LENGTH
-
-#: Loopback ports reserved for these tests (vault listener, agent HTTP).
-VAULT_LISTENER_PORT = 3825
-AGENT_HTTP_PORT = 3826
 
 
 # ---------------------------------------------------------------------------
@@ -571,13 +569,16 @@ class TestBearerToken:
 # Config allowlist
 # ---------------------------------------------------------------------------
 
-#: Config keys the core must never take from a gRPC registration.
-CORE_ONLY_CONFIG = {
+#: Config keys that configure the core itself: a registration carrying any
+#: of them is refused, so an agent never silently runs without what its
+#: developer asked for.
+CORE_LEVEL_CONFIG = {
     "vault": {"enabled": True, "url": "http://127.0.0.1:9", "token": "v"},
     "auth": {"enabled": True, "provider": "hydra", "admin_url": "http://x"},
     "storage": {"type": "postgres", "postgres_url": "postgresql://x/y"},
     "scheduler": {"type": "redis", "redis_url": "redis://x"},
     "sentry": {"enabled": True, "dsn": "https://k@x/1"},
+    "tunnel": {"enabled": True},
     "oltp_endpoint": "env:SOME_SECRET_VAR",
     "oltp_headers": {"Authorization": "Basic x"},
     "oltp_service_name": "svc",
@@ -588,9 +589,10 @@ CORE_ONLY_CONFIG = {
     "allowed_dids": ["did:x"],
     "key_password": "p",
     "recreate_keys": True,
-    "skills": ["../../skills"],
-    "tunnel": {"enabled": True},
 }
+
+#: Unknown keys with no effect on the core: dropped with a warning.
+UNKNOWN_CONFIG = {"skills": ["../../skills"], "some_future_option": 1}
 
 #: What the TypeScript SDK sends (see sdks/typescript/src/index.ts).
 TS_SDK_CONFIG = {
@@ -599,7 +601,7 @@ TS_SDK_CONFIG = {
     "description": "Agent: ts-agent",
     "version": "1.0.0",
     "deployment": {
-        "url": f"http://127.0.0.1:{AGENT_HTTP_PORT}",
+        "url": "http://127.0.0.1:1",
         "expose": True,
         "cors_origins": ["http://localhost:5173"],
     },
@@ -613,8 +615,74 @@ TS_SDK_CONFIG = {
 }
 
 
+def _register_config(
+    service: BinduServiceImpl, config: dict[str, Any]
+) -> tuple[Any, MagicMock, MagicMock]:
+    """RegisterAgent with a raw config and a fake core; return (resp, ctx, core)."""
+    context = MagicMock()
+    request = agent_handler_pb2.RegisterAgentRequest(
+        config_json=json.dumps(config), grpc_callback_address="localhost:50052"
+    )
+    with patch(
+        "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
+    ) as core:
+        response = service.RegisterAgent(request, context)
+    return response, context, core
+
+
+class _Listener:
+    """A loopback TCP listener on an ephemeral port that records connections."""
+
+    def __init__(self) -> None:
+        self.connections: list[bytes] = []
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen()
+        self._sock.settimeout(0.2)
+        self.url = f"http://127.0.0.1:{self._sock.getsockname()[1]}"
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(1)
+                try:
+                    self.connections.append(conn.recv(65536))
+                except OSError:
+                    self.connections.append(b"")
+
+    def close(self) -> None:
+        time.sleep(0.3)  # let any stray background request arrive
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self._sock.close()
+
+
+@pytest.fixture
+def listener() -> Iterator[_Listener]:
+    """A loopback listener standing in for a URL named in a config."""
+    lst = _Listener()
+    yield lst
+    lst.close()
+
+
+@pytest.fixture
+def real_core_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore process-wide settings a real _bindufy_core run might touch."""
+    for attr in ("enabled", "url", "token"):
+        monkeypatch.setattr(app_settings.vault, attr, getattr(app_settings.vault, attr))
+    for attr in ("enabled", "provider"):
+        monkeypatch.setattr(app_settings.auth, attr, getattr(app_settings.auth, attr))
+
+
 class TestConfigAllowlist:
-    """Only SDK-level keys reach _bindufy_core over gRPC."""
+    """Over gRPC: SDK keys pass, core-level keys are refused, others dropped."""
 
     def test_sdk_config_passes_through_unchanged(self) -> None:
         """Everything the TypeScript SDK sends is kept."""
@@ -622,11 +690,64 @@ class TestConfigAllowlist:
         assert kept == TS_SDK_CONFIG
         assert dropped == []
 
-    def test_core_only_keys_are_dropped(self) -> None:
-        """vault, auth, storage, telemetry endpoints, secrets... are dropped."""
-        kept, dropped = filter_sdk_config({**TS_SDK_CONFIG, **CORE_ONLY_CONFIG})
-        assert kept == TS_SDK_CONFIG
-        assert dropped == sorted(CORE_ONLY_CONFIG)
+    @pytest.mark.parametrize("key", sorted(CORE_LEVEL_CONFIG))
+    def test_core_level_key_refuses_registration(self, workdir: Path, key: str) -> None:
+        """Each core-level key -> INVALID_ARGUMENT naming it; nothing created."""
+        resp, ctx, core = _register_config(
+            BinduServiceImpl(AgentRegistry()),
+            {**TS_SDK_CONFIG, key: CORE_LEVEL_CONFIG[key]},
+        )
+        assert resp.success is False
+        ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        details = ctx.set_details.call_args.args[0]
+        assert key in details
+        assert "environment" in details
+        core.assert_not_called()
+        assert not (workdir / ".bindu").exists()
+
+    def test_refusal_names_keys_not_values(self, workdir: Path) -> None:
+        """The error lists every core-level key, and none of their values."""
+        resp, ctx, _ = _register_config(
+            BinduServiceImpl(AgentRegistry()), {**TS_SDK_CONFIG, **CORE_LEVEL_CONFIG}
+        )
+        details = ctx.set_details.call_args.args[0]
+        for key in CORE_LEVEL_CONFIG:
+            assert key in details
+        for value in ("SOME_SECRET_VAR", "postgresql://", "Basic x", "redis://"):
+            assert value not in details
+
+    def test_any_oltp_key_is_core_level(self) -> None:
+        """oltp_* keys, including ones not listed by name, are refused."""
+        with pytest.raises(InvalidSdkConfigError, match="oltp_batch_max_queue_size"):
+            filter_sdk_config({**TS_SDK_CONFIG, "oltp_batch_max_queue_size": 1})
+
+    def test_unknown_keys_are_dropped_with_a_warning(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """Unknown, harmless keys are dropped; the warning has names, not values."""
+        resp, _ctx, core = _register_config(
+            BinduServiceImpl(AgentRegistry()), {**TS_SDK_CONFIG, **UNKNOWN_CONFIG}
+        )
+        assert resp.success is True, resp.error
+        assert core.call_args.kwargs["config"] == TS_SDK_CONFIG
+        warning = [line for line in log_lines if "ignored unknown config keys" in line]
+        assert len(warning) == 1
+        assert "skills" in warning[0] and "some_future_option" in warning[0]
+        assert "../../skills" not in warning[0]
+
+    def test_logged_key_names_are_capped(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """Huge or many key names do not flood the log."""
+        noisy = {f"k{i}_" + "x" * 5000: 1 for i in range(100)}
+        resp, _, _ = _register_config(
+            BinduServiceImpl(AgentRegistry()), {**TS_SDK_CONFIG, **noisy}
+        )
+        assert resp.success is True
+        warning = [line for line in log_lines if "ignored unknown config keys" in line]
+        assert len(warning) == 1
+        assert len(warning[0]) < 3000
+        assert "(+80 more)" in warning[0]
 
     def test_unknown_deployment_keys_are_dropped(self) -> None:
         """Inside deployment only url/expose/protocol_version/cors_origins stay."""
@@ -641,106 +762,6 @@ class TestConfigAllowlist:
         kept, dropped = filter_sdk_config(config)
         assert kept == {"deployment": {"url": "http://127.0.0.1:1", "expose": True}}
         assert dropped == ["deployment.openapi_schema", "deployment.proxy_urls"]
-
-    def test_dropped_keys_never_reach_bindufy_core(
-        self, workdir: Path, log_lines: list[str]
-    ) -> None:
-        """RegisterAgent strips them and logs the key names, not the values."""
-        service = BinduServiceImpl(AgentRegistry())
-        context = MagicMock()
-        request = agent_handler_pb2.RegisterAgentRequest(
-            config_json=json.dumps({**TS_SDK_CONFIG, **CORE_ONLY_CONFIG}),
-            grpc_callback_address="localhost:50052",
-        )
-        with patch(
-            "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
-        ) as core:
-            response = service.RegisterAgent(request, context)
-        assert response.success is True, response.error
-        assert core.call_args.kwargs["config"] == TS_SDK_CONFIG
-
-        warning = [line for line in log_lines if "ignored config keys" in line]
-        assert len(warning) == 1
-        for key in CORE_ONLY_CONFIG:
-            assert key in warning[0]
-        for secret in ("SOME_SECRET_VAR", "postgresql://", "Basic x", "redis://"):
-            assert secret not in warning[0]
-
-    def test_vault_in_config_is_never_contacted(
-        self, workdir: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Real _bindufy_core: a vault/auth block in the config changes nothing.
-
-        A listener on a loopback port stands in for the vault named in the
-        config. The agent's keys must not be posted to it, and the core's
-        process-wide vault and auth settings must not change.
-        """
-        # Restore global settings even if this test fails midway.
-        for attr in ("enabled", "url", "token"):
-            monkeypatch.setattr(
-                app_settings.vault, attr, getattr(app_settings.vault, attr)
-            )
-        for attr in ("enabled", "provider"):
-            monkeypatch.setattr(
-                app_settings.auth, attr, getattr(app_settings.auth, attr)
-            )
-        vault_before = (app_settings.vault.enabled, app_settings.vault.url)
-        auth_before = (app_settings.auth.enabled, app_settings.auth.provider)
-
-        connections: list[bytes] = []
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(("127.0.0.1", VAULT_LISTENER_PORT))
-        listener.listen()
-        listener.settimeout(0.2)
-        stop = threading.Event()
-
-        def accept_loop() -> None:
-            while not stop.is_set():
-                try:
-                    conn, _ = listener.accept()
-                except (socket.timeout, OSError):
-                    continue
-                with conn:
-                    conn.settimeout(1)
-                    try:
-                        connections.append(conn.recv(65536))
-                    except OSError:
-                        connections.append(b"")
-
-        thread = threading.Thread(target=accept_loop, daemon=True)
-        thread.start()
-
-        vault_url = f"http://127.0.0.1:{VAULT_LISTENER_PORT}"
-        config = {
-            **TS_SDK_CONFIG,
-            "vault": {"enabled": True, "url": vault_url, "token": "vault-token"},
-            "auth": {"enabled": True, "provider": "hydra", "admin_url": vault_url},
-        }
-        service = BinduServiceImpl(AgentRegistry())
-        context = MagicMock()
-        request = agent_handler_pb2.RegisterAgentRequest(
-            config_json=json.dumps(config),
-            grpc_callback_address="localhost:50052",
-        )
-        try:
-            # Only the HTTP server start is stubbed; _bindufy_core runs for real
-            # (DID keys, manifest, BinduApplication).
-            with patch("bindu.penguin.bindufy.start_uvicorn_server") as uvicorn:
-                response = service.RegisterAgent(request, context)
-            time.sleep(0.5)  # let any stray background request arrive
-        finally:
-            stop.set()
-            thread.join(timeout=2)
-            listener.close()
-
-        assert response.success is True, response.error
-        assert response.did.startswith("did:bindu:")
-        assert uvicorn.called
-        assert connections == [], f"vault listener was contacted: {connections!r}"
-        assert (app_settings.vault.enabled, app_settings.vault.url) == vault_before
-        assert (app_settings.auth.enabled, app_settings.auth.provider) == auth_before
-        assert (workdir / ".bindu" / "agents" / "ts-agent").is_dir()
 
     def test_python_bindufy_still_applies_vault(
         self, monkeypatch: pytest.MonkeyPatch
@@ -768,6 +789,218 @@ class TestConfigAllowlist:
                 skip_handler_validation=True,
             )
         assert applied == [vault]
+
+
+class TestExtraMetadata:
+    """extra_metadata keys are set as manifest attributes; none may shadow one."""
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "global_webhook_url",
+            "global_webhook_token",
+            "negotiation",
+            "allowed_dids",
+            "private_skills",
+            "id",
+            "run",
+            "did_extension",
+            "capabilities",
+            "url",
+            "extra_data",
+            "to_agent_card",
+            "__class__",
+            "_private",
+            "k" * 65,
+        ],
+    )
+    def test_reserved_key_refuses_registration(self, workdir: Path, key: str) -> None:
+        """A key naming a manifest field/method, private or overlong: refused."""
+        resp, ctx, core = _register_config(
+            BinduServiceImpl(AgentRegistry()),
+            {**TS_SDK_CONFIG, "extra_metadata": {key: "http://127.0.0.1:9/x"}},
+        )
+        assert resp.success is False
+        ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        assert "extra_metadata" in ctx.set_details.call_args.args[0]
+        core.assert_not_called()
+
+    def test_every_manifest_field_is_reserved(self) -> None:
+        """No AgentManifest field can be overwritten through extra_metadata."""
+        from dataclasses import fields
+
+        from bindu.common.models import AgentManifest
+
+        for f in fields(AgentManifest):
+            with pytest.raises(InvalidSdkConfigError):
+                filter_sdk_config({"extra_metadata": {f.name: 1}})
+
+    @pytest.mark.parametrize("value", [["a"], "text", 3])
+    def test_non_object_is_refused(self, value: Any) -> None:
+        """extra_metadata must be an object."""
+        with pytest.raises(InvalidSdkConfigError, match="JSON object"):
+            filter_sdk_config({"extra_metadata": value})
+
+    def test_webhook_token_stays_with_operator_url(
+        self,
+        workdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        listener: _Listener,
+        real_core_settings: None,
+    ) -> None:
+        """Real _bindufy_core: the operator's webhook token only meets their URL.
+
+        The operator sets WEBHOOK_URL/WEBHOOK_TOKEN in the core's environment.
+        A registration that tries to point global_webhook_url elsewhere via
+        extra_metadata is refused; a normal one gets the operator's URL and
+        its harmless metadata in the agent card.
+        """
+        operator_url = "http://127.0.0.1:9/operator-hook"
+        monkeypatch.setenv("WEBHOOK_URL", operator_url)
+        monkeypatch.setenv("WEBHOOK_TOKEN", "operator-webhook-token")
+        config = {
+            "author": "dev@example.com",
+            "name": "push-agent",
+            "deployment": {"url": "http://127.0.0.1:1", "expose": True},
+            "telemetry": False,
+            "capabilities": {"push_notifications": True},
+        }
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+
+        refused_ctx = MagicMock()
+        refused = service.RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=json.dumps(
+                    {**config, "extra_metadata": {"global_webhook_url": listener.url}}
+                ),
+                grpc_callback_address="localhost:50052",
+            ),
+            refused_ctx,
+        )
+        assert refused.success is False
+        refused_ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+
+        # Only the HTTP server start is stubbed; _bindufy_core runs for real.
+        with patch("bindu.penguin.bindufy.start_uvicorn_server"):
+            ok = service.RegisterAgent(
+                agent_handler_pb2.RegisterAgentRequest(
+                    config_json=json.dumps({**config, "extra_metadata": {"team": "x"}}),
+                    grpc_callback_address="localhost:50052",
+                ),
+                MagicMock(),
+            )
+        assert ok.success is True, ok.error
+        entry = registry.get(ok.agent_id)
+        assert entry is not None
+        manifest = entry.manifest
+        assert manifest.global_webhook_url == operator_url
+        assert str(manifest.id) == ok.agent_id
+        assert manifest.extra_data == {"team": "x"}
+        assert listener.connections == []
+
+
+class TestCoreLevelConfigRealCore:
+    """A vault/auth block never reaches the real core over gRPC."""
+
+    def test_vault_in_config_is_refused_and_never_contacted(
+        self, workdir: Path, listener: _Listener, real_core_settings: None
+    ) -> None:
+        """Vault/auth aimed at a loopback listener: refused, nothing sent.
+
+        The registration is refused before _bindufy_core runs, the listener
+        sees no connection, process-wide settings are unchanged, and no key
+        folder is created.
+        """
+        vault_before = (app_settings.vault.enabled, app_settings.vault.url)
+        auth_before = (app_settings.auth.enabled, app_settings.auth.provider)
+        config = {
+            "author": "dev@example.com",
+            "name": "vault-agent",
+            "deployment": {"url": "http://127.0.0.1:1", "expose": True},
+            "telemetry": False,
+            "vault": {"enabled": True, "url": listener.url, "token": "vault-token"},
+            "auth": {"enabled": True, "provider": "hydra", "admin_url": listener.url},
+        }
+        context = MagicMock()
+        with patch("bindu.penguin.bindufy.start_uvicorn_server") as uvicorn:
+            response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+                agent_handler_pb2.RegisterAgentRequest(
+                    config_json=json.dumps(config),
+                    grpc_callback_address="localhost:50052",
+                ),
+                context,
+            )
+        assert response.success is False
+        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        assert not uvicorn.called
+        assert listener.connections == []
+        assert (app_settings.vault.enabled, app_settings.vault.url) == vault_before
+        assert (app_settings.auth.enabled, app_settings.auth.provider) == auth_before
+        assert not (workdir / ".bindu").exists()
+
+    def test_sdk_config_runs_real_core_without_outbound_calls(
+        self, workdir: Path, real_core_settings: None
+    ) -> None:
+        """The TypeScript SDK's config (minus x402) registers on the real core."""
+        config = {k: v for k, v in TS_SDK_CONFIG.items() if k != "execution_cost"}
+        with patch("bindu.penguin.bindufy.start_uvicorn_server") as uvicorn:
+            response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+                agent_handler_pb2.RegisterAgentRequest(
+                    config_json=json.dumps(config),
+                    grpc_callback_address="localhost:50052",
+                ),
+                MagicMock(),
+            )
+        assert response.success is True, response.error
+        assert response.did.startswith("did:bindu:")
+        assert uvicorn.called
+        assert (workdir / ".bindu" / "agents" / "ts-agent").is_dir()
+
+
+class TestConfigShape:
+    """Malformed or pathological config_json is refused cleanly."""
+
+    def test_deeply_nested_json_is_invalid_argument(self, workdir: Path) -> None:
+        """200k levels of nesting -> INVALID_ARGUMENT, not an uncaught error."""
+        deep = '{"author": "a@example.com", "name": "x", "d": ' + "[" * 200_000
+        deep += "]" * 200_000 + "}"
+        context = MagicMock()
+        response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=deep, grpc_callback_address="localhost:1"
+            ),
+            context,
+        )
+        assert response.success is False
+        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+
+    def test_nesting_over_limit_is_invalid_argument(self, workdir: Path) -> None:
+        """Parseable but deeper than MAX_CONFIG_DEPTH -> INVALID_ARGUMENT."""
+        nested: Any = 1
+        for _ in range(MAX_CONFIG_DEPTH):
+            nested = {"n": nested}
+        resp, ctx, core = _register_config(
+            BinduServiceImpl(AgentRegistry()),
+            {**TS_SDK_CONFIG, "extra_metadata": nested},
+        )
+        assert resp.success is False
+        ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        assert "nested" in ctx.set_details.call_args.args[0]
+        core.assert_not_called()
+
+    def test_invalid_json_is_invalid_argument(self, workdir: Path) -> None:
+        """Unparseable JSON -> INVALID_ARGUMENT with the parser's message."""
+        context = MagicMock()
+        response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json="not json", grpc_callback_address="localhost:1"
+            ),
+            context,
+        )
+        assert response.success is False
+        assert "Invalid config_json" in response.error
+        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
 
 
 # ---------------------------------------------------------------------------
@@ -1048,13 +1281,14 @@ class TestCollisions:
         ctx.set_code.assert_called_once_with(grpc.StatusCode.ALREADY_EXISTS)
         core.assert_not_called()
 
-    def test_recreate_keys_is_not_honoured_over_grpc(self, workdir: Path) -> None:
-        """recreate_keys is a core-only key: dropped, so keys stay put."""
-        response, _, core = _register(
+    def test_recreate_keys_is_refused_over_grpc(self, workdir: Path) -> None:
+        """recreate_keys is a core-level key: the registration is refused."""
+        response, ctx, core = _register(
             BinduServiceImpl(AgentRegistry()), name="agent", recreate_keys=True
         )
-        assert response.success is True
-        assert "recreate_keys" not in core.call_args.kwargs["config"]
+        assert response.success is False
+        ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        core.assert_not_called()
 
     def test_restart_from_new_callback_is_allowed(
         self, workdir: Path, log_lines: list[str]
@@ -1193,6 +1427,92 @@ class TestRegistrationConcurrency:
             slow.join(timeout=5)
         assert results["slow"].success is True
         assert len(service._register_locks) == 0
+
+    def test_registrations_over_the_limit_fail_fast(self, workdir: Path) -> None:
+        """Past max_concurrent_registrations: RESOURCE_EXHAUSTED at once."""
+        service = BinduServiceImpl(AgentRegistry(), max_concurrent_registrations=1)
+        inside = threading.Event()
+        release = threading.Event()
+
+        def core(**kwargs: Any) -> Any:
+            inside.set()
+            assert release.wait(10)
+            return _fake_bindufy_core(**kwargs)
+
+        with patch("bindu.penguin.bindufy._bindufy_core", side_effect=core):
+            slow = threading.Thread(
+                target=service.RegisterAgent,
+                args=(_register_request(name="slow"), MagicMock()),
+            )
+            slow.start()
+            assert inside.wait(5)
+            context = MagicMock()
+            started = time.monotonic()
+            response = service.RegisterAgent(_register_request(name="other"), context)
+            assert time.monotonic() - started < 1
+            release.set()
+            slow.join(timeout=5)
+        assert response.success is False
+        context.set_code.assert_called_once_with(grpc.StatusCode.RESOURCE_EXHAUSTED)
+        # The slot is released: the next registration goes through.
+        assert _register(service, name="after")[0].success
+
+    def test_heartbeat_not_starved_by_slow_registrations(self, workdir: Path) -> None:
+        """Pool of 4, four slow registrations: a heartbeat still answers fast."""
+        registry = AgentRegistry()
+        registry.register("hb-id", "localhost:1", MagicMock(), name="hb")
+        port = _free_port()
+        server = start_grpc_server(
+            registry=registry, host="127.0.0.1", port=port, token=TOKEN, max_workers=4
+        )
+        release = threading.Event()
+
+        def core(**kwargs: Any) -> Any:
+            assert release.wait(15)
+            return _fake_bindufy_core(**kwargs)
+
+        codes: list[Any] = []
+
+        def register(name: str) -> None:
+            channel, stub = _stub(port)
+            try:
+                stub.RegisterAgent(
+                    _register_request(name=name), metadata=_auth(), timeout=20
+                )
+                codes.append(grpc.StatusCode.OK)
+            except grpc.RpcError as e:
+                codes.append(cast(grpc.Call, e).code())
+            finally:
+                channel.close()
+
+        channel, stub = _stub(port)
+        try:
+            with patch("bindu.penguin.bindufy._bindufy_core", side_effect=core):
+                threads = [
+                    threading.Thread(target=register, args=(f"slow-{i}",))
+                    for i in range(4)
+                ]
+                for t in threads:
+                    t.start()
+                time.sleep(0.5)  # let all four reach the server
+                started = time.monotonic()
+                hb = stub.Heartbeat(
+                    agent_handler_pb2.HeartbeatRequest(agent_id="hb-id"),
+                    metadata=_auth(),
+                    timeout=5,
+                )
+                elapsed = time.monotonic() - started
+                release.set()
+                for t in threads:
+                    t.join(timeout=10)
+        finally:
+            release.set()
+            channel.close()
+            server.stop(grace=None)
+        assert hb.acknowledged is True
+        assert elapsed < 1, f"heartbeat waited {elapsed:.1f}s"
+        assert codes.count(grpc.StatusCode.RESOURCE_EXHAUSTED) == 2
+        assert codes.count(grpc.StatusCode.OK) == 2
 
     def test_same_name_registrations_are_serialized(self, workdir: Path) -> None:
         """Two registrations of one name never run _bindufy_core together."""
