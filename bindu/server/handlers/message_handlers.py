@@ -50,6 +50,8 @@ from bindu.server.storage.base import OwnershipError, ReferenceLimitError
 
 # JSON-RPC 2.0 "Invalid params" — https://www.jsonrpc.org/specification#error_object
 INVALID_PARAMS_CODE = -32602
+# Fixed text for a ValueError from storage.submit_task; never echo its message.
+STORAGE_REJECTED_MESSAGE = "Invalid params: the task cannot accept this message"
 # JSON-RPC 2.0 "Internal error", used when the webhook pool is full.
 WEBHOOK_BUSY_CODE = -32603
 
@@ -225,6 +227,21 @@ class MessageHandlers:
         await self.scheduler.run_task(scheduler_params)
         return task, context_id
 
+    def _rejected_by_storage(self, request_id: Any, exc: ValueError) -> Any:
+        """Log a storage ``ValueError`` briefly; return a fixed invalid-params error."""
+        logger.warning(
+            "Message rejected by storage",
+            error_type=type(exc).__name__,
+            error=repr(exc)[:200],
+        )
+        return self.error_response_creator(
+            SendMessageResponse,
+            request_id,
+            InvalidParamsError,
+            STORAGE_REJECTED_MESSAGE,
+            INVALID_PARAMS_CODE,
+        )
+
     @staticmethod
     def _to_jsonable(value: Any) -> Any:
         """Convert UUID-rich protocol objects into JSON-serializable values."""
@@ -304,6 +321,11 @@ class MessageHandlers:
                 INVALID_PUSH_CONFIG_MESSAGE,
                 INVALID_PARAMS_CODE,
             )
+        except ValueError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc)
         return SendMessageResponse(jsonrpc="2.0", id=request["id"], result=task)
 
     @trace_task_operation("stream_message")
@@ -366,6 +388,11 @@ class MessageHandlers:
                 INVALID_PUSH_CONFIG_MESSAGE,
                 INVALID_PARAMS_CODE,
             )
+        except ValueError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc)
 
         async def stream_generator():
             """Stream task status and artifact events from storage updates."""

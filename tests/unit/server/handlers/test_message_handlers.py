@@ -12,7 +12,11 @@ from uuid import UUID, uuid4
 from bindu.common.protocol.types import Task
 from bindu.server.errors import MalformedContextIdError
 from bindu.settings import app_settings
-from bindu.server.handlers.message_handlers import MessageHandlers
+from bindu.server.handlers.message_handlers import (
+    STORAGE_REJECTED_MESSAGE,
+    MessageHandlers,
+)
+from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.notifications.push_manager import PushNotificationManager
 from bindu.utils.notifications import (
     INVALID_PUSH_CONFIG_MESSAGE,
@@ -985,3 +989,95 @@ class TestPushConfigValidatedBeforeSubmit:
         assert response["error"]["message"] == WEBHOOK_BUSY_MESSAGE
         storage.submit_task.assert_not_called()
         scheduler.run_task.assert_not_called()
+
+
+def _error_response_creator(response_class, request_id, error_class, message, code):
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+class TestStorageValueErrorMapping:
+    """A ValueError from storage.submit_task becomes a fixed invalid-params error."""
+
+    @staticmethod
+    def _request(task_id, context_id, method="message/send"):
+        return {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": method,
+            "params": {
+                "message": {
+                    "message_id": str(uuid4()),
+                    "task_id": task_id,
+                    "context_id": str(context_id),
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "hi"}],
+                },
+                "configuration": {},
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_storage_value_error_text_never_reaches_client(self, method):
+        """Neither the storage message nor any of its text is echoed."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        storage.submit_task.side_effect = ValueError("x" * 500 + " SELECT secret")
+        context_id = uuid4()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+
+        with patch("bindu.server.handlers.message_handlers.logger") as mock_logger:
+            response = await getattr(handler, method)(
+                self._request(uuid4(), context_id)
+            )
+
+        # A plain JSON-RPC error, returned before any SSE stream starts.
+        assert isinstance(response, dict)
+        assert response["error"] == {
+            "code": -32602,
+            "message": STORAGE_REJECTED_MESSAGE,
+        }
+        body = json.dumps(response)
+        assert "SELECT" not in body and "secret" not in body and "xxxx" not in body
+        scheduler.run_task.assert_not_called()
+
+        mock_logger.warning.assert_called_once()
+        logged = mock_logger.warning.call_args.kwargs
+        assert logged["error_type"] == "ValueError"
+        assert len(logged["error"]) <= 200
+        mock_logger.opt.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_continuing_terminal_task_is_invalid_params(self, method):
+        """InMemoryStorage refuses to continue a completed task: -32602, not 500."""
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        context_id, task_id = uuid4(), uuid4()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+        first = await handler.send_message(self._request(task_id, context_id))
+        assert "result" in first
+        await storage.update_task(task_id, state="completed")
+
+        response = await getattr(handler, method)(self._request(task_id, context_id))
+
+        assert isinstance(response, dict)
+        assert response["error"] == {
+            "code": -32602,
+            "message": STORAGE_REJECTED_MESSAGE,
+        }
+        assert str(task_id) not in json.dumps(response)
+        assert scheduler.run_task.call_count == 1  # only the first send ran
