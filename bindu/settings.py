@@ -1211,10 +1211,30 @@ class GrpcSettings(BaseSettings):
         description="Enable gRPC server for language-agnostic SDK support",
     )
 
-    # gRPC server bind address
+    # gRPC server bind address. Loopback by default: the registration port
+    # lets a caller create agents and pick their DID key folder, so it must
+    # not be reachable from the network unless the operator opts in.
     host: str = Field(
-        default="0.0.0.0",
-        description="Host to bind the gRPC server to",
+        default="127.0.0.1",
+        description="Host to bind the gRPC server to (default: loopback only)",
+    )
+
+    # Shared bearer token for BinduService (RegisterAgent, Heartbeat,
+    # UnregisterAgent). When set, every call must carry
+    # ``authorization: Bearer <token>`` metadata. Optional on a loopback bind;
+    # required on any other bind unless ``allow_insecure`` is set.
+    # repr=False keeps the token out of any logged settings repr.
+    token: str | None = Field(
+        default=None,
+        repr=False,
+        description="Bearer token required on every BinduService call",
+    )
+
+    # Escape hatch: start on a non-loopback host without a token. The server
+    # logs a loud warning at startup. Only for networks you fully control.
+    allow_insecure: bool = Field(
+        default=False,
+        description="Allow a non-loopback bind without GRPC__TOKEN (unsafe)",
     )
 
     # gRPC server port (separate from HTTP port 3773)

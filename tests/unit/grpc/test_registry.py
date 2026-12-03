@@ -2,8 +2,13 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 
-from bindu.grpc.registry import AgentRegistry, RegisteredAgent
+from bindu.grpc.registry import (
+    AgentRegistry,
+    RegisteredAgent,
+    RegistrationConflictError,
+)
 
 
 class TestAgentRegistry:
@@ -100,16 +105,30 @@ class TestAgentRegistry:
         assert len(registry) == 0
 
     def test_register_replaces_existing(self):
-        """Test that re-registering overwrites the previous entry."""
+        """Re-registering the same agent (same callback and author) overwrites."""
         registry = AgentRegistry()
         m1 = self._make_mock_manifest("v1")
         m2 = self._make_mock_manifest("v2")
 
         registry.register("agent-1", "localhost:50052", m1)
-        registry.register("agent-1", "localhost:50053", m2)
+        registry.register("agent-1", "localhost:50052", m2)
 
         entry = registry.get("agent-1")
         assert entry is not None
-        assert entry.grpc_callback_address == "localhost:50053"
+        assert entry.grpc_callback_address == "localhost:50052"
         assert entry.manifest.name == "v2"
         assert len(registry) == 1
+
+    def test_register_live_agent_with_other_callback_is_refused(self):
+        """B-S6: a live agent_id cannot be taken over from another callback."""
+        registry = AgentRegistry()
+        registry.register("agent-1", "localhost:50052", self._make_mock_manifest())
+
+        with pytest.raises(RegistrationConflictError):
+            registry.register(
+                "agent-1", "localhost:50053", self._make_mock_manifest("evil")
+            )
+
+        entry = registry.get("agent-1")
+        assert entry is not None
+        assert entry.grpc_callback_address == "localhost:50052"

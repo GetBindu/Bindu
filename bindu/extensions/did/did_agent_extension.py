@@ -45,6 +45,44 @@ from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.did_extension")
 
+#: Where SDK (gRPC-registered) agents keep their key folders, relative to the
+#: core's working directory: ``.bindu/agents/<agent name>/.bindu/``.
+SDK_AGENTS_ROOT = Path(".bindu") / "agents"
+
+
+def is_within(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves (symlinks followed) inside ``root``."""
+    resolved_root = root.resolve()
+    resolved = path.resolve()
+    return resolved == resolved_root or resolved_root in resolved.parents
+
+
+def _is_lexically_under_sdk_root(path: Path) -> bool:
+    """Check ``path`` was built under SDK_AGENTS_ROOT (``..`` not collapsed)."""
+    root_parts = (Path.cwd() / SDK_AGENTS_ROOT).parts
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    return absolute.parts[: len(root_parts)] == root_parts
+
+
+def ensure_sdk_key_dir_contained(key_dir: Path) -> None:
+    """Refuse a key folder built under ``.bindu/agents`` that escapes it.
+
+    SDK agents get ``.bindu/agents/<name>``. A name such as ``../../x`` or a
+    symlink planted inside the agents folder would make the key writer read
+    or overwrite keys somewhere else, so the resolved path must stay inside
+    the resolved agents root. Paths not built under that root (Python
+    ``bindufy()`` agents pick their own folder) are left alone.
+
+    Raises:
+        ValueError: The key folder resolves outside ``.bindu/agents``.
+    """
+    if _is_lexically_under_sdk_root(key_dir) and not is_within(
+        key_dir, SDK_AGENTS_ROOT
+    ):
+        raise ValueError(
+            f"Refusing DID key folder outside {SDK_AGENTS_ROOT}: {key_dir}"
+        )
+
 
 class DIDAgentExtension:
     """DID extension for agent identity management.
@@ -201,8 +239,14 @@ class DIDAgentExtension:
         Raises:
             OSError: If unable to write key files
         """
+        # SDK agents must never read or write keys outside .bindu/agents.
+        # Checked before and after mkdir: the second check catches a symlink
+        # swapped in between.
+        ensure_sdk_key_dir_contained(self._key_dir)
+
         # Ensure directory exists for the key files
         self._key_dir.mkdir(parents=True, exist_ok=True)
+        ensure_sdk_key_dir_contained(self._key_dir)
 
         # Skip generation if keys exist and we're not recreating
         if (

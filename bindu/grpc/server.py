@@ -24,6 +24,7 @@ from concurrent import futures
 
 import grpc
 
+from bindu.grpc.auth import BearerTokenInterceptor, check_bind_policy
 from bindu.grpc.generated import agent_handler_pb2_grpc
 from bindu.grpc.registry import AgentRegistry
 from bindu.grpc.service import BinduServiceImpl
@@ -39,6 +40,8 @@ def start_grpc_server(
     port: int | None = None,
     max_workers: int | None = None,
     server_credentials: grpc.ServerCredentials | None = None,
+    token: str | None = None,
+    allow_insecure: bool | None = None,
 ) -> grpc.Server:
     """Start the Bindu gRPC server for SDK agent registration.
 
@@ -55,15 +58,36 @@ def start_grpc_server(
             the gRPC port is bound over TLS with mutual-auth verification.
             When None, the server falls back to ``add_insecure_port`` — used
             for SDK-on-the-same-host setups where the bus is over localhost.
+        token: Bearer token every call must present. Defaults to
+            app_settings.grpc.token (``GRPC__TOKEN``). When unset, calls are
+            not authenticated, which is only allowed on a loopback bind.
+        allow_insecure: Permit a non-loopback bind without a token. Defaults
+            to app_settings.grpc.allow_insecure (``GRPC__ALLOW_INSECURE``).
 
     Returns:
         The started grpc.Server instance. Call wait_for_termination() to block,
         or stop() to shut down.
+
+    Raises:
+        InsecureGrpcBindError: The bind is off loopback with no token, no mTLS
+            credentials and no ``allow_insecure`` opt-out.
     """
     registry = registry or AgentRegistry()
     host = host or app_settings.grpc.host
     port = port or app_settings.grpc.port
     max_workers = max_workers or app_settings.grpc.max_workers
+    token = token or app_settings.grpc.token or None
+    if allow_insecure is None:
+        allow_insecure = app_settings.grpc.allow_insecure
+
+    # Fail closed before opening any socket.
+    check_bind_policy(
+        host,
+        token,
+        allow_insecure,
+        has_server_credentials=server_credentials is not None,
+    )
+    interceptors = [BearerTokenInterceptor(token)] if token else []
 
     # Create gRPC server with thread pool
     server = grpc.server(
@@ -78,6 +102,7 @@ def start_grpc_server(
                 app_settings.grpc.max_message_length,
             ),
         ],
+        interceptors=interceptors,
     )
 
     # Register BinduService
@@ -98,7 +123,10 @@ def start_grpc_server(
 
     # Start serving
     server.start()
-    logger.info(f"gRPC server started on {scheme}://{bind_address}")
+    logger.info(
+        f"gRPC server started on {scheme}://{bind_address} "
+        f"(bearer token {'required' if token else 'not configured'})"
+    )
     logger.info(
         "Waiting for SDK agent registrations... "
         "(TypeScript, Kotlin, Rust agents can now connect)"
