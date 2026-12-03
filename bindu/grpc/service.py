@@ -15,10 +15,13 @@ ensuring DRY — there is exactly one place that handles agent setup.
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
+import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from uuid import UUID
 
 import grpc
@@ -26,7 +29,11 @@ import grpc
 from bindu.extensions.did.did_agent_extension import SDK_AGENTS_ROOT, is_within
 from bindu.grpc.client import GrpcAgentClient
 from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
-from bindu.grpc.registry import AgentRegistry, RegistrationConflictError
+from bindu.grpc.registry import (
+    AgentRegistry,
+    RegistrationConflictError,
+    name_key,
+)
 from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 
@@ -34,6 +41,115 @@ logger = get_logger("bindu.grpc.service")
 
 #: Longest agent name accepted over gRPC (characters).
 MAX_AGENT_NAME_LENGTH = 128
+
+#: Longest agent name in UTF-8 bytes. One path component may be at most 255
+#: bytes on common filesystems (ext4, APFS, NTFS), and 128 emoji are 512.
+MAX_AGENT_NAME_BYTES = 255
+
+#: Unicode categories refused in names: control characters (newline, tab,
+#: NUL, ...) and the line/paragraph separators U+2028/U+2029.
+_FORBIDDEN_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+
+#: Top-level config keys an SDK may send in RegisterAgent. On this path the
+#: config comes from whoever called the port, so everything that would point
+#: the core's own settings, secrets or files somewhere (vault, auth, storage,
+#: scheduler, sentry, oltp_* telemetry, global_webhook_*, negotiation,
+#: private_skills, key_password, recreate_keys, ...) is dropped before
+#: _bindufy_core sees it. Python bindufy() is not affected. Skills arrive in
+#: the request's own ``skills`` field, not in the config.
+SDK_CONFIG_KEYS = frozenset(
+    {
+        "author",
+        "name",
+        "id",
+        "description",
+        "version",
+        "kind",
+        "deployment",
+        "capabilities",
+        "execution_cost",
+        "extra_metadata",
+        "debug_mode",
+        "debug_level",
+        "telemetry",
+        "monitoring",
+        "num_history_sessions",
+        "enable_system_message",
+        "enable_context_based_history",
+        "documentation_url",
+        "agent_trust",
+    }
+)
+
+#: Keys allowed inside ``deployment`` (where the agent's own HTTP server
+#: listens and which browser origins it allows).
+SDK_DEPLOYMENT_KEYS = frozenset({"url", "expose", "protocol_version", "cors_origins"})
+
+
+def filter_sdk_config(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Keep only the config keys an SDK may set; report what was dropped.
+
+    Args:
+        config: The parsed ``config_json`` of a RegisterAgent request.
+
+    Returns:
+        A new config with only allowed keys, and the sorted dropped key names
+        (``deployment.<key>`` for nested ones). Values are never reported.
+    """
+    kept = {k: v for k, v in config.items() if k in SDK_CONFIG_KEYS}
+    dropped = [k for k in config if k not in SDK_CONFIG_KEYS]
+    deployment = kept.get("deployment")
+    if isinstance(deployment, dict):
+        kept["deployment"] = {
+            k: v for k, v in deployment.items() if k in SDK_DEPLOYMENT_KEYS
+        }
+        dropped += [
+            f"deployment.{k}" for k in deployment if k not in SDK_DEPLOYMENT_KEYS
+        ]
+    return kept, sorted(str(k) for k in dropped)
+
+
+class _KeyedLocks:
+    """One lock per key, created on demand and dropped once nobody uses it.
+
+    Registrations for different agents run in parallel; two registrations
+    that share a name or agent_id run one after the other.
+    """
+
+    class _Slot:
+        __slots__ = ("lock", "users")
+
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.users = 0
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._slots: dict[str, _KeyedLocks._Slot] = {}
+
+    @contextmanager
+    def hold(self, *keys: str) -> Iterator[None]:
+        """Hold the locks for all ``keys`` (taken in sorted order)."""
+        held: list[tuple[str, _KeyedLocks._Slot]] = []
+        try:
+            for key in sorted(set(keys)):
+                with self._guard:
+                    slot = self._slots.setdefault(key, _KeyedLocks._Slot())
+                    slot.users += 1
+                held.append((key, slot))
+                slot.lock.acquire()
+            yield
+        finally:
+            for key, slot in reversed(held):
+                slot.lock.release()
+                with self._guard:
+                    slot.users -= 1
+                    if slot.users == 0:
+                        self._slots.pop(key, None)
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._slots)
 
 
 class InvalidAgentNameError(ValueError):
@@ -54,10 +170,14 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
         ``.bindu/agents/<name>`` as a relative path (same form as before).
 
     Raises:
-        InvalidAgentNameError: Not a string, empty, longer than 128
-            characters, ``.``/``..``, contains ``/``, ``\`` or NUL, or
-            resolves outside ``.bindu/agents`` (for example via a symlink).
+        InvalidAgentNameError: Missing or not a string, empty, longer than
+            128 characters or 255 UTF-8 bytes, contains control characters
+            (including newlines), ``.``/``..``, contains ``/``, ``\`` or
+            NUL, or resolves outside ``.bindu/agents`` (for example via a
+            symlink).
     """
+    if agent_name is None:
+        raise InvalidAgentNameError("Agent config must include a 'name'")
     if not isinstance(agent_name, str):
         raise InvalidAgentNameError("Agent name must be a string")
     if not agent_name or not agent_name.strip():
@@ -65,6 +185,18 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
     if len(agent_name) > MAX_AGENT_NAME_LENGTH:
         raise InvalidAgentNameError(
             f"Agent name must be at most {MAX_AGENT_NAME_LENGTH} characters"
+        )
+    try:
+        name_bytes = len(agent_name.encode("utf-8"))
+    except UnicodeEncodeError as e:  # lone surrogates
+        raise InvalidAgentNameError("Agent name must be valid Unicode") from e
+    if name_bytes > MAX_AGENT_NAME_BYTES:
+        raise InvalidAgentNameError(
+            f"Agent name must be at most {MAX_AGENT_NAME_BYTES} bytes in UTF-8"
+        )
+    if any(unicodedata.category(ch) in _FORBIDDEN_NAME_CATEGORIES for ch in agent_name):
+        raise InvalidAgentNameError(
+            "Agent name must not contain control characters or line breaks"
         )
     if agent_name in (".", ".."):
         raise InvalidAgentNameError("Agent name must not be '.' or '..'")
@@ -75,7 +207,7 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
 
     key_dir = SDK_AGENTS_ROOT / agent_name
     # Catches what string checks cannot: a symlink inside .bindu/agents that
-    # points elsewhere, or a drive-qualified name on Windows ("C:evil").
+    # points elsewhere, or a drive-qualified name on Windows ("C:name").
     if key_dir.parent != SDK_AGENTS_ROOT or not is_within(key_dir, SDK_AGENTS_ROOT):
         raise InvalidAgentNameError("Agent name resolves outside the agents folder")
     return key_dir
@@ -135,13 +267,22 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
     This runs on the Bindu core's gRPC server (port 3774). SDKs connect to
     this service to register their agents, send heartbeats, and unregister.
 
+    Anyone who can call this service administers the core: a holder of
+    ``GRPC__TOKEN``, or, when no token is set, any user or process on the
+    machine that can reach the loopback port. The service does not tell one
+    agent's owner from another (author, name and agent_id are caller-chosen
+    and copyable). It only keeps two different authors from running agents
+    with the same name or id at the same time.
+
     Attributes:
         registry: Thread-safe agent registry for tracking registered agents.
     """
 
     def __init__(self, registry: AgentRegistry) -> None:  # noqa: D107
         self.registry = registry
-        self._register_lock = threading.Lock()
+        # Per name / agent_id: registrations of different agents never wait
+        # for each other, and slow ones cannot tie up every worker thread.
+        self._register_locks = _KeyedLocks()
 
     def RegisterAgent(
         self,
@@ -151,15 +292,19 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         """Register a remote agent and start its A2A HTTP server.
 
         This method:
-        1. Parses the config JSON from the SDK
+        1. Parses the config JSON from the SDK and drops every key outside
+           ``SDK_CONFIG_KEYS`` (logged by name at warning level)
         2. Validates the agent name as one folder under ``.bindu/agents``
            (INVALID_ARGUMENT otherwise, before any directory is created)
         3. Refuses a name or agent_id held by a live agent with a different
-           author or callback (ALREADY_EXISTS)
+           author (ALREADY_EXISTS); the same author may re-register, also
+           from a new callback address
         4. Creates a GrpcAgentClient for the SDK's callback address
         5. Calls _bindufy_core() to run the full setup (DID, auth, x402, etc.)
            and starts uvicorn in a background thread
         6. Returns agent identity and URL
+
+        A key folder created by a registration that then fails is removed.
 
         Args:
             request: RegisterAgentRequest with config_json, skills, and callback.
@@ -170,21 +315,28 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         """
         # 1. Parse config from JSON
         try:
-            config = json.loads(request.config_json)
+            raw_config = json.loads(request.config_json)
         except json.JSONDecodeError as e:
             error_msg = f"Invalid config_json: {e}"
             logger.error(error_msg)
             return agent_handler_pb2.RegisterAgentResponse(
                 success=False, error=error_msg
             )
-        if not isinstance(config, dict):
+        if not isinstance(raw_config, dict):
             return self._reject(
                 context,
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "Invalid config_json: expected a JSON object",
             )
 
-        agent_name = config.get("name", "unknown")
+        config, dropped = filter_sdk_config(raw_config)
+        if dropped:
+            logger.warning(
+                "RegisterAgent ignored config keys an SDK may not set: "
+                + ", ".join(dropped)
+            )
+
+        agent_name = config.get("name")
         author = config.get("author")
         callback = request.grpc_callback_address
         logger.info(
@@ -201,10 +353,12 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 context, grpc.StatusCode.INVALID_ARGUMENT, f"Invalid agent config: {e}"
             )
 
-        # Registrations are serialized so the ownership check and the key
-        # write cannot interleave with a competing registration.
-        with self._register_lock:
-            # 3. Refuse to hand a live agent's id or key folder to someone else.
+        # Serialize registrations that share a name (key folder) or agent_id,
+        # so the collision check and the key write cannot interleave.
+        with self._register_locks.hold(
+            f"name:{name_key(str(agent_name))}", f"id:{agent_id}"
+        ):
+            # 3. Refuse a name or id a live agent of another author holds.
             try:
                 self.registry.check_available(
                     agent_id, callback, name=agent_name, author=author
@@ -212,6 +366,7 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except RegistrationConflictError as e:
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
 
+            created_key_dir = not key_dir.exists()
             try:
                 # 4. Convert proto skills to inline dicts
                 skills = _proto_skills_to_dicts(list(request.skills))
@@ -264,8 +419,10 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 )
 
             except RegistrationConflictError as e:
+                self._remove_new_key_dir(key_dir, created_key_dir)
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
             except Exception as e:
+                self._remove_new_key_dir(key_dir, created_key_dir)
                 error_msg = f"Registration failed: {e}"
                 # opt(exception=True), not exc_info=True: loguru would run
                 # str.format on a message that may echo caller-supplied braces.
@@ -273,6 +430,20 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 return agent_handler_pb2.RegisterAgentResponse(
                     success=False, error=error_msg
                 )
+
+    @staticmethod
+    def _remove_new_key_dir(key_dir: Path, created: bool) -> None:
+        """Remove a key folder this failed registration created.
+
+        Only a folder that did not exist before the call is removed, so an
+        existing agent's keys are never touched. The caller holds the lock
+        for this name, so no other registration is writing into it.
+        """
+        if not created or not key_dir.exists():
+            return
+        if key_dir.is_symlink() or not is_within(key_dir, SDK_AGENTS_ROOT):
+            return
+        shutil.rmtree(key_dir, ignore_errors=True)
 
     @staticmethod
     def _reject(
@@ -314,6 +485,11 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         context: grpc.ServicerContext,
     ) -> agent_handler_pb2.UnregisterAgentResponse:
         """Unregister an agent and clean up resources.
+
+        There is no per-agent ownership check: like every RPC on this port,
+        unregistering is an administrator action (see the class docstring).
+        SDKs call it on shutdown so a restart is not held up by their old
+        entry.
 
         Args:
             request: UnregisterAgentRequest with agent_id.
