@@ -11,6 +11,7 @@
 
 import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
+import { CORE_TOKEN_ENV } from "./auth";
 
 /** Check if a port is open (gRPC server is ready). */
 function waitForPort(
@@ -79,6 +80,62 @@ function hasUv(): boolean {
   }
 }
 
+/** How to spawn the core: command, argv and environment. */
+export interface CoreSpawnSpec {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build the command line and environment for the core child process.
+ *
+ * The token travels in the child's environment (GRPC__TOKEN), never in
+ * argv: argv is world-readable through `ps` on most systems, the
+ * environment of another user's process is not.
+ *
+ * GRPC__HOST defaults to 127.0.0.1 here as well, so a new SDK that spawns
+ * an older core (whose own default was 0.0.0.0) still keeps port 3774 off
+ * the network. An explicit GRPC__HOST from your environment wins.
+ *
+ * @param grpcPort - Port for the core's gRPC server.
+ * @param token - Bearer token the core will require on every call.
+ * @param baseEnv - Environment to inherit (default: process.env).
+ * @param binduPath - Path of a `bindu` executable, if one is installed.
+ * @param uvAvailable - Whether `uv` is on PATH.
+ */
+export function buildCoreSpawnSpec(
+  grpcPort: number,
+  token: string | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  binduPath: string | null = findBinduExecutable(),
+  uvAvailable: boolean = binduPath ? false : hasUv()
+): CoreSpawnSpec {
+  let command: string;
+  let args: string[];
+
+  if (binduPath) {
+    command = binduPath;
+    args = ["serve", "--grpc", "--grpc-port", String(grpcPort)];
+  } else if (uvAvailable) {
+    command = "uv";
+    args = ["run", "bindu", "serve", "--grpc", "--grpc-port", String(grpcPort)];
+  } else {
+    command = "python3";
+    args = ["-m", "bindu.cli", "serve", "--grpc", "--grpc-port", String(grpcPort)];
+  }
+
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  if (!env.GRPC__HOST) {
+    env.GRPC__HOST = "127.0.0.1";
+  }
+  if (token) {
+    env[CORE_TOKEN_ENV] = token;
+  }
+
+  return { command, args, env };
+}
+
 /**
  * Launch the Bindu Python core as a child process.
  *
@@ -89,32 +146,22 @@ function hasUv(): boolean {
  *
  * @param grpcPort - Port for the gRPC server (default: 3774).
  * @param httpPort - Port for the HTTP A2A server (default: 3773).
+ * @param token - Bearer token the core should require (passed via env).
  * @returns The child process and the actual ports.
  */
 export async function launchCore(
   grpcPort: number = 3774,
-  httpPort: number = 3773
+  httpPort: number = 3773,
+  token?: string
 ): Promise<{ process: ChildProcess; grpcPort: number; httpPort: number }> {
-  let command: string;
-  let args: string[];
-
-  const binduPath = findBinduExecutable();
-  if (binduPath) {
-    command = binduPath;
-    args = ["serve", "--grpc", "--grpc-port", String(grpcPort)];
-  } else if (hasUv()) {
-    command = "uv";
-    args = ["run", "bindu", "serve", "--grpc", "--grpc-port", String(grpcPort)];
-  } else {
-    command = "python3";
-    args = ["-m", "bindu.cli", "serve", "--grpc", "--grpc-port", String(grpcPort)];
-  }
+  const { command, args, env } = buildCoreSpawnSpec(grpcPort, token);
 
   console.log(`Starting Bindu core: ${command} ${args.join(" ")}`);
 
   const child = spawn(command, args, {
     stdio: ["ignore", "pipe", "pipe"],
     detached: false,
+    env,
   });
 
   // Pipe core output to console with prefix

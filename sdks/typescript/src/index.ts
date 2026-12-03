@@ -20,6 +20,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "yaml" ;
+import { resolveCoreToken } from "./auth";
 import { launchCore } from "./core-launcher";
 import { registerAgent, sendHeartbeat } from "./client";
 import { startAgentHandlerServer } from "./server";
@@ -142,8 +143,12 @@ export async function bindufy(
     ? parseInt(new URL(config.deployment.url).port || "3773")
     : 3773;
 
+  // Shared secret for the core's registration port: fresh per launch,
+  // handed to the core via env (never argv) and sent on every call.
+  const coreToken = resolveCoreToken();
+
   try {
-    await launchCore(grpcPort, httpPort);
+    await launchCore(grpcPort, httpPort, coreToken);
   } catch (err: any) {
     // Core might already be running — try to connect anyway
     console.log("Core may already be running, attempting to connect...");
@@ -188,7 +193,8 @@ export async function bindufy(
     coreAddress,
     JSON.stringify(configForCore),
     skills,
-    callbackAddress
+    callbackAddress,
+    coreToken
   );
 
   console.log("");
@@ -202,7 +208,7 @@ export async function bindufy(
   // Step 6: Start heartbeat loop
   const heartbeatInterval = setInterval(async () => {
     try {
-      await sendHeartbeat(coreAddress, result.agentId);
+      await sendHeartbeat(coreAddress, result.agentId, coreToken);
     } catch {
       // Silently ignore heartbeat failures
     }

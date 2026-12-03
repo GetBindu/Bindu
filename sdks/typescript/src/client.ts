@@ -11,6 +11,7 @@
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import * as path from "path";
+import { authMetadata } from "./auth";
 import type { RegistrationResult } from "./types";
 
 // Load proto definition
@@ -35,13 +36,15 @@ const binduGrpc = protoDescriptor.bindu.grpc;
  * @param configJson - Agent config as JSON string.
  * @param skills - Proto-compatible skill definitions.
  * @param callbackAddress - This SDK's AgentHandler address (e.g., "localhost:50052").
+ * @param token - Bearer token sent as `authorization` metadata (see auth.ts).
  * @returns Registration result with agent_id, DID, and URL.
  */
 export function registerAgent(
   coreAddress: string,
   configJson: string,
   skills: any[],
-  callbackAddress: string
+  callbackAddress: string,
+  token?: string
 ): Promise<RegistrationResult> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
@@ -57,9 +60,14 @@ export function registerAgent(
 
     client.RegisterAgent(
       request,
+      authMetadata(token),
       (err: grpc.ServiceError | null, response: any) => {
         if (err) {
-          reject(new Error(`Registration failed: ${err.message}`));
+          const hint =
+            err.code === grpc.status.UNAUTHENTICATED
+              ? " (the core requires a token: set GRPC__TOKEN to the core's token)"
+              : "";
+          reject(new Error(`Registration failed: ${err.message}${hint}`));
           return;
         }
 
@@ -83,10 +91,12 @@ export function registerAgent(
  *
  * @param coreAddress - Bindu core gRPC address.
  * @param agentId - Registered agent ID.
+ * @param token - Bearer token sent as `authorization` metadata.
  */
 export function sendHeartbeat(
   coreAddress: string,
-  agentId: string
+  agentId: string,
+  token?: string
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
@@ -96,9 +106,41 @@ export function sendHeartbeat(
 
     client.Heartbeat(
       { agent_id: agentId, timestamp: Date.now() },
+      authMetadata(token),
       (err: grpc.ServiceError | null) => {
         if (err) reject(err);
         else resolve();
+      }
+    );
+  });
+}
+
+/**
+ * Unregister an agent from the Bindu core.
+ *
+ * @param coreAddress - Bindu core gRPC address.
+ * @param agentId - Registered agent ID.
+ * @param token - Bearer token sent as `authorization` metadata.
+ * @returns True if the core knew the agent and removed it.
+ */
+export function unregisterAgent(
+  coreAddress: string,
+  agentId: string,
+  token?: string
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const client = new binduGrpc.BinduService(
+      coreAddress,
+      grpc.credentials.createInsecure()
+    );
+
+    client.UnregisterAgent(
+      { agent_id: agentId },
+      authMetadata(token),
+      (err: grpc.ServiceError | null, response: any) => {
+        client.close();
+        if (err) reject(err);
+        else resolve(Boolean(response?.success));
       }
     );
   });
