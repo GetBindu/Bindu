@@ -81,7 +81,9 @@ def configure_logger(
             format=app_settings.logging.log_format,
             enqueue=True,  # Async logging for better performance
             backtrace=True,
-            diagnose=True,
+            # diagnose=True would write local variable values (webhook and
+            # payment tokens, event payloads) into tracebacks on disk.
+            diagnose=False,
         )
 
     # Rich console handler
@@ -89,7 +91,9 @@ def configure_logger(
         RichHandler(
             console=console,
             rich_tracebacks=True,
-            markup=True,
+            # Logged values can contain text like "[/red]"; as markup that
+            # raises MarkupError and the record is dropped.
+            markup=False,
             log_time_format="[%X]",
             show_path=False,  # Cleaner output
         ),
