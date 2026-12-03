@@ -226,7 +226,9 @@ class TestMessageHandlers:
 
         # Registration gets the config validate_push_config returned (marked
         # as checked), not the raw request dict.
-        mock_push_manager.validate_push_config.assert_awaited_once_with(push_config)
+        mock_push_manager.validate_push_config.assert_awaited_once_with(
+            push_config, caller=None
+        )
         mock_push_manager.register_push_config.assert_called_once_with(
             task_id,
             mock_push_manager.validate_push_config.return_value,
@@ -1081,3 +1083,26 @@ class TestStorageValueErrorMapping:
         }
         assert str(task_id) not in json.dumps(response)
         assert scheduler.run_task.call_count == 1  # only the first send ran
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_scheduler_value_error_keeps_its_normal_handling(self, method):
+        """Only storage refusals map to invalid params; a scheduler error propagates."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        task_id, context_id = uuid4(), uuid4()
+        storage.submit_task.return_value = {
+            "id": task_id,
+            "context_id": context_id,
+            "status": {"state": "submitted", "timestamp": "2026-01-01T00:00:00Z"},
+        }
+        scheduler.run_task.side_effect = ValueError("scheduler broke")
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+
+        with pytest.raises(ValueError, match="scheduler broke"):
+            await getattr(handler, method)(self._request(task_id, context_id))
+        storage.submit_task.assert_awaited_once()

@@ -62,6 +62,10 @@ PAUSED_STATES = ("input-required", "auth-required")
 SSE_HEADERS = {"Cache-Control": "no-cache"}
 
 
+class StorageRejectedError(Exception):
+    """``storage.submit_task`` refused the message; the cause is chained."""
+
+
 @dataclass
 class MessageHandlers:
     """Handles message-related RPC requests."""
@@ -189,11 +193,18 @@ class MessageHandlers:
         if push_config and self.push_manager and self.push_manager.is_push_supported():
             # The returned config is marked as checked, so registration below
             # doesn't resolve the hostname a second time.
-            push_config = await self.push_manager.validate_push_config(push_config)
+            push_config = await self.push_manager.validate_push_config(
+                push_config, caller=caller_did
+            )
 
-        task: Task = await self.storage.submit_task(
-            context_id, message, caller_did=caller_did
-        )
+        try:
+            task: Task = await self.storage.submit_task(
+                context_id, message, caller_did=caller_did
+            )
+        except ValueError as exc:
+            # Only storage refusals map to a client error; a ValueError from
+            # anything later (e.g. the scheduler) keeps its normal handling.
+            raise StorageRejectedError() from exc
 
         scheduler_params: TaskSendParams = TaskSendParams(
             task_id=task["id"],
@@ -227,7 +238,7 @@ class MessageHandlers:
         await self.scheduler.run_task(scheduler_params)
         return task, context_id
 
-    def _rejected_by_storage(self, request_id: Any, exc: ValueError) -> Any:
+    def _rejected_by_storage(self, request_id: Any, exc: BaseException) -> Any:
         """Log a storage ``ValueError`` briefly; return a fixed invalid-params error."""
         logger.warning(
             "Message rejected by storage",
@@ -321,11 +332,11 @@ class MessageHandlers:
                 INVALID_PUSH_CONFIG_MESSAGE,
                 INVALID_PARAMS_CODE,
             )
-        except ValueError as exc:
+        except StorageRejectedError as exc:
             # Storage refusals (for example, continuing a task that already
             # reached a terminal state). Their text can carry IDs or backend
             # detail, so the client gets one fixed message.
-            return self._rejected_by_storage(request["id"], exc)
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
         return SendMessageResponse(jsonrpc="2.0", id=request["id"], result=task)
 
     @trace_task_operation("stream_message")
@@ -388,11 +399,11 @@ class MessageHandlers:
                 INVALID_PUSH_CONFIG_MESSAGE,
                 INVALID_PARAMS_CODE,
             )
-        except ValueError as exc:
+        except StorageRejectedError as exc:
             # Storage refusals (for example, continuing a task that already
             # reached a terminal state). Their text can carry IDs or backend
             # detail, so the client gets one fixed message.
-            return self._rejected_by_storage(request["id"], exc)
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
 
         async def stream_generator():
             """Stream task status and artifact events from storage updates."""
