@@ -29,17 +29,57 @@ const packageDefinition = protoLoader.loadSync(PROTO_PATH, {
 const protoDescriptor = grpc.loadPackageDefinition(packageDefinition) as any;
 const binduGrpc = protoDescriptor.bindu.grpc;
 
+/** Retry policy for RegisterAgent when the core is busy. */
+export interface RegisterRetryOptions {
+  /** Total attempts, including the first (default 4). */
+  attempts?: number;
+  /** Delay before the first retry in ms; doubles each time (default 500). */
+  baseDelayMs?: number;
+}
+
 /**
  * Register an agent with the Bindu core via gRPC.
+ *
+ * A core that is busy with other registrations answers RESOURCE_EXHAUSTED;
+ * this retries that (and only that) with exponential backoff and jitter
+ * (by default 4 attempts over about 3.5 s) before giving up.
  *
  * @param coreAddress - Bindu core gRPC address (e.g., "localhost:3774").
  * @param configJson - Agent config as JSON string.
  * @param skills - Proto-compatible skill definitions.
  * @param callbackAddress - This SDK's AgentHandler address (e.g., "localhost:50052").
  * @param token - Bearer token sent as `authorization` metadata (see auth.ts).
+ * @param retry - Retry policy for RESOURCE_EXHAUSTED.
  * @returns Registration result with agent_id, DID, and URL.
  */
-export function registerAgent(
+export async function registerAgent(
+  coreAddress: string,
+  configJson: string,
+  skills: any[],
+  callbackAddress: string,
+  token?: string,
+  retry: RegisterRetryOptions = {}
+): Promise<RegistrationResult> {
+  const attempts = Math.max(1, retry.attempts ?? 4);
+  const baseDelayMs = retry.baseDelayMs ?? 500;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await registerOnce(coreAddress, configJson, skills, callbackAddress, token);
+    } catch (err: any) {
+      if (err?.code !== grpc.status.RESOURCE_EXHAUSTED || attempt >= attempts) {
+        throw err;
+      }
+      const delay = baseDelayMs * 2 ** (attempt - 1) * (0.75 + Math.random() / 2);
+      console.log(
+        `  Bindu core is busy registering other agents; retrying in ${Math.round(delay)} ms...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/** One RegisterAgent call; rejects with an Error carrying the gRPC code. */
+function registerOnce(
   coreAddress: string,
   configJson: string,
   skills: any[],
@@ -62,12 +102,17 @@ export function registerAgent(
       request,
       authMetadata(token),
       (err: grpc.ServiceError | null, response: any) => {
+        client.close();
         if (err) {
           const hint =
             err.code === grpc.status.UNAUTHENTICATED
               ? " (the core requires a token: set GRPC__TOKEN to the core's token)"
               : "";
-          reject(new Error(`Registration failed: ${err.message}${hint}`));
+          const error: Error & { code?: number } = new Error(
+            `Registration failed: ${err.message}${hint}`
+          );
+          error.code = err.code;
+          reject(error);
           return;
         }
 

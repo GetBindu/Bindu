@@ -283,8 +283,8 @@ function isAlive(pid) {
   }
 }
 
-/** Run `script` in a child node, SIGTERM it once the fake core started. */
-async function signalDuringStartup(script) {
+/** Run `script` in a child node, signal it once the fake core started. */
+async function signalDuringStartup(script, signal = "SIGTERM") {
   const { binDir, pidFile } = fakeSlowCore();
   const child = spawn(process.execPath, ["-e", script], {
     env: {
@@ -307,7 +307,7 @@ async function signalDuringStartup(script) {
     assert.ok(isAlive(corePid));
     const exitCode = await new Promise((resolve) => {
       child.once("exit", (code) => resolve(code));
-      child.kill("SIGTERM");
+      child.kill(signal);
     });
     const deadline = Date.now() + 3000;
     while (isAlive(corePid) && Date.now() < deadline) {
@@ -322,27 +322,99 @@ async function signalDuringStartup(script) {
 
 const DIST = JSON.stringify(path.resolve(__dirname, "..", "dist"));
 
-test("a signal while launchCore() waits for the core stops the core", async () => {
-  const port = await freePort();
-  const result = await signalDuringStartup(`
-    require(${DIST} + "/core-launcher").launchCore(${port}, 3773, "t");
-  `);
-  if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
-  assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
-  assert.equal(result.exitCode, 130, result.output);
+const STOP = process.platform === "win32"
+  ? ["SIGINT", "SIGTERM", "SIGHUP"]
+  : ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+
+test("STOP_SIGNALS covers SIGHUP and SIGQUIT", () => {
+  assert.deepEqual(require("../dist/core-launcher").STOP_SIGNALS, STOP);
 });
 
-test("a signal while bindufy() starts the core stops the core", async () => {
-  const port = await freePort();
-  const result = await signalDuringStartup(`
-    require(${DIST}).bindufy({
-      author: "dev@example.com",
-      name: "startup-agent",
-      deployment: { url: "http://127.0.0.1:3826", expose: true },
-      coreAddress: "127.0.0.1:${port}",
-    }, async () => "ok");
-  `);
-  if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
-  assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
-  assert.equal(result.exitCode, 0, result.output);
+for (const signal of STOP) {
+  test(`${signal} while launchCore() waits for the core stops the core`, async () => {
+    const port = await freePort();
+    const result = await signalDuringStartup(
+      `require(${DIST} + "/core-launcher").launchCore(${port}, 3773, "t");`,
+      signal
+    );
+    if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
+    assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
+    assert.equal(result.exitCode, 128 + os.constants.signals[signal], result.output);
+  });
+
+  test(`${signal} while bindufy() starts the core stops the core`, async () => {
+    const port = await freePort();
+    const result = await signalDuringStartup(
+      `require(${DIST}).bindufy({
+        author: "dev@example.com",
+        name: "startup-agent",
+        deployment: { url: "http://127.0.0.1:3826", expose: true },
+        coreAddress: "127.0.0.1:${port}",
+      }, async () => "ok");`,
+      signal
+    );
+    if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
+    assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
+    assert.equal(result.exitCode, 0, result.output);
+  });
+}
+
+/** A fake core whose RegisterAgent answers RESOURCE_EXHAUSTED `busy` times. */
+function startBusyCore(busy) {
+  let calls = 0;
+  const server = new grpc.Server();
+  server.addService(binduGrpc.BinduService.service, {
+    RegisterAgent: (call, cb) => {
+      calls += 1;
+      if (calls <= busy) {
+        return cb({ code: grpc.status.RESOURCE_EXHAUSTED, message: "busy" });
+      }
+      cb(null, { success: true, agent_id: "id-1", did: "did:bindu:x", agent_url: "http://x" });
+    },
+    Heartbeat: (call, cb) => cb(null, { acknowledged: true }),
+    UnregisterAgent: (call, cb) => cb(null, { success: true }),
+  });
+  return new Promise((resolve, reject) => {
+    server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, port) => {
+      if (err) return reject(err);
+      resolve({ server, address: `127.0.0.1:${port}`, calls: () => calls });
+    });
+  });
+}
+
+test("registerAgent retries RESOURCE_EXHAUSTED with backoff", async () => {
+  const core = await startBusyCore(2);
+  try {
+    const result = await registerAgent(core.address, "{}", [], "localhost:1", "t", {
+      attempts: 4,
+      baseDelayMs: 20,
+    });
+    assert.equal(result.agentId, "id-1");
+    assert.equal(core.calls(), 3);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("registerAgent gives up after its attempts", async () => {
+  const core = await startBusyCore(100);
+  try {
+    await assert.rejects(
+      registerAgent(core.address, "{}", [], "localhost:1", "t", { attempts: 3, baseDelayMs: 10 }),
+      (err) => err.code === grpc.status.RESOURCE_EXHAUSTED && /busy/.test(err.message)
+    );
+    assert.equal(core.calls(), 3);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("registerAgent does not retry other errors", async () => {
+  const core = await startFakeCore("right-token");
+  try {
+    await assert.rejects(registerAgent(core.address, "{}", [], "localhost:1", "wrong"));
+    assert.equal(core.seen.length, 1);
+  } finally {
+    core.server.forceShutdown();
+  }
 });

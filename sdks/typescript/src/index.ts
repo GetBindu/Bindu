@@ -21,7 +21,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "yaml" ;
 import { resolveCoreToken } from "./auth";
-import { CorePortInUseError, launchCore } from "./core-launcher";
+import { CorePortInUseError, STOP_SIGNALS, launchCore } from "./core-launcher";
 import { registerAgent, sendHeartbeat, unregisterAgent } from "./client";
 import { startAgentHandlerServer } from "./server";
 import type {
@@ -147,10 +147,11 @@ export async function bindufy(
   // handed to the core via env (never argv) and sent on every call.
   const coreToken = resolveCoreToken();
 
-  // On Ctrl+C / SIGTERM: unregister (so a restart finds the name free at
-  // once), stop the handler server, then exit. Exiting also stops the core
-  // child process (see launchCore). Installed before the core is spawned,
-  // so a signal at any point of startup still stops the child.
+  // On SIGINT (Ctrl+C), SIGTERM, SIGHUP (terminal closed) or SIGQUIT:
+  // unregister (so a restart finds the name free at once), stop the handler
+  // server, then exit. Exiting also stops the core child process (see
+  // launchCore). Installed before the core is spawned, so a signal at any
+  // point of startup still stops the child.
   let agentId: string | undefined;
   let agentServer: { forceShutdown(): void } | undefined;
   let heartbeatInterval: NodeJS.Timeout | undefined;
@@ -169,8 +170,9 @@ export async function bindufy(
     agentServer?.forceShutdown();
     process.exit(0);
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  for (const signal of STOP_SIGNALS) {
+    process.on(signal, () => void shutdown());
+  }
 
   try {
     await launchCore(grpcPort, httpPort, coreToken, { handleSignals: false });

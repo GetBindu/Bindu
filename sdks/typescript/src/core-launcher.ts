@@ -11,7 +11,22 @@
 
 import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
+import * as os from "os";
 import { CORE_TOKEN_ENV } from "./auth";
+
+/**
+ * Signals that stop the SDK (and so its core). SIGHUP arrives when the
+ * terminal closes, SIGQUIT on Ctrl+\. Windows has no SIGQUIT.
+ */
+export const STOP_SIGNALS: NodeJS.Signals[] =
+  process.platform === "win32"
+    ? ["SIGINT", "SIGTERM", "SIGHUP"]
+    : ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"];
+
+/** Conventional exit code for a process stopped by `signal` (128 + n). */
+export function signalExitCode(signal: NodeJS.Signals): number {
+  return 128 + (os.constants.signals[signal] ?? 2);
+}
 
 /** Return true if something already accepts TCP connections on the port. */
 export function isPortOpen(
@@ -167,7 +182,8 @@ export function buildCoreSpawnSpec(
  *   3. `python -m bindu.cli serve --grpc` (fallback)
  *
  * The child is killed when this process exits. Unless `handleSignals` is
- * false, SIGINT/SIGTERM handlers that stop the child and exit are installed
+ * false, handlers for every STOP_SIGNALS entry that stop the child and exit
+ * are installed
  * right after the spawn, so a signal during startup never leaves a core
  * running with a token nobody knows. bindufy() passes false because it
  * installs its own handlers (which unregister the agent first) before
@@ -211,12 +227,12 @@ export async function launchCore(
   };
   process.on("exit", stopChild);
   if (options.handleSignals !== false) {
-    const onSignal = () => {
-      stopChild();
-      process.exit(130);
-    };
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
+    for (const signal of STOP_SIGNALS) {
+      process.once(signal, () => {
+        stopChild();
+        process.exit(signalExitCode(signal));
+      });
+    }
   }
 
   // Pipe core output to console with prefix
