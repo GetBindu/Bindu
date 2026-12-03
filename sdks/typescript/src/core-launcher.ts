@@ -12,7 +12,9 @@
 import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
 import * as os from "os";
+import * as grpc from "@grpc/grpc-js";
 import { CORE_TOKEN_ENV, resolveCoreToken } from "./auth";
+import { sendHeartbeat } from "./client";
 import {
   CoreTokenFile,
   removeCoreTokenFile,
@@ -30,10 +32,19 @@ export const LOOPBACK_HOST = "127.0.0.1";
 /** Default core address. */
 export const DEFAULT_CORE_ADDRESS = `${LOOPBACK_HOST}:3774`;
 
-/** True for `localhost`, `localhost.`, `x.localhost`, in any case. */
+/** True for localhost names (localhost, localhost6, ip6-localhost, ...), `x.localhost`, a trailing dot, any case. */
+const LOCAL_HOST_NAMES = new Set([
+  "localhost",
+  "localhost6",
+  "ip6-localhost",
+  "ip6-loopback",
+  "localhost.localdomain",
+  "localhost6.localdomain6",
+]);
+
 function isLocalhostName(host: string): boolean {
   const name = host.toLowerCase().replace(/\.+$/, "");
-  return name === "localhost" || name.endsWith(".localhost");
+  return LOCAL_HOST_NAMES.has(name) || name.endsWith(".localhost");
 }
 
 /**
@@ -130,6 +141,16 @@ export const STOP_SIGNALS: NodeJS.Signals[] =
 /** Conventional exit code for a process stopped by `signal` (128 + n). */
 export function signalExitCode(signal: NodeJS.Signals): number {
   return 128 + (os.constants.signals[signal] ?? 2);
+}
+
+/** True unless the core on `port` rejects `token` as UNAUTHENTICATED. */
+async function answersToToken(port: number, token: string): Promise<boolean> {
+  try {
+    await sendHeartbeat(`${LOOPBACK_HOST}:${port}`, "token-check", token);
+    return true;
+  } catch (err: any) {
+    return err?.code !== grpc.status.UNAUTHENTICATED;
+  }
 }
 
 /** Return true if something already accepts TCP connections on the port. */
@@ -298,33 +319,28 @@ export function buildCoreSpawnSpec(
  * @param token - Bearer token the core should require (passed via env).
  * @param options.handleSignals - Install stop-and-exit signal handlers
  *   (default true).
+ * @param options.writeTokenFile - Write ~/.bindu/core-<port>.token once
+ *   the core is ready (default true; bindufy() passes false when the token
+ *   came from the user's GRPC__TOKEN).
+ * @param options.tokenFileHome - Home folder for the token file (tests).
  * @returns The child process and the actual ports.
- * @throws CorePortInUseError if the port is taken before we start.
+ * @throws CorePortInUseError if the port is taken before we start, or
+ *   another core took it while ours was starting (two agents started at
+ *   the same moment): the caller then uses that core.
  * @throws Error if the core exits, or is not ready within 30s.
  */
 export async function launchCore(
   grpcPort: number = 3774,
   httpPort: number = 3773,
   token?: string,
-  options: { handleSignals?: boolean; tokenFileHome?: string } = {}
+  options: { handleSignals?: boolean; writeTokenFile?: boolean; tokenFileHome?: string } = {}
 ): Promise<{ process: ChildProcess; grpcPort: number; httpPort: number }> {
   if (await isPortOpen(grpcPort)) {
     throw new CorePortInUseError(grpcPort);
   }
 
-  // Let other agents of this user find the token of the core we start
-  // (~/.bindu/core-<port>.token, mode 0600). Removed when we exit.
+  // Written only once our core is up and answers to our token (below).
   let tokenFile: CoreTokenFile | undefined;
-  if (token) {
-    try {
-      tokenFile = writeCoreTokenFile(grpcPort, token, options.tokenFileHome);
-    } catch (err: any) {
-      console.error(
-        `  Could not write the core token file (${err?.message ?? err}); ` +
-          "other agents on this machine will need GRPC__TOKEN to share this core."
-      );
-    }
-  }
 
   const { command, args, env } = buildCoreSpawnSpec(grpcPort, token);
 
@@ -397,14 +413,44 @@ export async function launchCore(
 
   // Wait for the gRPC server to be ready, or for the child to die first.
   console.log(`Waiting for Bindu core gRPC on port ${grpcPort}...`);
-  await Promise.race([
-    waitForPort(grpcPort, LOOPBACK_HOST, 30000, () => exited),
-    exitedEarly,
-  ]);
-  if (exited) {
-    await exitedEarly;
+  try {
+    await Promise.race([
+      waitForPort(grpcPort, LOOPBACK_HOST, 30000, () => exited),
+      exitedEarly,
+    ]);
+    if (exited) {
+      await exitedEarly;
+    }
+  } catch (err) {
+    // Exited, but the port is open: another agent's core started at the
+    // same moment and won the port. Use that one.
+    if (exited && (await isPortOpen(grpcPort))) {
+      throw new CorePortInUseError(grpcPort);
+    }
+    throw err;
+  }
+
+  // The port is open; make sure it is OUR core (it answers to our token)
+  // and not one another agent started at the same moment.
+  if (token && !(await answersToToken(grpcPort, token))) {
+    stopChild();
+    throw new CorePortInUseError(grpcPort);
   }
   console.log("Bindu core is ready.");
+
+  // Let other agents of this user find the token of the core we started
+  // (~/.bindu/core-<port>.token, mode 0600, with the core's pid). Removed
+  // when we or the core exit. Never written for a user-supplied token.
+  if (token && options.writeTokenFile !== false && child.pid !== undefined) {
+    try {
+      tokenFile = writeCoreTokenFile(grpcPort, token, child.pid, options.tokenFileHome);
+    } catch (err: any) {
+      console.error(
+        `  Could not write the core token file (${err?.message ?? err}); ` +
+          "other agents on this machine will need GRPC__TOKEN to share this core."
+      );
+    }
+  }
 
   return { process: child, grpcPort, httpPort };
 }

@@ -29,7 +29,7 @@ import {
   planCoreConnection,
 } from "./core-launcher";
 import { registerAgent, unregisterAgent } from "./client";
-import { coreTokenPath, readCoreTokenFile } from "./core-token-file";
+import { coreTokenPath, waitForCoreTokenFile } from "./core-token-file";
 import { heartbeatOnce } from "./heartbeat";
 import { startAgentHandlerServer } from "./server";
 import type {
@@ -191,9 +191,17 @@ export async function bindufy(
     process.on(signal, () => void shutdown(0));
   }
 
+  // ownsCore: this process started the core (it stops when we exit).
+  // tokenFromFile: we share another agent's core using its token file.
+  let ownsCore = false;
+  let tokenFromFile = false;
   if (plan.spawnLocalCore) {
     try {
-      await launchCore(grpcPort, httpPort, coreToken, { handleSignals: false });
+      await launchCore(grpcPort, httpPort, coreToken, {
+        handleSignals: false,
+        writeTokenFile: !plan.userSuppliedToken,
+      });
+      ownsCore = true;
     } catch (err: any) {
       if (!(err instanceof CorePortInUseError)) {
         throw err;
@@ -201,7 +209,8 @@ export async function bindufy(
       // A core is already listening on that port: register with it. Without
       // GRPC__TOKEN, use the token a bindufy() of this user wrote for it.
       if (!plan.userSuppliedToken) {
-        const fromFile = readCoreTokenFile(grpcPort); // throws if unsafe
+        // The other agent may still be writing it (both started together).
+        const fromFile = await waitForCoreTokenFile(grpcPort, 5000); // throws if unsafe
         if (!fromFile) {
           throw new Error(
             `Port ${grpcPort} on 127.0.0.1 is already used by a Bindu core that ` +
@@ -212,6 +221,7 @@ export async function bindufy(
           );
         }
         coreToken = fromFile;
+        tokenFromFile = true;
         console.log(
           `  Using the Bindu core already on port ${grpcPort} (token from ${coreTokenPath(grpcPort)})`
         );
@@ -278,14 +288,24 @@ export async function bindufy(
   console.log("");
   console.log("  Waiting for messages...\n");
 
-  // Step 6: Start heartbeat loop. Never silent: a core that forgot the
-  // agent gets one re-registration (exit 1 if that fails); a newer process
-  // of the same agent that replaced us makes us stop (exit 0, no
-  // unregister); an unreachable core is reported once per outage.
+  // Step 6: Start heartbeat loop. Never silent:
+  // - a core that forgot the agent gets one re-registration (exit 1 if
+  //   that fails);
+  // - replaced by a newer process of the same agent: stop serving; exit 0
+  //   (no unregister), unless this process started the core that others
+  //   use, in which case it keeps running only to keep that core up;
+  // - an agent sharing another agent's core whose core went away re-reads
+  //   the token file and registers once with the new core, else exits 1;
+  // - otherwise an unreachable core is reported once per outage.
   agentId = result.agentId;
   const registeredCallback = callbackAddress;
   let heartbeatBusy = false;
   let unreachableReported = false;
+  const stopServing = () => {
+    if (heartbeatInterval) clearInterval(heartbeatInterval);
+    agentServer?.forceShutdown();
+    agentId = undefined; // nothing left to unregister on Ctrl+C
+  };
   heartbeatInterval = setInterval(async () => {
     if (heartbeatBusy || shuttingDown || !agentId) return;
     heartbeatBusy = true;
@@ -313,11 +333,48 @@ export async function bindufy(
         );
         await shutdown(1, false);
       } else if (outcome.kind === "replaced") {
-        console.error(
-          "  This process was replaced by a newer registration of the same " +
-            `agent (another process): ${outcome.message}. Stopping this one.`
-        );
-        await shutdown(0, false);
+        if (ownsCore) {
+          stopServing();
+          console.error(
+            "  This process was replaced by a newer registration of the same " +
+              `agent (another process): ${outcome.message}. It no longer serves ` +
+              `the agent, but keeps running because the Bindu core on port ` +
+              `${grpcPort} that it started may be used by other agents. Stop it ` +
+              "with Ctrl+C when they no longer need that core."
+          );
+        } else {
+          console.error(
+            "  This process was replaced by a newer registration of the same " +
+              `agent (another process): ${outcome.message}. Stopping this one.`
+          );
+          await shutdown(0, false);
+        }
+      } else if (tokenFromFile) {
+        // The core we shared went away or restarted with a new token.
+        const fresh = await waitForCoreTokenFile(grpcPort, sharedCoreWaitMs());
+        try {
+          if (!fresh) throw new Error("no running core with a token file");
+          const again = await registerAgent(
+            coreAddress,
+            configJson,
+            skills,
+            registeredCallback,
+            fresh
+          );
+          coreToken = fresh;
+          agentId = again.agentId;
+          console.error(
+            `  The Bindu core on port ${grpcPort} changed; registered again with ` +
+              "the new core."
+          );
+        } catch (err: any) {
+          console.error(
+            `  The Bindu core on port ${grpcPort} that this agent shared (started ` +
+              `by another agent) is gone (${err?.message ?? err}), and no new core ` +
+              "took its place. Exiting; start this agent again to give it its own core."
+          );
+          await shutdown(1, false);
+        }
       } else if (!unreachableReported) {
         unreachableReported = true;
         console.error(`  Heartbeat to the Bindu core failed: ${outcome.message}`);
@@ -325,7 +382,19 @@ export async function bindufy(
     } finally {
       heartbeatBusy = false;
     }
-  }, 30000);
+  }, heartbeatIntervalMs());
 
   return result;
+}
+
+/** Heartbeat period: 30 s (BINDU_HEARTBEAT_INTERVAL_MS overrides, for tests). */
+function heartbeatIntervalMs(): number {
+  const value = Number(process.env.BINDU_HEARTBEAT_INTERVAL_MS);
+  return Number.isFinite(value) && value >= 100 ? value : 30000;
+}
+
+/** How long a sharing agent waits for a restarted core's token file. */
+function sharedCoreWaitMs(): number {
+  const value = Number(process.env.BINDU_SHARED_CORE_WAIT_MS);
+  return Number.isFinite(value) && value >= 0 ? value : 10000;
 }

@@ -1,6 +1,8 @@
 // A minimal BinduService for tests, started through a fake `bindu` on PATH.
-// It requires the GRPC__TOKEN it was started with and appends one JSON line
-// per call to $FAKE_CORE_LOG.
+// It requires the GRPC__TOKEN it was started with (UNAUTHENTICATED
+// otherwise, like the real core) and appends one JSON line per call to
+// $FAKE_CORE_LOG. FAKE_CORE_DELAY_MS delays the bind; FAKE_CORE_HEARTBEAT=
+// replaced answers every heartbeat with FAILED_PRECONDITION.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -27,13 +29,23 @@ server.addService(binduGrpc.BinduService.service, {
     if (!ok) return cb({ code: grpc.status.UNAUTHENTICATED, message: "bad token" });
     cb(null, { success: true, agent_id: `id-${name}`, did: "did:bindu:x", agent_url: "http://x" });
   },
-  Heartbeat: (call, cb) => cb(null, { acknowledged: authorized(call) }),
+  Heartbeat: (call, cb) => {
+    if (!authorized(call)) return cb({ code: grpc.status.UNAUTHENTICATED, message: "bad token" });
+    if (process.env.FAKE_CORE_HEARTBEAT === "replaced" && call.request.agent_id !== "token-check") {
+      log({ method: "Heartbeat", replaced: true, id: call.request.agent_id });
+      return cb({ code: grpc.status.FAILED_PRECONDITION, details: "replaced by a newer registration" });
+    }
+    cb(null, { acknowledged: true });
+  },
   UnregisterAgent: (call, cb) => {
     log({ method: "UnregisterAgent", ok: authorized(call), id: call.request.agent_id });
     cb(null, { success: authorized(call) });
   },
 });
-server.bindAsync(`127.0.0.1:${port}`, grpc.ServerCredentials.createInsecure(), (err) => {
-  if (err) process.exit(3);
-});
+setTimeout(() => {
+  server.bindAsync(`127.0.0.1:${port}`, grpc.ServerCredentials.createInsecure(), (err) => {
+    if (err) process.exit(3);
+    log({ method: "started", pid: process.pid });
+  });
+}, Number(process.env.FAKE_CORE_DELAY_MS || 0));
 process.on("SIGTERM", () => process.exit(0));

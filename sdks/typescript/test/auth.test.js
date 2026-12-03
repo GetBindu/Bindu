@@ -37,6 +37,12 @@ const {
   removeCoreTokenFile,
   CoreTokenFileError,
 } = require("../dist/core-token-file");
+const { execFileSync } = require("child_process");
+
+/** The pid of a process that has already exited. */
+function deadPid() {
+  return Number(execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"]).toString());
+}
 const { heartbeatOnce } = require("../dist/heartbeat");
 
 const PROTO_PATH = path.resolve(__dirname, "..", "proto", "agent_handler.proto");
@@ -640,7 +646,7 @@ function tempHome() {
 test("token file: 0600 in a 0700 directory, readable back, removed by its writer", () => {
   const home = tempHome();
   try {
-    const handle = writeCoreTokenFile(4100, "tok-123", home);
+    const handle = writeCoreTokenFile(4100, "tok-123", process.pid, home);
     const file = coreTokenPath(4100, home);
     assert.equal(handle.path, file);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600, "other users must not read it");
@@ -659,9 +665,9 @@ test("token file: a stale file is replaced, and removal only removes our own fil
   try {
     fs.mkdirSync(path.join(home, ".bindu"), { mode: 0o700 });
     const file = coreTokenPath(4101, home);
-    fs.writeFileSync(file, "stale", { mode: 0o644 });
-    const handle = writeCoreTokenFile(4101, "fresh", home);
-    assert.equal(fs.readFileSync(file, "utf8"), "fresh");
+    fs.writeFileSync(file, JSON.stringify({ pid: deadPid(), token: "stale" }), { mode: 0o644 });
+    const handle = writeCoreTokenFile(4101, "fresh", process.pid, home);
+    assert.equal(readCoreTokenFile(4101, home), "fresh");
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     fs.unlinkSync(file);
     fs.writeFileSync(file, "other", { mode: 0o600 });
@@ -682,7 +688,7 @@ test("token file: symlinks are never followed", () => {
     fs.symlinkSync(elsewhere, file);
     assert.throws(() => readCoreTokenFile(4102, home), CoreTokenFileError);
     assert.throws(() => readCoreTokenFile(4102, home), /symbolic link/);
-    writeCoreTokenFile(4102, "fresh", home);
+    writeCoreTokenFile(4102, "fresh", process.pid, home);
     assert.equal(fs.lstatSync(file).isSymbolicLink(), false);
     assert.equal(fs.readFileSync(elsewhere, "utf8"), "do-not-touch");
   } finally {
@@ -693,7 +699,7 @@ test("token file: symlinks are never followed", () => {
 test("token file: a file other users can read is refused", { skip: process.platform === "win32" }, () => {
   const home = tempHome();
   try {
-    writeCoreTokenFile(4103, "tok", home);
+    writeCoreTokenFile(4103, "tok", process.pid, home);
     fs.chmodSync(coreTokenPath(4103, home), 0o644);
     assert.throws(() => readCoreTokenFile(4103, home), /readable by other users/);
   } finally {
@@ -789,7 +795,11 @@ test("a second agent without the token file gets a clear message", async () => {
     assert.match(other.output, /GRPC__TOKEN/);
     assert.match(other.output, /another core\s+address/);
   } finally {
-    if (first.exitCode === null) first.kill("SIGKILL");
+    // SIGTERM (not SIGKILL) so the agent stops the fake core it started.
+    if (first.exitCode === null) {
+      first.kill("SIGTERM");
+      await first.done;
+    }
     for (const d of [homeA, homeB, binDir]) fs.rmSync(d, { recursive: true, force: true });
   }
 });
@@ -878,4 +888,206 @@ test("heartbeat: replaced by a newer process -> replaced, no re-registration", a
 test("heartbeat: core unreachable -> unreachable", async () => {
   const outcome = await heartbeatOnce({ ...HB, coreAddress: `127.0.0.1:${await freePort()}` });
   assert.equal(outcome.kind, "unreachable");
+});
+
+/** Exit code of `child`, or "still running" after `ms` (never hangs). */
+async function exitWithin(child, ms = 15000) {
+  const timeout = new Promise((r) => setTimeout(() => r("still running"), ms));
+  return Promise.race([child.done, timeout]);
+}
+
+test("token file: a dead core's file is ignored; a live core's file is left alone", () => {
+  const home = tempHome();
+  try {
+    fs.mkdirSync(path.join(home, ".bindu"), { mode: 0o700 });
+    const file = coreTokenPath(4104, home);
+    fs.writeFileSync(file, JSON.stringify({ pid: deadPid(), token: "old" }), { mode: 0o600 });
+    assert.equal(readCoreTokenFile(4104, home), null, "token of a dead core was used");
+    // A file of another live core is never replaced.
+    fs.writeFileSync(file, JSON.stringify({ pid: process.ppid, token: "live" }), { mode: 0o600 });
+    assert.throws(() => writeCoreTokenFile(4104, "mine", process.pid, home), /another running core/);
+    assert.equal(readCoreTokenFile(4104, home), "live");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("localhost6, ip6-localhost and localhost.localdomain are dialed as 127.0.0.1", () => {
+  assert.equal(normalizeCoreAddress("localhost6:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("ip6-localhost:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("localhost.localdomain:3774"), "127.0.0.1:3774");
+});
+
+/** Env for a child agent: private HOME, fake core on PATH, fast heartbeats. */
+function agentEnv(home, binDir, extra = {}) {
+  const env = {
+    ...process.env,
+    HOME: home,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+    FAKE_CORE_LOG: path.join(home, "core.log"),
+    BINDU_HEARTBEAT_INTERVAL_MS: "200",
+    BINDU_SHARED_CORE_WAIT_MS: "3000",
+    ...extra,
+  };
+  delete env.GRPC__TOKEN;
+  if (extra.GRPC__TOKEN) env.GRPC__TOKEN = extra.GRPC__TOKEN;
+  return env;
+}
+
+function coreLog(home) {
+  const file = path.join(home, "core.log");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+}
+
+async function stopAll(children) {
+  for (const c of children) {
+    if (c && c.exitCode === null) {
+      c.kill("SIGTERM");
+      await Promise.race([c.done, new Promise((r) => setTimeout(r, 5000))]);
+      if (c.exitCode === null) c.kill("SIGKILL");
+    }
+  }
+}
+
+test("replaced owner keeps its core running; a replaced sharer exits", async () => {
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  const env = agentEnv(home, binDir, { FAKE_CORE_HEARTBEAT: "replaced" });
+  const owner = startAgent("agent-one", port, env);
+  let sharer;
+  try {
+    await waitFor(owner, "READY");
+    sharer = startAgent("agent-two", port, env);
+    await waitFor(sharer, "READY");
+    assert.equal(await exitWithin(sharer), 0, sharer.output);
+    assert.match(sharer.output, /Stopping this one/);
+
+    await waitFor(owner, "keeps running");
+    await new Promise((r) => setTimeout(r, 600)); // several more heartbeats
+    assert.equal(owner.exitCode, null, "the replaced owner exited and took its core down");
+    assert.equal(await isPortOpen(port), true, "the core started by the owner stopped");
+
+    owner.kill("SIGTERM");
+    assert.equal(await exitWithin(owner), 0, owner.output);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(await isPortOpen(port), false, "the core outlived its owner");
+  } finally {
+    await stopAll([owner, sharer]);
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("two agents started at the same moment share one core", async () => {
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  // Both pass the "is the port open?" check before either core binds.
+  const env = agentEnv(home, binDir, { FAKE_CORE_DELAY_MS: "400" });
+  const a = startAgent("agent-a", port, env);
+  const b = startAgent("agent-b", port, env);
+  let c;
+  try {
+    await waitFor(a, "READY", 20000);
+    await waitFor(b, "READY", 20000);
+    const started = coreLog(home).filter((e) => e.method === "started");
+    assert.equal(started.length, 1, "exactly one core holds the port");
+    const tokenFile = coreTokenPath(port, home);
+    assert.ok(fs.existsSync(tokenFile), "token file missing after the race");
+    assert.equal(JSON.parse(fs.readFileSync(tokenFile, "utf8")).pid, started[0].pid);
+    c = startAgent("agent-c", port, env);
+    await waitFor(c, "READY");
+    const regs = coreLog(home).filter((e) => e.method === "RegisterAgent");
+    assert.deepEqual(regs.map((r) => r.ok), [true, true, true]);
+  } finally {
+    await stopAll([c, b, a].filter(Boolean));
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("a user-supplied GRPC__TOKEN is never written to the token file", async () => {
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  const userToken = "user-token-" + "x".repeat(40);
+  const agent = startAgent("agent-one", port, agentEnv(home, binDir, { GRPC__TOKEN: userToken }));
+  try {
+    await waitFor(agent, "READY");
+    assert.equal(fs.existsSync(coreTokenPath(port, home)), false);
+  } finally {
+    await stopAll([agent]);
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("a token file left by a crashed core is not sent to a different listener", async () => {
+  const home = tempHome();
+  const port = await freePort();
+  fs.mkdirSync(path.join(home, ".bindu"), { mode: 0o700 });
+  const secret = "stale-secret-" + "y".repeat(40);  // pragma: allowlist secret
+  fs.writeFileSync(coreTokenPath(port, home), JSON.stringify({ pid: deadPid(), token: secret }), { mode: 0o600 });
+  let received = null;
+  const stranger = new grpc.Server();
+  stranger.addService(binduGrpc.BinduService.service, {
+    RegisterAgent: (call, cb) => {
+      received = String(call.metadata.get("authorization")[0] || "");
+      cb({ code: grpc.status.UNAUTHENTICATED, message: "no" });
+    },
+    Heartbeat: (call, cb) => cb(null, {}),
+    UnregisterAgent: (call, cb) => cb(null, {}),
+  });
+  await new Promise((res, rej) =>
+    stranger.bindAsync(`127.0.0.1:${port}`, grpc.ServerCredentials.createInsecure(), (e) => (e ? rej(e) : res()))
+  );
+  const binDir = fakeCoreBin();
+  const agent = startAgent("agent-two", port, agentEnv(home, binDir));
+  try {
+    assert.equal(await exitWithin(agent), 5, agent.output);
+    assert.match(agent.output, /no token file/);
+    assert.equal(received, null, "the stored token was sent to whoever listens");
+    assert.ok(!agent.output.includes(secret));
+  } finally {
+    stranger.forceShutdown();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("a sharing agent follows a restarted core, and exits if none comes back", async () => {
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  const env = agentEnv(home, binDir);
+  const owner1 = startAgent("agent-one", port, env);
+  let sharer, owner2;
+  try {
+    await waitFor(owner1, "READY");
+    sharer = startAgent("agent-two", port, env);
+    await waitFor(sharer, "READY");
+
+    // The owner restarts: its core goes away and a new one (new token) comes up.
+    owner1.kill("SIGTERM");
+    await exitWithin(owner1);
+    owner2 = startAgent("agent-one", port, env);
+    await waitFor(owner2, "READY");
+    await waitFor(sharer, "registered again with the new core", 10000);
+    const regs = coreLog(home).filter((e) => e.method === "RegisterAgent" && e.name === "agent-two");
+    assert.equal(regs.length, 2);
+    assert.ok(regs.every((r) => r.ok));
+    assert.equal(sharer.exitCode, null);
+
+    // The owner goes away for good: the sharer says so and exits non-zero.
+    owner2.kill("SIGTERM");
+    await exitWithin(owner2);
+    assert.equal(await exitWithin(sharer), 1, sharer.output);
+    assert.match(sharer.output, /is gone/);
+  } finally {
+    await stopAll([sharer, owner2, owner1].filter(Boolean));
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });
