@@ -215,6 +215,13 @@ class InMemoryStorage(Storage[dict[str, Any]]):
                     f"Context {context_id} is owned by a different caller."
                 )
 
+        # Referenced tasks feed their history to the agent, so each one that
+        # exists must belong to the caller (None == None in dev mode). An id
+        # that names no task is accepted; the worker re-checks on load.
+        for ref_id in message.get("reference_task_ids") or []:
+            if ref_id in self.tasks and self._task_owners.get(ref_id) != caller_did:
+                raise OwnershipError("Referenced task is not available to this caller.")
+
         # Check if task already exists
         existing_task = self.tasks.get(task_id)
 

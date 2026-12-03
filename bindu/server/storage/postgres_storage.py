@@ -381,6 +381,22 @@ class PostgresStorage(Storage[dict[str, Any]]):
                     result = await session.execute(stmt)
                     existing = result.first()
 
+                    # Referenced tasks feed their history to the agent, so
+                    # each one that exists must belong to the caller (None ==
+                    # None in dev mode). An id that names no task is accepted;
+                    # the worker re-checks on load.
+                    ref_ids = message.get("reference_task_ids") or []
+                    if ref_ids:
+                        ref_rows = await session.execute(
+                            select(tasks_table.c.owner_did).where(
+                                tasks_table.c.id.in_(ref_ids)
+                            )
+                        )
+                        if any(row.owner_did != caller_did for row in ref_rows):
+                            raise OwnershipError(
+                                "Referenced task is not available to this caller."
+                            )
+
                     if existing:
                         # Continuing a task requires owning it, and the
                         # supplied context must be the task's own. Checked
@@ -412,9 +428,14 @@ class PostgresStorage(Storage[dict[str, Any]]):
                             f"Continuing existing task {task_id} from state '{current_state}'"
                         )
 
+                        # Guard on state: the row was read without a lock,
+                        # so the worker may have finished the task since.
+                        # Zero rows means it is terminal now.
+                        terminal_states = app_settings.agent.terminal_states
                         stmt = (
                             update(tasks_table)
                             .where(tasks_table.c.id == task_id)
+                            .where(tasks_table.c.state.notin_(terminal_states))
                             .values(
                                 history=func.jsonb_concat(
                                     tasks_table.c.history,
@@ -428,6 +449,20 @@ class PostgresStorage(Storage[dict[str, Any]]):
                         )
                         result = await session.execute(stmt)
                         updated_row = result.first()
+
+                        if updated_row is None:
+                            state_now = (
+                                await session.execute(
+                                    select(tasks_table.c.state).where(
+                                        tasks_table.c.id == task_id
+                                    )
+                                )
+                            ).scalar()
+                            raise ValueError(
+                                TERMINAL_STATE_ERROR_TEMPLATE.format(
+                                    task_id=task_id, state=state_now
+                                )
+                            )
 
                         return self._row_to_task(updated_row)
 

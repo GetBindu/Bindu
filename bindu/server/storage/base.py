@@ -85,6 +85,12 @@ class Storage(ABC, Generic[ContextT]):
         allowed; a ``None``-owned task continued by an authenticated caller
         is refused, consistent with ``get_task``.
 
+        Every id in ``message["reference_task_ids"]`` that names an existing
+        task must also be owned by ``caller_did`` (same ``None == None`` rule),
+        or ``OwnershipError`` is raised before any write. An id that names no
+        task is accepted, as before: there is nothing to read, and the worker
+        re-checks ownership when it loads referenced history.
+
         Args:
             context_id: Context to associate the task with
             message: Initial message containing task request
@@ -98,10 +104,13 @@ class Storage(ABC, Generic[ContextT]):
 
         Raises:
             OwnershipError: If ``context_id`` refers to an existing context
-                whose ``owner_did`` does not match ``caller_did``, or the task
-                exists and its ``owner_did`` or ``context_id`` does not match.
-                Callers must translate this to a not-found JSON-RPC response
-                to avoid leaking the resource's existence.
+                whose ``owner_did`` does not match ``caller_did``; if the task
+                exists and its ``owner_did`` or ``context_id`` does not match;
+                or if a referenced task exists with a different owner.
+                Callers translate this to a not-found JSON-RPC response, so
+                the refusal carries none of the resource's data or state. It
+                does not hide existence: an id that is already taken is
+                refused, while an unused id creates a new task.
             ValueError: If the existing task is in a terminal state (immutable).
         """
 

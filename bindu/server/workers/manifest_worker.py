@@ -515,11 +515,27 @@ class ManifestWorker(Worker):
 
         if reference_task_ids:
             # Strategy 1: Explicit references (A2A refinement pattern)
+            # Only history from tasks with the same owner as this task is
+            # used (None == None in dev mode). Storage refuses foreign
+            # references at submit time; this covers rows stored before that
+            # check existed and ids that were unused at submit time.
+            task_owner = await self.storage.get_task_owner(task["id"])
             referenced_messages: list[Message] = []
             for task_id in reference_task_ids:
                 # Ensure task_id is UUID object
                 task_id_uuid = UUID(task_id) if isinstance(task_id, str) else task_id
                 ref_task = await self.storage.load_task(task_id_uuid)
+                if ref_task is None:
+                    continue
+                if await self.storage.get_task_owner(task_id_uuid) != task_owner:
+                    logger.warning(
+                        "Skipping referenced task with a different owner",
+                        extra={
+                            "task_id": str(task["id"]),
+                            "reference_task_id": str(task_id_uuid),
+                        },
+                    )
+                    continue
                 if ref_task and ref_task.get("history"):
                     referenced_messages.extend(ref_task["history"])
 
