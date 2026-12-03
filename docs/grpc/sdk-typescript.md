@@ -166,7 +166,7 @@ bindufy({
   },
 
   // Advanced
-  coreAddress: "localhost:3774",     // Override core gRPC address
+  coreAddress: "127.0.0.1:3774",     // Override core gRPC address
   callbackPort: 0,                   // 0 = auto-assign
   debug_mode: false,
   telemetry: true,

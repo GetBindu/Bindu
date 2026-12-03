@@ -25,7 +25,7 @@ Solution: make `GrpcAgentClient` a callable that quacks like a handler function.
 ```python
 class GrpcAgentClient:
     def __init__(self, callback_address: str, timeout: float = 30.0):
-        self._address = callback_address  # e.g., "localhost:50052"
+        self._address = callback_address  # e.g., "127.0.0.1:50052"
         self._timeout = timeout
 
     def __call__(self, messages, **kwargs):

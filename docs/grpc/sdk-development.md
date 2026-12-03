@@ -63,7 +63,7 @@ Your SDK needs to call two methods on the core:
 Input: RegisterAgentRequest {
   config_json: string,       // Full config as JSON
   skills: [SkillDefinition], // Skills with raw file content
-  grpc_callback_address: string  // e.g., "localhost:50052"
+  grpc_callback_address: string  // e.g., "127.0.0.1:50052"
 }
 Output: RegisterAgentResponse { success, agent_id, did, agent_url, error }
 ```
@@ -129,11 +129,12 @@ Your SDK owns that secret:
    ```
 
    A missing or wrong token gets `UNAUTHENTICATED` on all three RPCs.
-4. **Pin the spawned core to loopback.** Set `GRPC__HOST=127.0.0.1` in the child's environment unless the user already set it. New cores default to loopback anyway; this also protects users on older cores, whose default was `0.0.0.0`.
+4. **Dial `127.0.0.1`, never the name `localhost`.** The core binds the IPv4 loopback address, and so does the TypeScript SDK's handler server (`0.0.0.0`). On macOS and many Linux setups `localhost` resolves to `::1` first, and a different process can listen on `[::1]:3774`: an SDK that dials `localhost` would send it the registration and the token. Default the core address to `127.0.0.1:3774`, rewrite a configured `localhost:<port>` to `127.0.0.1:<port>`, probe readiness on `127.0.0.1`, and send `127.0.0.1:<port>` as your callback address. (The core also rewrites a `localhost` callback to `127.0.0.1` before dialing it.)
+5. **Pin the spawned core to loopback.** Set `GRPC__HOST=127.0.0.1` in the child's environment unless the user already set it. New cores default to loopback anyway; this also protects users on older cores, whose default was `0.0.0.0`.
 
 Compatibility works in both directions. A core without a token ignores the metadata, so a new SDK still works against an old core. A new core on loopback with no token configured accepts calls without metadata, so an old SDK still works locally. Off loopback, a core refuses to start without a token, so an old SDK cannot talk to a networked core until it is upgraded.
 
-**The Kotlin SDK does not send a token yet.** It spawns its core without `GRPC__TOKEN`, so that core runs token-less on loopback (it logs a warning saying so). Your agent works, but any user or process on the same machine can register, heartbeat and unregister agents on that core. On a single-user laptop that is usually fine. On a shared machine, start the core yourself with `GRPC__TOKEN` set and wait for Kotlin SDK support before pointing a Kotlin agent at it: a token-protected core answers the Kotlin SDK with `UNAUTHENTICATED`.
+**The Kotlin SDK does not send a token yet, and still dials `localhost:3774`** (the core rewrites its `localhost` callback to `127.0.0.1`). It spawns its core without `GRPC__TOKEN`, so that core runs token-less on loopback (it logs a warning saying so). Your agent works, but any user or process on the same machine can register, heartbeat and unregister agents on that core. On a single-user laptop that is usually fine. On a shared machine, start the core yourself with `GRPC__TOKEN` set and wait for Kotlin SDK support before pointing a Kotlin agent at it: a token-protected core answers the Kotlin SDK with `UNAUTHENTICATED`.
 
 **Errors to handle in RegisterAgent:**
 
@@ -151,7 +152,7 @@ The SDK needs to start the Python core as a child process. The logic:
 2. If not, check if `uv` is available
 3. If not, fall back to `python3 -m bindu.cli`
 4. Spawn: `<command> serve --grpc --grpc-port 3774`, with `GRPC__TOKEN` and `GRPC__HOST=127.0.0.1` in the child's environment (see Step 3)
-5. If `:3774` already accepts connections before you spawn, do not spawn a second core: register with the one that is running (it needs its own token in `GRPC__TOKEN`). The core turns `SO_REUSEPORT` off, so a second core that binds the *same* address (for example `127.0.0.1:3774` twice) exits instead of sharing it. This is not a full guarantee: on macOS a second core can still bind `0.0.0.0:3774` or `localhost:3774` while another holds `127.0.0.1:3774`, and connections then go to whichever socket matches best. The port check before spawning is what actually prevents the second core.
+5. If `:3774` already accepts connections before you spawn, do not spawn a second core: register with the one that is running (it needs its own token in `GRPC__TOKEN`). The core turns `SO_REUSEPORT` off, so a second core that binds the *same* address (for example `127.0.0.1:3774` twice) exits instead of sharing it. This is not a full guarantee: on macOS a second core can still bind `0.0.0.0:3774` or `127.0.0.1:3774` while another holds `127.0.0.1:3774`, and connections then go to whichever socket matches best. The port check before spawning is what actually prevents the second core.
 6. Install handlers for SIGINT, SIGTERM, SIGHUP (terminal closed) and, outside Windows, SIGQUIT before (or right after) you spawn, and kill the child on exit. A signal during startup must not leave a core running: it would hold the port with a token nobody knows, and the next launch would get `UNAUTHENTICATED`.
 7. Wait for `:3774` to accept TCP connections (poll every 500ms, timeout 30s). If the child exits first, fail at once with its exit code; do not wait for the timeout.
 8. On any of those signals after registration: call `UnregisterAgent`, then exit

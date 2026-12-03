@@ -75,6 +75,8 @@ The core's registration port (`:3774`) can register, re-register and remove agen
 
 You only touch it in two cases:
 
+The SDK always talks to the core on `127.0.0.1`: if you set `coreAddress: "localhost:3774"`, it dials `127.0.0.1:3774`, because `localhost` can resolve to `::1`, which may belong to a different process.
+
 - **You run the core yourself** (`bindu serve --grpc`), for example to share one core between agents. Start the core with `GRPC__TOKEN=<secret>` and run your agent with the same `GRPC__TOKEN`. The SDK sees the port is taken, starts no second core, and registers with yours. Without the right token you get `Registration failed: ... UNAUTHENTICATED`.
 - **The core is on another machine.** The core requires a token of at least 32 characters there (for example `openssl rand -base64 32`). The token travels unencrypted, so keep that link on a private network.
 
@@ -122,7 +124,7 @@ interface BinduConfig {
   capabilities?: Capabilities;       // Streaming, push notifications, etc.
   kind?: "agent" | "team" | "workflow"; // Default: "agent"
   execution_cost?: ExecutionCost;    // x402 payment configuration
-  coreAddress?: string;              // Core gRPC address (default: "localhost:3774")
+  coreAddress?: string;              // Core gRPC address (default: "127.0.0.1:3774")
   callbackPort?: number;             // Handler port (default: auto-assigned)
   extra_metadata?: Record<string, string>;
   debug_mode?: boolean;

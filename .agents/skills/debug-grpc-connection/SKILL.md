@@ -68,12 +68,12 @@ Filter for the `[bindu-core]` prefix. Meaningful signals:
 
 ```bash
 # List services — confirms the core is accepting connections
-grpcurl -plaintext -proto proto/agent_handler.proto localhost:3774 list
+grpcurl -plaintext -proto proto/agent_handler.proto 127.0.0.1:3774 list
 
 # Synthetic heartbeat — confirms the service is bound
 grpcurl -plaintext -proto proto/agent_handler.proto \
   -d '{"agent_id":"test","timestamp":1234567890}' \
-  localhost:3774 bindu.grpc.BinduService.Heartbeat
+  127.0.0.1:3774 bindu.grpc.BinduService.Heartbeat
 ```
 
 If the core has `GRPC__TOKEN` set (always true for a core the TypeScript SDK spawned), add `-H "authorization: Bearer $GRPC__TOKEN"` or the call fails with `UNAUTHENTICATED`. A core spawned by the SDK uses a random per-launch token you cannot see; to probe it, set `GRPC__TOKEN` yourself before starting the SDK, and the SDK uses that one.

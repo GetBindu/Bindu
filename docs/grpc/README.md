@@ -73,7 +73,7 @@ Start the gRPC server and verify it's alive:
 uv run bindu serve --grpc
 
 # In another terminal:
-grpcurl -plaintext localhost:3774 list
+grpcurl -plaintext 127.0.0.1:3774 list
 # → bindu.grpc.AgentHandler
 # → bindu.grpc.BinduService
 ```
@@ -87,9 +87,9 @@ grpcurl -plaintext -emit-defaults \
   -d '{
     "config_json": "{\"author\":\"test@example.com\",\"name\":\"test-agent\",\"description\":\"Test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}",
     "skills": [],
-    "grpc_callback_address": "localhost:50052"
+    "grpc_callback_address": "127.0.0.1:50052"
   }' \
-  localhost:3774 bindu.grpc.BinduService.RegisterAgent
+  127.0.0.1:3774 bindu.grpc.BinduService.RegisterAgent
 
 # → {"success": true, "agentId": "...", "did": "did:bindu:...", "agentUrl": "http://localhost:3773"}
 ```

@@ -203,17 +203,17 @@ If the core has a token, add `-H "authorization: Bearer $GRPC__TOKEN"` to each c
 
 ```bash
 # List services
-grpcurl -plaintext -import-path proto -proto agent_handler.proto localhost:3774 list
+grpcurl -plaintext -import-path proto -proto agent_handler.proto 127.0.0.1:3774 list
 
 # Heartbeat
 grpcurl -plaintext -emit-defaults \
   -proto proto/agent_handler.proto -import-path proto \
   -d '{"agent_id": "test", "timestamp": 1711234567890}' \
-  localhost:3774 bindu.grpc.BinduService.Heartbeat
+  127.0.0.1:3774 bindu.grpc.BinduService.Heartbeat
 
 # RegisterAgent
 grpcurl -plaintext -emit-defaults \
   -proto proto/agent_handler.proto -import-path proto \
-  -d '{"config_json": "{\"author\":\"test@example.com\",\"name\":\"test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}", "skills": [], "grpc_callback_address": "localhost:50052"}' \
-  localhost:3774 bindu.grpc.BinduService.RegisterAgent
+  -d '{"config_json": "{\"author\":\"test@example.com\",\"name\":\"test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}", "skills": [], "grpc_callback_address": "127.0.0.1:50052"}' \
+  127.0.0.1:3774 bindu.grpc.BinduService.RegisterAgent
 ```
