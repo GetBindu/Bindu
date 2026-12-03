@@ -30,6 +30,21 @@ class OwnershipError(Exception):
     """
 
 
+# Upper bound on ``reference_task_ids`` per message. Clients reference the
+# task they are following up on (the gateway sends one id), so 64 leaves
+# ample headroom while bounding the history the worker assembles and the
+# size of the ownership lookup.
+MAX_REFERENCE_TASK_IDS = 64
+
+
+class ReferenceLimitError(ValueError):
+    """Raised when a message lists more ``reference_task_ids`` than allowed.
+
+    The message is safe to return to clients: it states the limit and
+    nothing else. Handlers should map it to an invalid-params error.
+    """
+
+
 class Storage(ABC, Generic[ContextT]):
     """Abstract storage interface for A2A protocol task and context management.
 
@@ -85,9 +100,11 @@ class Storage(ABC, Generic[ContextT]):
         allowed; a ``None``-owned task continued by an authenticated caller
         is refused, consistent with ``get_task``.
 
-        Every id in ``message["reference_task_ids"]`` that names an existing
-        task must also be owned by ``caller_did`` (same ``None == None`` rule),
-        or ``OwnershipError`` is raised before any write. An id that names no
+        ``message["reference_task_ids"]`` may list at most
+        ``MAX_REFERENCE_TASK_IDS`` ids (``ReferenceLimitError`` otherwise) and
+        is de-duplicated in order. Every id that names an existing task must
+        also be owned by ``caller_did`` (same ``None == None`` rule), or
+        ``OwnershipError`` is raised before any write. An id that names no
         task is accepted, as before: there is nothing to read, and the worker
         re-checks ownership when it loads referenced history.
 
@@ -110,7 +127,12 @@ class Storage(ABC, Generic[ContextT]):
                 Callers translate this to a not-found JSON-RPC response, so
                 the refusal carries none of the resource's data or state. It
                 does not hide existence: an id that is already taken is
-                refused, while an unused id creates a new task.
+                refused, while an unused id creates a new task. The "before
+                any write" guarantee covers storage only; work a caller does
+                before calling ``submit_task`` (for example validating a push
+                config, which may resolve the webhook host) still happens.
+            ReferenceLimitError: If ``reference_task_ids`` is over the limit
+                (raised before any storage access).
             ValueError: If the existing task is in a terminal state (immutable).
         """
 

@@ -518,12 +518,17 @@ class ManifestWorker(Worker):
             # Only history from tasks with the same owner as this task is
             # used (None == None in dev mode). Storage refuses foreign
             # references at submit time; this covers rows stored before that
-            # check existed and ids that were unused at submit time.
+            # check existed and ids that were unused at submit time. If the
+            # current task is gone, its owner is unknown: use no references.
             task_owner = await self.storage.get_task_owner(task["id"])
+            if task_owner is None and await self.storage.load_task(task["id"]) is None:
+                reference_task_ids = []
+            # Load each referenced task once, in the order first listed.
+            unique_ids = dict.fromkeys(
+                UUID(ref) if isinstance(ref, str) else ref for ref in reference_task_ids
+            )
             referenced_messages: list[Message] = []
-            for task_id in reference_task_ids:
-                # Ensure task_id is UUID object
-                task_id_uuid = UUID(task_id) if isinstance(task_id, str) else task_id
+            for task_id_uuid in unique_ids:
                 ref_task = await self.storage.load_task(task_id_uuid)
                 if ref_task is None:
                     continue

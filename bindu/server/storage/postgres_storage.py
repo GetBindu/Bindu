@@ -55,6 +55,7 @@ from .helpers import (
     validate_uuid_type,
 )
 from .helpers.db_operations import get_current_utc_timestamp, prepare_jsonb_value
+from .helpers.normalization import limit_reference_task_ids
 from .schema import (
     contexts_table,
     task_feedback_table,
@@ -371,6 +372,7 @@ class PostgresStorage(Storage[dict[str, Any]]):
         message = normalize_message_uuids(
             message, task_id=task_id, context_id=context_id
         )
+        message = limit_reference_task_ids(message)
 
         self._ensure_connected()
 
