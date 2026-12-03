@@ -25,12 +25,12 @@ logger = get_logger("bindu.grpc.registry")
 
 #: An entry counts as live while its last heartbeat is younger than this.
 #: SDKs heartbeat every 30s, so 90s tolerates two missed beats. A stale entry
-#: (SDK crashed without unregistering) can be taken over by a new registration.
+#: (SDK stopped without unregistering) no longer blocks its name or id.
 LIVE_HEARTBEAT_WINDOW = timedelta(seconds=90)
 
 
 class RegistrationConflictError(Exception):
-    """A live agent already owns this name or agent_id."""
+    """A live agent with a different author already holds this name or id."""
 
 
 def name_key(name: str) -> str:
@@ -85,16 +85,20 @@ class AgentRegistry:
     def _find_conflict_locked(
         self,
         agent_id: str,
-        grpc_callback_address: str,
         name: str | None,
         author: str | None,
     ) -> RegisteredAgent | None:
-        """Return a live entry this registration would hijack, if any.
+        """Return a live entry with another author that shares the id or name.
 
-        A registration may replace an entry only when it comes from the same
-        owner: same author and same callback address. Anything else that
-        shares the agent_id or the name (and therefore the DID key folder)
-        with a live agent is a takeover attempt. Caller must hold the lock.
+        This is a collision guard, not an ownership check. Author, name and
+        agent_id are all chosen by the caller, so anyone who can call the
+        port can copy them; whoever can call the port administers this core.
+        What the guard prevents is two different agents that happen to pick
+        the same name (and so the same DID key folder) running at once.
+
+        The same author may re-register a live name or id, from the same or
+        a new callback address (for example, after a restart). Caller must
+        hold the lock.
         """
         now = datetime.now(timezone.utc)
         wanted_name = name_key(name) if name is not None else None
@@ -107,12 +111,7 @@ class AgentRegistry:
                 and entry.name is not None
                 and name_key(entry.name) == wanted_name
             )
-            if not (same_id or same_name):
-                continue
-            if (
-                entry.author != author
-                or entry.grpc_callback_address != grpc_callback_address
-            ):
+            if (same_id or same_name) and entry.author != author:
                 return entry
         return None
 
@@ -123,15 +122,13 @@ class AgentRegistry:
         name: str | None = None,
         author: str | None = None,
     ) -> None:
-        """Raise if a live agent with another owner holds this id or name.
+        """Raise if a live agent with a different author holds this id or name.
 
         Raises:
             RegistrationConflictError: The id or name is taken.
         """
         with self._lock:
-            conflict = self._find_conflict_locked(
-                agent_id, grpc_callback_address, name, author
-            )
+            conflict = self._find_conflict_locked(agent_id, name, author)
         if conflict is not None:
             self._refuse(agent_id, grpc_callback_address, name, conflict)
 
@@ -146,7 +143,7 @@ class AgentRegistry:
             f"Refused registration of agent '{name}' (id={agent_id}, "
             f"callback={grpc_callback_address}): agent '{conflict.name}' "
             f"(id={conflict.agent_id}, callback={conflict.grpc_callback_address}) "
-            "is live with a different author or callback"
+            "is live with a different author"
         )
         raise RegistrationConflictError(
             f"Agent name or id is already registered by a live agent "
@@ -161,10 +158,11 @@ class AgentRegistry:
         name: str | None = None,
         author: str | None = None,
     ) -> RegisteredAgent:
-        """Register a new remote agent.
+        """Register a remote agent, replacing earlier entries for it.
 
-        Re-registering the same agent (same author and callback) replaces the
-        old entry. A live entry owned by someone else is never replaced.
+        Re-registering with the same author replaces the old entry, even from
+        a new callback address (a restarted SDK). Entries that share the name
+        or id are dropped, so only one entry per key folder remains.
 
         Args:
             agent_id: UUID string of the agent.
@@ -177,8 +175,8 @@ class AgentRegistry:
             The RegisteredAgent entry.
 
         Raises:
-            RegistrationConflictError: A live agent with a different author or
-                callback already holds this agent_id or name.
+            RegistrationConflictError: A live agent with a different author
+                already holds this agent_id or name.
         """
         entry = RegisteredAgent(
             agent_id=agent_id,
@@ -187,24 +185,33 @@ class AgentRegistry:
             name=name,
             author=author,
         )
+        replaced: list[RegisteredAgent] = []
         with self._lock:
-            conflict = self._find_conflict_locked(
-                agent_id, grpc_callback_address, name, author
-            )
+            conflict = self._find_conflict_locked(agent_id, name, author)
             if conflict is None:
-                # Drop stale entries that shared this name, so a revived
-                # stale SDK cannot later collide with the new owner.
-                if name is not None:
-                    wanted = name_key(name)
-                    for stale_id in [
-                        e.agent_id
-                        for e in self._agents.values()
-                        if e.name is not None and name_key(e.name) == wanted
-                    ]:
-                        self._agents.pop(stale_id, None)
+                wanted = name_key(name) if name is not None else None
+                for old in list(self._agents.values()):
+                    same_name = (
+                        wanted is not None
+                        and old.name is not None
+                        and name_key(old.name) == wanted
+                    )
+                    if old.agent_id == agent_id or same_name:
+                        replaced.append(self._agents.pop(old.agent_id))
                 self._agents[agent_id] = entry
         if conflict is not None:
             self._refuse(agent_id, grpc_callback_address, name, conflict)
+        for old in replaced:
+            if old.author != author:
+                logger.info(
+                    f"Agent {agent_id} replaced stale entry {old.agent_id} "
+                    f"(no heartbeat within {LIVE_HEARTBEAT_WINDOW.seconds}s)"
+                )
+            elif old.grpc_callback_address != grpc_callback_address:
+                logger.info(
+                    f"Agent {agent_id} re-registered: callback moved from "
+                    f"{old.grpc_callback_address} to {grpc_callback_address}"
+                )
         logger.info(
             f"Registered agent {agent_id} with callback at {grpc_callback_address}"
         )
