@@ -20,14 +20,13 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "yaml" ;
-import { resolveCoreToken } from "./auth";
 import {
   CorePortInUseError,
   LOOPBACK_HOST,
   STOP_SIGNALS,
   addressPort,
   launchCore,
-  normalizeCoreAddress,
+  planCoreConnection,
 } from "./core-launcher";
 import { registerAgent, sendHeartbeat, unregisterAgent } from "./client";
 import { startAgentHandlerServer } from "./server";
@@ -136,7 +135,11 @@ export async function bindufy(
 ): Promise<RegistrationResult> {
   // 127.0.0.1, not "localhost": the core binds IPv4 loopback, and
   // "localhost" may resolve to ::1, which can belong to another process.
-  const coreAddress = normalizeCoreAddress(config.coreAddress);
+  // A non-loopback core is someone else's: no local core, and only a token
+  // the user supplied (GRPC__TOKEN) is sent there.
+  const plan = planCoreConnection(config.coreAddress);
+  const coreAddress = plan.address;
+  const coreToken = plan.token;
   const callbackPort = config.callbackPort || 0; // 0 = auto-assign
 
   // Determine the caller's directory for skill resolution
@@ -152,9 +155,9 @@ export async function bindufy(
     ? parseInt(new URL(config.deployment.url).port || "3773")
     : 3773;
 
-  // Shared secret for the core's registration port: fresh per launch,
-  // handed to the core via env (never argv) and sent on every call.
-  const coreToken = resolveCoreToken();
+  // coreToken (from the plan above) is the shared secret for the core's
+  // registration port: for a local core, fresh per launch and handed to the
+  // core via env (never argv); it is sent on every call.
 
   // On SIGINT (Ctrl+C), SIGTERM, SIGHUP (terminal closed) or SIGQUIT:
   // unregister (so a restart finds the name free at once), stop the handler
@@ -183,14 +186,18 @@ export async function bindufy(
     process.on(signal, () => void shutdown());
   }
 
-  try {
-    await launchCore(grpcPort, httpPort, coreToken, { handleSignals: false });
-  } catch (err: any) {
-    if (!(err instanceof CorePortInUseError)) {
-      throw err;
+  if (plan.spawnLocalCore) {
+    try {
+      await launchCore(grpcPort, httpPort, coreToken, { handleSignals: false });
+    } catch (err: any) {
+      if (!(err instanceof CorePortInUseError)) {
+        throw err;
+      }
+      // A core is already listening on that port: register with it.
+      console.log(`  ${err.message}`);
     }
-    // A core is already listening on that port: register with it.
-    console.log(`  ${err.message}`);
+  } else {
+    console.log(`  Using the Bindu core at ${coreAddress} (no local core started)`);
   }
 
   // Step 2: Start AgentHandler gRPC server (receives HandleMessages from core)

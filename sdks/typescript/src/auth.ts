@@ -28,8 +28,9 @@ export const CORE_TOKEN_ENV = "GRPC__TOKEN";
 export function resolveCoreToken(
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const configured = env[CORE_TOKEN_ENV];
-  if (configured && configured.length > 0) {
+  // Trimmed like the core does, so both sides compare the same value.
+  const configured = (env[CORE_TOKEN_ENV] ?? "").trim();
+  if (configured.length > 0) {
     return configured;
   }
   return randomBytes(32).toString("base64url");

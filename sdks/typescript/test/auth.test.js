@@ -20,6 +20,8 @@ const {
   CorePortInUseError,
   normalizeCoreAddress,
   addressPort,
+  isLoopbackAddress,
+  planCoreConnection,
 } = require("../dist/core-launcher");
 const { registerAgent, sendHeartbeat, unregisterAgent } = require("../dist/client");
 
@@ -429,6 +431,15 @@ test("the core address defaults to 127.0.0.1 and never dials 'localhost'", () =>
   assert.equal(normalizeCoreAddress("127.0.0.1:3774"), "127.0.0.1:3774");
   assert.equal(normalizeCoreAddress("10.0.0.5:3774"), "10.0.0.5:3774");
   assert.equal(normalizeCoreAddress("[::1]:3774"), "[::1]:3774");
+  assert.equal(normalizeCoreAddress("localhost"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("localhost.:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("LOCALHOST.:5"), "127.0.0.1:5");
+  assert.equal(normalizeCoreAddress("dns:///localhost:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("dns:localhost:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("DNS://8.8.8.8/localhost:6"), "127.0.0.1:6");
+  assert.equal(normalizeCoreAddress("agent.localhost:7"), "127.0.0.1:7");
+  assert.equal(normalizeCoreAddress("dns:///core.example.com:443"), "core.example.com:443");
+  assert.equal(normalizeCoreAddress("notlocalhost:1"), "notlocalhost:1");
   assert.equal(addressPort("[::1]:3999"), 3999);
   assert.equal(addressPort("127.0.0.1:4000"), 4000);
 });
@@ -455,6 +466,54 @@ async function ipv6Trap(port) {
   return trap;
 }
 
+test("planCoreConnection: local core for loopback, user token only for remote", () => {
+  const local = planCoreConnection("localhost.:4000", {});
+  assert.equal(local.address, "127.0.0.1:4000");
+  assert.equal(local.spawnLocalCore, true);
+  assert.equal(Buffer.from(local.token, "base64url").length, 32);
+  assert.equal(planCoreConnection(undefined, { GRPC__TOKEN: " t " }).token, "t");
+  assert.equal(isLoopbackAddress("127.0.0.1:1"), true);
+  assert.equal(isLoopbackAddress("[::1]:1"), true);
+  assert.equal(isLoopbackAddress("10.0.0.5:1"), false);
+
+  assert.throws(() => planCoreConnection("192.0.2.10:3774", {}), /GRPC__TOKEN/);
+  assert.throws(() => planCoreConnection("core.example.com:3774", { GRPC__TOKEN: "  " }), /not on this machine/);
+  const remote = planCoreConnection("core.example.com:3774", { GRPC__TOKEN: "operator-token" });
+  assert.deepEqual(remote, {
+    address: "core.example.com:3774",
+    token: "operator-token",
+    spawnLocalCore: false,
+  });
+});
+
+test("bindufy() with a remote coreAddress and no GRPC__TOKEN starts nothing", async () => {
+  const { binDir, pidFile } = fakeSlowCore();
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, FAKE_CORE_PIDFILE: pidFile };
+  delete env.GRPC__TOKEN;
+  const script = `
+    require(${DIST}).bindufy({
+      author: "dev@example.com",
+      name: "remote-agent",
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "192.0.2.10:3774",
+    }, async () => "ok").catch((e) => { console.error("FAILED " + e.message); process.exit(4); });
+  `;
+  try {
+    const result = await new Promise((resolve) => {
+      const child = spawn(process.execPath, ["-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", (d) => (output += d));
+      child.stderr.on("data", (d) => (output += d));
+      child.once("exit", (code) => resolve({ code, output }));
+    });
+    assert.equal(result.code, 4, result.output);
+    assert.match(result.output, /not on this machine.*GRPC__TOKEN/s);
+    assert.equal(fs.existsSync(pidFile), false, "a local core was started");
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
 test("isPortOpen probes 127.0.0.1, not whatever listens on [::1]", async (t) => {
   const port = await freePort();
   const trap = await ipv6Trap(port);
@@ -467,7 +526,14 @@ test("isPortOpen probes 127.0.0.1, not whatever listens on [::1]", async (t) => 
   }
 });
 
-test("bindufy('localhost:<port>') dials 127.0.0.1; a [::1] listener gets nothing", async (t) => {
+for (const spelling of [
+  "localhost:PORT",
+  "localhost.:PORT",
+  "LOCALHOST.:PORT",
+  "dns:///localhost:PORT",
+  "dns:localhost:PORT",
+]) {
+test(`bindufy('${spelling}') dials 127.0.0.1; a [::1] listener gets nothing`, async (t) => {
   const token = resolveCoreToken({});
   const core = await startFakeCore(token);
   const trap = await ipv6Trap(core.port);
@@ -480,7 +546,7 @@ test("bindufy('localhost:<port>') dials 127.0.0.1; a [::1] listener gets nothing
       author: "dev@example.com",
       name: "loopback-agent",
       deployment: { url: "http://127.0.0.1:3826", expose: true },
-      coreAddress: "localhost:${core.port}",
+      coreAddress: "${spelling.replace("PORT", String(core.port))}",
     }, async () => "ok").then(() => console.log("READY"));
   `;
   const child = spawn(process.execPath, ["-e", script], {
@@ -516,3 +582,4 @@ test("bindufy('localhost:<port>') dials 127.0.0.1; a [::1] listener gets nothing
     core.server.forceShutdown();
   }
 });
+}

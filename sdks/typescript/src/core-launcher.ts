@@ -12,7 +12,7 @@
 import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
 import * as os from "os";
-import { CORE_TOKEN_ENV } from "./auth";
+import { CORE_TOKEN_ENV, resolveCoreToken } from "./auth";
 
 /**
  * The address the SDK uses for the core: IPv4 loopback, never the name
@@ -25,18 +25,79 @@ export const LOOPBACK_HOST = "127.0.0.1";
 /** Default core address. */
 export const DEFAULT_CORE_ADDRESS = `${LOOPBACK_HOST}:3774`;
 
+/** True for `localhost`, `localhost.`, `x.localhost`, in any case. */
+function isLocalhostName(host: string): boolean {
+  const name = host.toLowerCase().replace(/\.+$/, "");
+  return name === "localhost" || name.endsWith(".localhost");
+}
+
 /**
  * Return the address to dial for a configured core address.
  *
- * Unset → `127.0.0.1:3774`. A host of `localhost` (any case) becomes
- * `127.0.0.1`, keeping the port. Other hosts are left alone.
+ * Unset → `127.0.0.1:3774`. A `dns:` / `dns:///` / `dns://<authority>/`
+ * scheme is removed; a host that names localhost (any case, trailing dot,
+ * `*.localhost`) becomes `127.0.0.1`; a missing port becomes 3774. Other
+ * hosts are returned as `host:port`, IPv6 literals as `[addr]:port`.
  */
 export function normalizeCoreAddress(address?: string): string {
-  if (!address) return DEFAULT_CORE_ADDRESS;
-  const match = address.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
-  if (!match) return address;
-  const host = match[1].toLowerCase() === "localhost" ? LOOPBACK_HOST : match[1];
-  return `${host}:${match[2]}`;
+  let rest = (address ?? "").trim();
+  if (!rest) return DEFAULT_CORE_ADDRESS;
+  if (rest.toLowerCase().startsWith("dns:")) {
+    rest = rest.slice(4);
+    if (rest.startsWith("//")) {
+      const slash = rest.indexOf("/", 2);
+      rest = slash >= 0 ? rest.slice(slash + 1) : "";
+    }
+  }
+  const match = rest.match(/^(\[[^\]]+\]|[^:]*)(?::(\d+))?$/);
+  if (!match || !match[1]) return address as string;
+  const port = match[2] ?? "3774";
+  const host = isLocalhostName(match[1]) ? LOOPBACK_HOST : match[1];
+  return `${host}:${port}`;
+}
+
+/** True when a normalised `host:port` points at this machine's loopback. */
+export function isLoopbackAddress(address: string): boolean {
+  const host = address.replace(/:\d+$/, "");
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "[::1]";
+}
+
+/** How bindufy() reaches its core. */
+export interface CoreConnectionPlan {
+  /** Address to dial (normalised). */
+  address: string;
+  /** Bearer token to send. */
+  token: string;
+  /** Whether to start a local core (only for a loopback address). */
+  spawnLocalCore: boolean;
+}
+
+/**
+ * Decide address, token and whether to spawn a core for `coreAddress`.
+ *
+ * A loopback address gets a local core and a per-launch token (or
+ * GRPC__TOKEN). Any other address is someone else's core: no local core is
+ * started, and only a token you supplied in GRPC__TOKEN is sent there.
+ *
+ * @throws Error for a non-loopback address without GRPC__TOKEN.
+ */
+export function planCoreConnection(
+  coreAddress?: string,
+  env: NodeJS.ProcessEnv = process.env
+): CoreConnectionPlan {
+  const address = normalizeCoreAddress(coreAddress);
+  if (isLoopbackAddress(address)) {
+    return { address, token: resolveCoreToken(env), spawnLocalCore: true };
+  }
+  const supplied = (env[CORE_TOKEN_ENV] ?? "").trim();
+  if (!supplied) {
+    throw new Error(
+      `coreAddress ${address} is not on this machine, so bindufy() will not ` +
+        "start a local core or make up a token for it. Set GRPC__TOKEN to the " +
+        "token of the Bindu core at that address."
+    );
+  }
+  return { address, token: supplied, spawnLocalCore: false };
 }
 
 /** Port of a `host:port` address (3774 if none can be read). */
