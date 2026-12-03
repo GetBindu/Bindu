@@ -24,6 +24,7 @@ from uuid import UUID
 
 from bindu.common.protocol.types import (
     ContextNotFoundError,
+    InternalError,
     InvalidParamsError,
     SendMessageRequest,
     SendMessageResponse,
@@ -36,7 +37,9 @@ from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 from bindu.utils.notifications import (
     INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
     InvalidPushConfigError,
+    WebhookBusyError,
 )
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
@@ -47,6 +50,8 @@ from bindu.server.storage.base import OwnershipError, ReferenceLimitError
 
 # JSON-RPC 2.0 "Invalid params" — https://www.jsonrpc.org/specification#error_object
 INVALID_PARAMS_CODE = -32602
+# JSON-RPC 2.0 "Internal error", used when the webhook pool is full.
+WEBHOOK_BUSY_CODE = -32603
 
 logger = get_logger("bindu.server.handlers.message_handlers")
 
@@ -180,7 +185,9 @@ class MessageHandlers:
         config = request_params.get("configuration", {})
         push_config = config.get("push_notification_config")
         if push_config and self.push_manager and self.push_manager.is_push_supported():
-            await self.push_manager.validate_push_config(push_config)
+            # The returned config is marked as checked, so registration below
+            # doesn't resolve the hostname a second time.
+            push_config = await self.push_manager.validate_push_config(push_config)
 
         task: Task = await self.storage.submit_task(
             context_id, message, caller_did=caller_did
@@ -203,9 +210,10 @@ class MessageHandlers:
                 await self.push_manager.register_push_config(
                     task["id"], push_config, persist=is_long_running
                 )
-            except InvalidPushConfigError as exc:
-                # Validated above, so only a DNS change in between gets here.
-                # The task is already stored: run it without push.
+            except (InvalidPushConfigError, WebhookBusyError) as exc:
+                # Normally validated above, so this only happens when push
+                # support changed in between. The task is already stored:
+                # run it without push.
                 logger.warning(
                     "Push notification config rejected after task submit",
                     task_id=str(task["id"]),
@@ -279,6 +287,14 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
+            )
         except InvalidPushConfigError as exc:
             logger.warning("Rejected push notification config", reason=str(exc))
             return self.error_response_creator(
@@ -332,6 +348,14 @@ class MessageHandlers:
                 request["id"],
                 ContextNotFoundError,
                 "Context not found",
+            )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
             )
         except InvalidPushConfigError as exc:
             logger.warning("Rejected push notification config", reason=str(exc))

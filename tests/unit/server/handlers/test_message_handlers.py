@@ -14,7 +14,11 @@ from bindu.server.errors import MalformedContextIdError
 from bindu.settings import app_settings
 from bindu.server.handlers.message_handlers import MessageHandlers
 from bindu.server.notifications.push_manager import PushNotificationManager
-from bindu.utils.notifications import INVALID_PUSH_CONFIG_MESSAGE
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
+    WebhookBusyError,
+)
 
 
 class TestMessageHandlers:
@@ -216,8 +220,13 @@ class TestMessageHandlers:
 
         await handler._submit_and_schedule_task(request_params)
 
+        # Registration gets the config validate_push_config returned (marked
+        # as checked), not the raw request dict.
+        mock_push_manager.validate_push_config.assert_awaited_once_with(push_config)
         mock_push_manager.register_push_config.assert_called_once_with(
-            task_id, push_config, persist=True
+            task_id,
+            mock_push_manager.validate_push_config.return_value,
+            persist=True,
         )
 
     @staticmethod
@@ -290,8 +299,8 @@ class TestMessageHandlers:
         ) as mock_getaddrinfo:
             await handler._submit_and_schedule_task(request_params)
 
-        # Checked before the task is stored, and again when it is registered.
-        assert mock_getaddrinfo.call_count == 2
+        # Checked once, before the task is stored; registration reuses it.
+        assert mock_getaddrinfo.call_count == 1
         assert push_manager.get_push_config(task_id) is not None
         storage.save_webhook_config.assert_called_once()
 
@@ -957,5 +966,22 @@ class TestPushConfigValidatedBeforeSubmit:
         assert response["error"]["code"] == -32602
         assert response["error"]["message"] == INVALID_PUSH_CONFIG_MESSAGE
         assert "169.254" not in json.dumps(response)
+        storage.submit_task.assert_not_called()
+        scheduler.run_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_full_webhook_pool_rejects_before_submit(self, method):
+        """A full webhook pool gets a clean, retryable error and stores nothing."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        handler, request = self._handler(storage, scheduler)
+        handler.push_manager.validate_push_config = AsyncMock(
+            side_effect=WebhookBusyError("All webhook lookup slots are in use.")
+        )
+
+        response = await getattr(handler, method)(request)
+
+        assert response["error"]["code"] == -32603
+        assert response["error"]["message"] == WEBHOOK_BUSY_MESSAGE
         storage.submit_task.assert_not_called()
         scheduler.run_task.assert_not_called()
