@@ -374,11 +374,45 @@ class X402Settings(BaseSettings):
     extension_uri: str = "https://github.com/google-a2a/a2a-x402/v0.1"
 
     # Protected methods that require payment
-    # Similar to auth's public_endpoints, this defines which JSON-RPC methods need payment
+    # Similar to auth's public_endpoints, this defines which JSON-RPC methods need payment.
+    # Every method that creates or runs a task must be listed: message/stream runs
+    # the same task as message/send and returns the same output over SSE.
+    # To make streaming free, set X402__PROTECTED_METHODS='["message/send"]'.
+    # Names must match exactly, and only task-creating methods may be listed;
+    # anything else is refused when settings load (see the validator below).
     protected_methods: list[str] = [
         "message/send",  # Creating new tasks requires payment
-        # "message/stream",  # Uncomment if streaming should require payment
+        "message/stream",  # Same task as message/send, delivered over SSE
     ]
+
+    @field_validator("protected_methods")
+    @classmethod
+    def _only_task_creating_methods(cls, value: list[str]) -> list[str]:
+        """Refuse entries that would charge nothing or never settle.
+
+        A name that is not an exact JSON-RPC method (case and spaces count)
+        protects nothing. A method that does not run a task cannot be settled,
+        because settlement happens when the task runs: its payment would be
+        verified, its authorization used up, and never collected.
+        """
+        handlers: dict[str, str] = AgentSettings.model_fields["method_handlers"].default
+        unknown = [m for m in value if m not in handlers]
+        if unknown:
+            raise ValueError(
+                f"X402__PROTECTED_METHODS lists unknown JSON-RPC method(s) {unknown!r}. "
+                f"Names must match exactly; known methods: {sorted(handlers)}"
+            )
+        chargeable = {
+            m for m, h in handlers.items() if h in ("send_message", "stream_message")
+        }
+        not_chargeable = [m for m in value if m not in chargeable]
+        if not_chargeable:
+            raise ValueError(
+                f"X402__PROTECTED_METHODS lists {not_chargeable!r}, which do not run a "
+                f"task, so a payment for them would never be settled. Only "
+                f"{sorted(chargeable)} can be charged."
+            )
+        return value
 
     # Metadata keys
     meta_status_key: str = "x402.payment.status"
@@ -593,6 +627,11 @@ class AuthSettings(BaseSettings):
 
     # Enable/disable authentication
     enabled: bool = False
+
+    # Let anonymous callers use tasks/list and contexts/list on an agent
+    # bound beyond loopback. Without an identity those calls return every
+    # caller's rows, so they are refused there unless this is true.
+    allow_anonymous_list: bool = False
 
     # Authentication provider
     provider: str = "hydra"

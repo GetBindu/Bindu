@@ -117,6 +117,9 @@ class TaskManager:
     scheduler: Scheduler
     storage: Storage[Any]
     manifest: Any | None = None  # AgentManifest for creating workers
+    # Whether callers without an identity may use tasks/list and
+    # contexts/list. BinduApplication decides it at startup from its bind.
+    anonymous_list_allowed: bool = False
 
     _aexit_stack: AsyncExitStack | None = field(default=None, init=False)
     _workers: list[ManifestWorker] = field(default_factory=list, init=False)
@@ -166,10 +169,12 @@ class TaskManager:
             scheduler=self.scheduler,
             storage=self.storage,
             error_response_creator=self._create_error_response,
+            anonymous_list_allowed=self.anonymous_list_allowed,
         )
         self._context_handlers = ContextHandlers(
             storage=self.storage,
             error_response_creator=self._create_error_response,
+            anonymous_list_allowed=self.anonymous_list_allowed,
         )
 
         return self

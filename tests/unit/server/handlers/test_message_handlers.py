@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from datetime import datetime, timezone
 from typing import cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from bindu.common.protocol.types import Task
 from bindu.server.errors import MalformedContextIdError
@@ -434,6 +434,178 @@ class TestMessageHandlers:
         assert captured["request_id"] == "req-bad-ctx"
 
 
+class TestPaymentContextNotStored:
+    """_payment_context goes to the scheduler only, never into storage."""
+
+    @staticmethod
+    def _copying_storage():
+        """InMemoryStorage that deep-copies the message at submit, as a
+        database backend effectively does when it serializes the row."""
+        import copy
+
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        class CopyingStorage(InMemoryStorage):
+            async def submit_task(self, context_id, message, caller_did=None):
+                return await super().submit_task(
+                    context_id, copy.deepcopy(message), caller_did=caller_did
+                )
+
+        return CopyingStorage()
+
+    @staticmethod
+    def _params(task_id, context_id, payment_ctx):
+        return {
+            "message": {
+                "message_id": str(uuid4()),
+                "task_id": str(task_id),
+                "context_id": str(context_id),
+                "kind": "message",
+                "role": "user",
+                "parts": [{"kind": "text", "text": "hi"}],
+                "metadata": {"_payment_context": payment_ctx, "keep": 1},
+            }
+        }
+
+    @staticmethod
+    def _assert_clean(task):
+        for message in task["history"]:
+            assert "_payment_context" not in message.get("metadata", {})
+        assert "_payment_context" not in json.dumps(MessageHandlers._to_jsonable(task))
+
+    @pytest.mark.asyncio
+    async def test_new_task_and_continuation(self):
+        storage = self._copying_storage()
+        scheduler = AsyncMock()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+        )
+        task_id, context_id = uuid4(), uuid4()
+
+        first_ctx = {"session_id": "first"}
+        created, _ = await handler._submit_and_schedule_task(
+            self._params(task_id, context_id, first_ctx)
+        )
+        await storage.update_task(task_id, state="input-required")
+
+        second_ctx = {"session_id": "second"}
+        continued, _ = await handler._submit_and_schedule_task(
+            self._params(task_id, context_id, second_ctx)
+        )
+
+        stored = await storage.load_task(task_id)
+        assert stored is not None
+        assert len(stored["history"]) == 2
+        assert [m["metadata"] for m in stored["history"]] == [{"keep": 1}] * 2
+        for task in (created, continued, stored):
+            self._assert_clean(task)
+
+        sent = [c.args[0] for c in scheduler.run_task.await_args_list]
+        assert [p["payment_context"] for p in sent] == [first_ctx, second_ctx]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("metadata", ["not-a-dict", ["x"]])
+    async def test_non_dict_metadata_replaced_before_storage(self, metadata):
+        from unittest.mock import patch
+
+        storage = self._copying_storage()
+        scheduler = AsyncMock()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+        )
+        task_id, context_id = uuid4(), uuid4()
+        params = self._params(task_id, context_id, None)
+        params["message"]["metadata"] = metadata
+
+        with patch("bindu.server.handlers.message_handlers.logger") as log:
+            task, _ = await handler._submit_and_schedule_task(params)
+
+        log.warning.assert_called_once()
+        assert task["history"][0]["metadata"] == {}
+        sent = scheduler.run_task.await_args.args[0]
+        assert "payment_context" not in sent
+
+
+class TestReferenceLimitResponse:
+    """Too many reference_task_ids is a client error, not a server error."""
+
+    @staticmethod
+    def _handler(storage, scheduler):
+        def error_response(response_class, request_id, error_class, message, code=None):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": code, "message": message},
+            }
+
+        return MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+            error_response_creator=error_response,
+        )
+
+    @staticmethod
+    def _request(count):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+
+        ctx = uuid4()
+        refs = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS + count)]
+        return {
+            "jsonrpc": "2.0",
+            "id": "req-refs",
+            "params": {
+                "message": {
+                    "message_id": str(uuid4()),
+                    "task_id": str(uuid4()),
+                    "context_id": str(ctx),
+                    "kind": "message",
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "hi"}],
+                    "reference_task_ids": refs,
+                }
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_over_limit_returns_invalid_params(self, method):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        handler = self._handler(storage, scheduler)
+
+        response = await getattr(handler, method)(self._request(1))
+
+        assert response["id"] == "req-refs"
+        assert response["error"]["code"] == -32602
+        assert response["error"]["message"] == (
+            "Invalid params: reference_task_ids may list at most "
+            f"{MAX_REFERENCE_TASK_IDS} tasks."
+        )
+        scheduler.run_task.assert_not_awaited()
+        assert storage.tasks == {}
+
+    @pytest.mark.asyncio
+    async def test_at_limit_is_accepted(self):
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        handler = self._handler(storage, scheduler)
+
+        response = await handler.send_message(self._request(0))
+
+        assert "error" not in response
+        scheduler.run_task.assert_awaited_once()
+
+
 async def _collect_stream_events(load_task_sequence):
     """Run stream_message against a scripted load_task sequence; return events."""
     task_id = uuid4()
@@ -566,3 +738,75 @@ class TestStreamEventOrdering:
             ("artifact-update", _REPLY_ARTIFACT["artifact_id"]),
         ]
         assert not any(e.get("final") for e in events)
+
+
+class TestPaymentContextNotStored:
+    """_payment_context goes to the scheduler only, never into storage."""
+
+    @staticmethod
+    def _copying_storage():
+        """InMemoryStorage that deep-copies the message at submit, as a
+        database backend effectively does when it serializes the row."""
+        import copy
+
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        class CopyingStorage(InMemoryStorage):
+            async def submit_task(self, context_id, message, caller_did=None):
+                return await super().submit_task(
+                    context_id, copy.deepcopy(message), caller_did=caller_did
+                )
+
+        return CopyingStorage()
+
+    @staticmethod
+    def _params(task_id, context_id, payment_ctx):
+        return {
+            "message": {
+                "message_id": str(uuid4()),
+                "task_id": str(task_id),
+                "context_id": str(context_id),
+                "kind": "message",
+                "role": "user",
+                "parts": [{"kind": "text", "text": "hi"}],
+                "metadata": {"_payment_context": payment_ctx, "keep": 1},
+            }
+        }
+
+    @staticmethod
+    def _assert_clean(task):
+        for message in task["history"]:
+            assert "_payment_context" not in message.get("metadata", {})
+        assert "_payment_context" not in json.dumps(MessageHandlers._to_jsonable(task))
+
+    @pytest.mark.asyncio
+    async def test_new_task_and_continuation(self):
+        storage = self._copying_storage()
+        scheduler = AsyncMock()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+        )
+        task_id, context_id = uuid4(), uuid4()
+
+        first_ctx = {"session_id": "first"}
+        created, _ = await handler._submit_and_schedule_task(
+            self._params(task_id, context_id, first_ctx)
+        )
+        await storage.update_task(task_id, state="input-required")
+
+        second_ctx = {"session_id": "second"}
+        continued, _ = await handler._submit_and_schedule_task(
+            self._params(task_id, context_id, second_ctx)
+        )
+
+        stored = await storage.load_task(task_id)
+        assert stored is not None
+        assert len(stored["history"]) == 2
+        assert [m["metadata"] for m in stored["history"]] == [{"keep": 1}] * 2
+        for task in (created, continued, stored):
+            self._assert_clean(task)
+
+        sent = [c.args[0] for c in scheduler.run_task.await_args_list]
+        assert [p["payment_context"] for p in sent] == [first_ctx, second_ctx]

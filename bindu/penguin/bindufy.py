@@ -434,6 +434,12 @@ def _bindufy_core(
     if auth_config is not None:
         update_auth_settings(auth_config)
 
+    # Refuse auth/mTLS settings that cannot serve A2A calls before any DID
+    # key, Hydra client or certificate is created.
+    from bindu.server.applications import check_auth_mtls_settings
+
+    check_auth_mtls_settings()
+
     # Validate handler if required (skipped for gRPC path)
     if not skip_handler_validation:
         handler_name = getattr(handler_callable, "__name__", "<unknown>")
@@ -788,11 +794,21 @@ def bindufy(
         )
         return None
 
-    return _bindufy_core(
-        config=config,
-        handler_callable=handler,
-        run_server=run_server,
-        key_dir=key_dir,
-        launch=launch,
-        caller_dir=caller_dir,
-    )
+    from bindu.server.applications import AuthConfigurationError
+
+    try:
+        return _bindufy_core(
+            config=config,
+            handler_callable=handler,
+            run_server=run_server,
+            key_dir=key_dir,
+            launch=launch,
+            caller_dir=caller_dir,
+        )
+    except AuthConfigurationError as exc:
+        if not run_server:
+            raise
+        # A settings mistake, not a crash: exit with one line instead of a
+        # traceback, whose locals panels would print the config and its
+        # secrets. SystemExit with a string writes it to stderr, exit status 1.
+        raise SystemExit(f"bindu: refusing to start: {exc}") from None

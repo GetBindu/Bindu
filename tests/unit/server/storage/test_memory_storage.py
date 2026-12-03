@@ -915,3 +915,214 @@ class TestValidation:
 
         with pytest.raises(TypeError):
             await storage.submit_task(sample_context_id, message)
+
+
+class TestTaskContinuationOwnership:
+    """submit_task on an existing task_id requires owning it."""
+
+    @staticmethod
+    def _msg(task_id, context_id, text="hi"):
+        from bindu.common.protocol.types import TextPart
+
+        return Message(
+            message_id=uuid4(),
+            task_id=task_id,
+            context_id=context_id,
+            kind="message",
+            role="user",
+            parts=[TextPart(kind="text", text=text)],
+        )
+
+    @pytest.mark.asyncio
+    async def test_continuation_returns_copy(self, storage):
+        """Mutating the continued task must not change stored state."""
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        await storage.update_task(tid, state="input-required")
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        task["history"].clear()
+        task["status"]["state"] = "completed"
+        task["artifacts"] = ["tampered"]
+
+        stored = await storage.load_task(tid)
+        assert stored["status"]["state"] == "submitted"
+        assert len(stored["history"]) == 2
+        assert "artifacts" not in stored or stored["artifacts"] != ["tampered"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "owner,caller,same_ctx",
+        [
+            ("did:a", "did:b", True),
+            ("did:a", "did:b", False),
+            ("did:a", "did:a", False),
+            (None, "did:a", True),
+            ("did:a", None, True),
+        ],
+    )
+    async def test_continuation_refused(self, storage, owner, caller, same_ctx):
+        from bindu.server.storage.base import OwnershipError
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        await storage.update_task(tid, state="input-required")
+
+        with pytest.raises(OwnershipError) as exc:
+            await storage.submit_task(
+                ctx if same_ctx else uuid4(), self._msg(tid, ctx), caller_did=caller
+            )
+        assert str(tid) not in str(exc.value)
+
+        stored = await storage.load_task(tid)
+        assert stored["status"]["state"] == "input-required"
+        assert len(stored["history"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_foreign_terminal_task_refused_as_ownership(self, storage):
+        """Ownership is checked before the terminal-state ValueError, so a
+        foreign task's state is not revealed."""
+        from bindu.server.storage.base import OwnershipError
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        await storage.update_task(tid, state="completed")
+
+        with pytest.raises(OwnershipError):
+            await storage.submit_task(uuid4(), self._msg(tid, ctx), caller_did="did:b")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "did:a"])
+    async def test_same_owner_continuation_allowed(self, storage, owner):
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        await storage.update_task(tid, state="input-required")
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        assert task["status"]["state"] == "submitted"
+        assert len(task["history"]) == 2
+
+
+class TestReferenceTaskOwnership:
+    """Existing tasks named in reference_task_ids must belong to the caller."""
+
+    @staticmethod
+    def _msg(task_id, context_id, refs=None):
+        from bindu.common.protocol.types import TextPart
+
+        msg = Message(
+            message_id=uuid4(),
+            task_id=task_id,
+            context_id=context_id,
+            kind="message",
+            role="user",
+            parts=[TextPart(kind="text", text="hi")],
+        )
+        if refs is not None:
+            msg["reference_task_ids"] = refs
+        return msg
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "ref_owner,caller",
+        [("did:a", "did:b"), (None, "did:a"), ("did:a", None)],
+    )
+    @pytest.mark.parametrize("ref_state", ["input-required", "completed"])
+    async def test_reference_with_other_owner_refused(
+        self, storage, ref_owner, caller, ref_state
+    ):
+        from bindu.server.storage.base import OwnershipError
+
+        rctx, rtid = uuid4(), uuid4()
+        await storage.submit_task(rctx, self._msg(rtid, rctx), caller_did=ref_owner)
+        await storage.update_task(rtid, state=ref_state)
+
+        ctx, tid = uuid4(), uuid4()
+        with pytest.raises(OwnershipError) as exc:
+            await storage.submit_task(
+                ctx, self._msg(tid, ctx, [str(rtid)]), caller_did=caller
+            )
+        assert str(rtid) not in str(exc.value)
+        assert await storage.load_task(tid) is None
+        assert ctx not in storage.contexts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["did:a", None])
+    async def test_reference_with_same_owner_accepted(self, storage, owner):
+        rctx, rtid = uuid4(), uuid4()
+        await storage.submit_task(rctx, self._msg(rtid, rctx), caller_did=owner)
+
+        ctx, tid = uuid4(), uuid4()
+        task = await storage.submit_task(
+            ctx, self._msg(tid, ctx, [rtid, uuid4()]), caller_did=owner
+        )
+        assert task["history"][0]["reference_task_ids"][0] == rtid
+
+    @pytest.mark.asyncio
+    async def test_reference_check_on_continuation(self, storage):
+        from bindu.server.storage.base import OwnershipError
+
+        rctx, rtid = uuid4(), uuid4()
+        await storage.submit_task(rctx, self._msg(rtid, rctx), caller_did="did:a")
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:b")
+        await storage.update_task(tid, state="input-required")
+
+        with pytest.raises(OwnershipError):
+            await storage.submit_task(
+                ctx, self._msg(tid, ctx, [rtid]), caller_did="did:b"
+            )
+        stored = await storage.load_task(tid)
+        assert stored["status"]["state"] == "input-required"
+        assert len(stored["history"]) == 1
+
+
+class TestReferenceTaskLimits:
+    """reference_task_ids are capped and de-duplicated at submit time."""
+
+    @staticmethod
+    def _msg(task_id, context_id, refs):
+        return TestReferenceTaskOwnership._msg(task_id, context_id, refs)
+
+    @pytest.mark.asyncio
+    async def test_over_limit_refused_before_parsing(self, storage):
+        """The size check runs before each id is parsed: a long list of
+        unparseable entries gets the limit error, not a TypeError."""
+        from bindu.server.storage.base import (
+            MAX_REFERENCE_TASK_IDS,
+            ReferenceLimitError,
+        )
+
+        ctx, tid = uuid4(), uuid4()
+        with pytest.raises(ReferenceLimitError):
+            await storage.submit_task(
+                ctx, self._msg(tid, ctx, [object()] * (MAX_REFERENCE_TASK_IDS + 1))
+            )
+        assert await storage.load_task(tid) is None
+        assert ctx not in storage.contexts
+
+    @pytest.mark.asyncio
+    async def test_over_limit_with_malformed_last_entry(self, storage):
+        from bindu.server.storage.base import (
+            MAX_REFERENCE_TASK_IDS,
+            ReferenceLimitError,
+        )
+
+        ctx, tid = uuid4(), uuid4()
+        refs = [str(uuid4()) for _ in range(MAX_REFERENCE_TASK_IDS)] + ["not-a-uuid"]
+        with pytest.raises(ReferenceLimitError):
+            await storage.submit_task(ctx, self._msg(tid, ctx, refs))
+        assert await storage.load_task(tid) is None
+
+    @pytest.mark.asyncio
+    async def test_duplicates_stored_once_in_order(self, storage):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+
+        a, b = uuid4(), uuid4()
+        refs = [str(a), b, a, str(b)] + [a] * (MAX_REFERENCE_TASK_IDS - 4)
+        ctx, tid = uuid4(), uuid4()
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx, refs))
+
+        assert task["history"][0]["reference_task_ids"] == [a, b]
