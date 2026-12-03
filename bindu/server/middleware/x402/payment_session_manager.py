@@ -46,10 +46,16 @@ TOKEN_RETRIEVAL_GRACE = timedelta(seconds=60)
 # Live sessions one client key may hold. At the limit, the client's oldest
 # session whose capture page was never opened is evicted to make room.
 MAX_SESSIONS_PER_CLIENT = 20
+# A session younger than this is never evicted, so a link is not dead
+# before its payer has had a chance to open it.
+EVICTION_GRACE = timedelta(seconds=60)
 # Live sessions overall (backstop).
 MAX_LIVE_SESSIONS = 10_000
 # Total bytes of captured payment tokens held in memory.
 MAX_STORED_TOKEN_BYTES = 16 * 1024 * 1024
+# Bytes of captured payment tokens one client key's sessions may hold.
+# Covers MAX_SESSIONS_PER_CLIENT tokens of the largest accepted payload.
+MAX_STORED_TOKEN_BYTES_PER_CLIENT = 128 * 1024
 
 _NON_TOKEN_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -72,7 +78,7 @@ class ClientSessionLimitExceeded(SessionLimitExceeded):
 
 
 class TokenStorageFull(Exception):
-    """Raised when storing a token would exceed MAX_STORED_TOKEN_BYTES."""
+    """Raised when storing a token would exceed a token-store byte budget."""
 
 
 def redact_session_id(session_id: str) -> str:
@@ -208,12 +214,13 @@ class PaymentSessionManager:
         """Keep a client below MAX_SESSIONS_PER_CLIENT before it adds one.
 
         Expired sessions go first, then the client's oldest session whose
-        capture page was never opened. Opened or completed sessions are
-        never evicted this way.
+        capture page was never opened and that is older than
+        EVICTION_GRACE. Opened or completed sessions are never evicted this
+        way.
 
         Raises:
-            ClientSessionLimitExceeded: Every session of the client is opened
-                or completed.
+            ClientSessionLimitExceeded: Every session of the client is opened,
+                completed or inside its grace period.
         """
         client_ids = self._by_client.get(client_key, set())
         if len(client_ids) < MAX_SESSIONS_PER_CLIENT:
@@ -223,9 +230,16 @@ class PaymentSessionManager:
         if len(client_ids) < MAX_SESSIONS_PER_CLIENT:
             return
         sessions = [self._sessions[sid] for sid in client_ids]
-        evictable = [s for s in sessions if not s.opened and s.payment_token is None]
+        unopened = [s for s in sessions if not s.opened and s.payment_token is None]
+        grace_ends = _now() - EVICTION_GRACE
+        evictable = [s for s in unopened if s.created_at <= grace_ends]
         if not evictable:
-            soonest = min(s.expires_at for s in sessions)
+            # A slot frees when a session expires or, if still unopened,
+            # leaves its grace period.
+            soonest = min(
+                [s.expires_at for s in sessions]
+                + [s.created_at + EVICTION_GRACE for s in unopened]
+            )
             raise ClientSessionLimitExceeded(_seconds_until(soonest))
         oldest = min(evictable, key=lambda s: s.created_at)
         self._remove(oldest.session_id)
@@ -358,6 +372,15 @@ class PaymentSessionManager:
 
         previous = len(session.payment_token or b"")
         if self._stored_bytes - previous + len(payment_token) > MAX_STORED_TOKEN_BYTES:
+            raise TokenStorageFull()
+        client_bytes = sum(
+            len(self._sessions[sid].payment_token or b"")
+            for sid in self._by_client.get(session.client_key, ())
+        )
+        if (
+            client_bytes - previous + len(payment_token)
+            > MAX_STORED_TOKEN_BYTES_PER_CLIENT
+        ):
             raise TokenStorageFull()
 
         self._stored_bytes += len(payment_token) - previous

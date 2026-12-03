@@ -20,19 +20,24 @@ Provides REST API endpoints for payment session management:
 from __future__ import annotations
 
 import base64
+import binascii
 import html
 import ipaddress
 import json
 import re
 import secrets
+import time
 from typing import Callable
 
 from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from x402 import PaymentPayload, PaymentRequired
+from x402 import PaymentPayload, PaymentRequired, PaymentRequirements
+from x402.http.constants import PAYMENT_SIGNATURE_HEADER, X_PAYMENT_HEADER
 from x402.http.paywall import create_paywall, evm_paywall
+from x402.http.utils import safe_base64_decode
+from x402.mechanisms.evm.types import ExactEIP3009Payload
 from x402.schemas.helpers import parse_payment_payload
 from x402.schemas.payments import ResourceInfo
 from x402.server import x402ResourceServer
@@ -199,12 +204,12 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     # Starlette) may not.
     payment_token = ""
     if request.method == "GET":
-        # The page was opened: the session is no longer evictable.
-        app._payment_session_manager.mark_opened(session_id)
-        # Payment token from header or query param.
-        payment_token = request.headers.get(
-            "X-PAYMENT", ""
-        ) or request.query_params.get("payment", "")
+        # Payment from a header (as x402 clients send it) or query param.
+        payment_token = (
+            request.headers.get(PAYMENT_SIGNATURE_HEADER, "")
+            or request.headers.get(X_PAYMENT_HEADER, "")
+            or request.query_params.get("payment", "")
+        )
 
     if len(payment_token.encode("utf-8")) > MAX_PAYMENT_PAYLOAD_BYTES:
         return _html_response(
@@ -212,9 +217,11 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
         )
 
     if payment_token:
-        # Payment completed - capture token
+        # Payment completed - capture token. A payment that cannot be read
+        # or would not settle changes nothing: the session stays pending
+        # for the real payer.
         try:
-            parsed = parse_payment_payload(payment_token.encode("utf-8"))
+            parsed = parse_payment_payload(_decode_payment(payment_token))
             if not isinstance(parsed, PaymentPayload):
                 # v1 payloads are no longer supported on the verify side
                 # (middleware rejects them); reject here too for consistency.
@@ -226,21 +233,15 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
                 redact_session_id(session_id),
                 _describe_parse_error(e),
             )
-            app._payment_session_manager.fail_session(
-                session_id, INVALID_PAYMENT_MESSAGE
-            )
             return _html_response(
                 _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
             )
 
-        # Only a payment for this agent's price may complete the session; a
-        # mismatch leaves it pending for the real payer.
-        if (
-            _REQUIREMENT_MATCHER.find_matching_requirements(
-                app._payment_requirements or [], parsed
-            )
-            is None
-        ):
+        # Only a payment for this agent's price may complete the session.
+        requirement = _REQUIREMENT_MATCHER.find_matching_requirements(
+            app._payment_requirements or [], parsed
+        )
+        if requirement is None or not _authorization_matches(parsed, requirement):
             logger.warning(
                 "Payment capture rejected for session {}: "
                 "payload does not match the payment requirements",
@@ -266,7 +267,10 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
         logger.info("Payment captured for session: {}", redact_session_id(session_id))
         return _html_response(_get_success_html, session_id, status_code=200)
 
-    # No payment yet - show paywall
+    # No payment yet - show paywall. The page was opened: the session is no
+    # longer evictable.
+    if request.method == "GET":
+        app._payment_session_manager.mark_opened(session_id)
     if not app._payment_requirements or not app._paywall_config:
         return _html_response(
             _get_error_html, "Payment configuration not available", status_code=503
@@ -348,6 +352,38 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
     return JSONResponse(content=response_data, headers=_NO_STORE_HEADERS)
 
 
+def _decode_payment(value: str) -> bytes:
+    """Payment payload JSON from raw JSON or base64-encoded JSON.
+
+    x402 clients send base64 (decoded as the x402 middleware does); raw JSON
+    is accepted too.
+    """
+    if value.lstrip().startswith("{"):
+        return value.encode("utf-8")
+    return safe_base64_decode(value).encode("utf-8")
+
+
+def _authorization_matches(
+    payload: PaymentPayload, requirement: PaymentRequirements
+) -> bool:
+    """Check the signed EIP-3009 authorization against the requirement.
+
+    The ``accepted`` block only restates the price; the authorization is
+    what settles. It must pay the requirement's recipient exactly the
+    required amount (as the facilitator demands) and still be valid. The
+    signature itself is checked by the facilitator when the token is used.
+    """
+    try:
+        authorization = ExactEIP3009Payload.from_dict(payload.payload).authorization
+        return (
+            authorization.to.lower() == requirement.pay_to.lower()
+            and int(authorization.value) == int(requirement.amount)
+            and int(authorization.valid_before) > time.time()
+        )
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def _describe_parse_error(e: Exception) -> str:
     """Describe a payload parse error without any submitted values.
 
@@ -373,6 +409,8 @@ def _describe_parse_error(e: Exception) -> str:
         description = f"{name} ({', '.join(parts)})"
     elif isinstance(e, json.JSONDecodeError):
         description = f"{name} at char {e.pos}"
+    elif isinstance(e, binascii.Error):
+        description = "invalid base64"
     else:
         description = name
     return description[:MAX_LOGGED_ERROR_CHARS]

@@ -185,12 +185,21 @@ def _status(client: TestClient, sid: str, poll_token: str | None, query: str = "
     return client.get(f"/api/payment-status/{sid}{query}", headers=headers)
 
 
+_CAPTURE_HEADERS = {"header": "X-PAYMENT", "signature": "PAYMENT-SIGNATURE"}
+
+
 def _capture(client: TestClient, sid: str, payment: str, via: str = "query"):
-    if via == "header":
+    if via in _CAPTURE_HEADERS:
         return client.get(
-            f"/payment-capture?session_id={sid}", headers={"X-PAYMENT": payment}
+            f"/payment-capture?session_id={sid}",
+            headers={_CAPTURE_HEADERS[via]: payment},
         )
     return client.get(f"/payment-capture?session_id={sid}&payment={quote(payment)}")
+
+
+def _b64(payload: PaymentPayload) -> str:
+    """Encode a payload the way x402 clients send it in a header."""
+    return base64.b64encode(payload.model_dump_json(by_alias=True).encode()).decode()
 
 
 def _rejections(records: list[dict]) -> list[dict]:
@@ -223,7 +232,7 @@ class TestParseErrorPage:
     """Parser error text never reaches the capture page."""
 
     @pytest.mark.parametrize("payload", UNTRUSTED_PAYLOADS)
-    @pytest.mark.parametrize("via", ["query", "header"])
+    @pytest.mark.parametrize("via", ["query", "header", "signature"])
     def test_generic_message_shown(self, client, payload, via):
         sid = _new_session(client)
         resp = _capture(client, sid, payload, via)
@@ -234,14 +243,16 @@ class TestParseErrorPage:
         _assert_page_headers(resp)
 
     @pytest.mark.parametrize("payload", UNTRUSTED_PAYLOADS)
-    @pytest.mark.parametrize("via", ["query", "header"])
+    @pytest.mark.parametrize("via", ["query", "header", "signature"])
     def test_base64_encoded_payload(self, client, payload, via):
         sid = _new_session(client)
         b64 = base64.b64encode(payload.encode()).decode()
         resp = _capture(client, sid, b64, via)
         assert resp.status_code == 400
+        assert INVALID_PAYMENT_MESSAGE in resp.text
         assert b64 not in resp.text
         _assert_not_echoed(resp.text)
+        _assert_page_headers(resp)
 
     def test_error_html_escapes_its_input(self):
         body = _get_error_html('Invalid x402Version: <svg/onload=alert(1)>"')
@@ -261,7 +272,9 @@ class TestParseErrorLogging:
                 MARKUP_DICT_PAYLOAD,
                 "ValidationError (payload:dict_type, accepted:missing)",
             ),
-            ("not json", "JSONDecodeError at char 0"),
+            ("{not json", "JSONDecodeError at char 1"),
+            ("%%%garbage", "invalid base64"),
+            ("bm90IGpzb24=", "JSONDecodeError at char 0"),
         ],
     )
     def test_single_log_line_without_values(
@@ -359,28 +372,24 @@ class TestSuccessPageEncoding:
 
 class TestStatusApi:
     @pytest.mark.parametrize("payload", UNTRUSTED_PAYLOADS)
-    def test_failed_session_reports_generic_error(self, client, fake_app, payload):
+    def test_unreadable_payment_leaves_session_pending(self, client, fake_app, payload):
         sid, poll = _start(client)
         _capture(client, sid, payload)
 
         session = fake_app._payment_session_manager.get_session(sid)
-        assert session.status == "failed"
-        assert session.error == INVALID_PAYMENT_MESSAGE
+        assert session.status == "pending"
+        assert session.error is None
 
         resp = _status(client, sid, poll)
         assert resp.status_code == 200
-        assert resp.json() == {
-            "session_id": sid,
-            "status": "failed",
-            "error": INVALID_PAYMENT_MESSAGE,
-        }
+        assert resp.json() == {"session_id": sid, "status": "pending"}
         _assert_not_echoed(resp.text)
 
-    def test_completion_after_failure_clears_error(self, client):
+    def test_waiting_creator_is_not_woken_by_unreadable_payment(self, client):
         sid, poll = _start(client)
         _capture(client, sid, MARKUP_VERSION_PAYLOAD)
         assert _capture(client, sid, _valid_json()).status_code == 200
-        status = _status(client, sid, poll).json()
+        status = _status(client, sid, poll, "?wait=true").json()
         assert status["status"] == "completed"
         assert "error" not in status
         assert "payment_token" in status
@@ -527,7 +536,7 @@ class TestResourceLimits:
     def test_realistic_payload_fits_limit(self, client):
         """A payload the size of an SVM payment (max Solana tx) is accepted."""
         payload = _valid_payload().model_copy(
-            update={"payload": {"transaction": "A" * 1644}}
+            update={"payload": {**_valid_payload().payload, "pad": "A" * 1644}}
         )
         raw = payload.model_dump_json(by_alias=True)
         assert len(raw) < MAX_PAYMENT_PAYLOAD_BYTES
@@ -744,7 +753,7 @@ class TestThroughBinduApplication:
         # A payment for another price does not complete the session.
         assert _capture(c, sid, _valid_json()).status_code == 400
 
-        ok = _capture(c, sid, _valid_json(requirement))
+        ok = _capture(c, sid, _b64(_valid_payload(requirement)), "signature")
         assert ok.status_code == 200
         _assert_page_headers(ok)
 
@@ -897,6 +906,12 @@ class TestRequirementMatching:
         assert _capture(client, sid, _valid_json(second)).status_code == 200
 
 
+def _age(manager: PaymentSessionManager, seconds: int = 120) -> None:
+    """Move every session's creation time into the past."""
+    for session in manager._sessions.values():
+        session.created_at -= timedelta(seconds=seconds)
+
+
 class TestPerClientEviction:
     """At its limit a client replaces its own oldest never-opened session."""
 
@@ -907,6 +922,8 @@ class TestPerClientEviction:
 
     def test_oldest_unopened_session_is_evicted(self, client, capped):
         sids = [_new_session(client) for _ in range(3)]
+        _age(capped)
+        capped._sessions[sids[0]].created_at -= timedelta(seconds=1)
         newest = _new_session(client)
         assert sids[0] not in capped._sessions
         assert all(sid in capped._sessions for sid in (*sids[1:], newest))
@@ -917,6 +934,7 @@ class TestPerClientEviction:
         opened, completed, unopened = (_new_session(client) for _ in range(3))
         client.get(f"/payment-capture?session_id={opened}")
         _capture(client, completed, _valid_json())
+        _age(capped)
         _new_session(client)
         assert opened in capped._sessions
         assert completed in capped._sessions
@@ -925,6 +943,8 @@ class TestPerClientEviction:
     def test_head_request_does_not_protect_a_session(self, client, capped):
         sids = [_new_session(client) for _ in range(3)]
         client.head(f"/payment-capture?session_id={sids[0]}")
+        _age(capped)
+        capped._sessions[sids[0]].created_at -= timedelta(seconds=1)
         _new_session(client)
         assert sids[0] not in capped._sessions
 
@@ -934,6 +954,7 @@ class TestPerClientEviction:
         payer_sid, payer_poll = _start(client)
         client.get(f"/payment-capture?session_id={payer_sid}")
         for _ in range(50):
+            _age(capped)
             _new_session(client)
         assert _capture(client, payer_sid, _valid_json()).status_code == 200
         assert "payment_token" in _status(client, payer_sid, payer_poll).json()
@@ -945,6 +966,7 @@ class TestPerClientEviction:
             kept = _new_session(other)
         with TestClient(app, client=("10.0.0.1", 1000)) as busy:
             for _ in range(5):
+                _age(capped)
                 _new_session(busy)
         assert kept in capped._sessions
 
@@ -999,3 +1021,165 @@ class TestClientKey:
     )
     def test_client_key(self, host, key):
         assert _client_key(self._request(host)) == key
+
+
+class TestAuthorizationCheck:
+    """The signed authorization, not only the accepted block, must match."""
+
+    @staticmethod
+    def _with_authorization(**changes) -> PaymentPayload:
+        payload = _valid_payload()
+        authorization = {**payload.payload["authorization"], **changes}
+        return payload.model_copy(
+            update={"payload": {**payload.payload, "authorization": authorization}}
+        )
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"to": "0x00000000000000000000000000000000000000ff", "value": "1"},
+            {"to": "0x00000000000000000000000000000000000000ff"},
+            {"value": "1"},
+            {"value": str(int(REQUIREMENT.amount) + 1)},
+            {"value": "not-a-number"},
+            {"validBefore": "1"},
+            {"validBefore": None},
+        ],
+    )
+    def test_authorization_that_cannot_settle_is_refused(
+        self, client, fake_app, changes
+    ):
+        sid, poll = _start(client)
+        junk = self._with_authorization(**changes)
+        resp = _capture(client, sid, _b64(junk), "signature")
+        assert resp.status_code == 400
+        assert INVALID_PAYMENT_MESSAGE in resp.text
+        session = fake_app._payment_session_manager.get_session(sid)
+        assert session.status == "pending"
+        assert session.payment_token is None
+        assert _status(client, sid, poll).json()["status"] == "pending"
+
+    @pytest.mark.parametrize(
+        "inner", [{}, {"signature": "0x"}, {"authorization": "x", "signature": "0x"}]
+    )
+    def test_missing_authorization_is_refused(self, client, inner):
+        sid = _new_session(client)
+        junk = _valid_payload().model_copy(update={"payload": inner})
+        assert _capture(client, sid, _b64(junk), "header").status_code == 400
+
+    def test_recipient_compared_case_insensitively(self, client):
+        sid = _new_session(client)
+        payload = self._with_authorization(to=REQUIREMENT.pay_to.upper())
+        assert _capture(client, sid, _b64(payload), "header").status_code == 200
+
+    def test_real_payer_completes_after_junk(self, client):
+        sid, poll = _start(client)
+        junk = self._with_authorization(
+            to="0x00000000000000000000000000000000000000ff", value="1"
+        )
+        assert _capture(client, sid, _b64(junk), "header").status_code == 400
+        assert _capture(client, sid, _b64(_valid_payload()), "header").status_code == (
+            200
+        )
+        token = _status(client, sid, poll).json()["payment_token"]
+        assert PaymentPayload.model_validate_json(base64.b64decode(token)) == (
+            _valid_payload()
+        )
+
+
+class TestPaymentFormats:
+    """Base64 headers as x402 clients send them, and raw JSON, both work."""
+
+    @pytest.mark.parametrize("via", ["header", "signature", "query"])
+    def test_base64_as_x402_clients_send_it(self, client, via):
+        sid, poll = _start(client)
+        resp = _capture(client, sid, _b64(_valid_payload()), via)
+        assert resp.status_code == 200
+        assert "Payment Successful" in resp.text
+        assert _status(client, sid, poll).json()["status"] == "completed"
+
+    def test_library_header_encoding(self, client):
+        from x402.http.utils import encode_payment_signature_header
+
+        sid = _new_session(client)
+        header = encode_payment_signature_header(_valid_payload())
+        assert _capture(client, sid, header, "signature").status_code == 200
+
+    @pytest.mark.parametrize("via", ["header", "signature", "query"])
+    def test_raw_json_still_accepted(self, client, via):
+        sid = _new_session(client)
+        assert _capture(client, sid, _valid_json(), via).status_code == 200
+
+    @pytest.mark.parametrize(
+        "value", ["%%%not-base64%%%", "bm90IGpzb24=", "/w==", "e30="]
+    )
+    @pytest.mark.parametrize("via", ["header", "signature"])
+    def test_malformed_header_leaves_session_pending(
+        self, client, fake_app, log_records, value, via
+    ):
+        sid = _new_session(client)
+        log_records.clear()
+        resp = _capture(client, sid, value, via)
+        assert resp.status_code == 400
+        assert INVALID_PAYMENT_MESSAGE in resp.text
+        _assert_page_headers(resp)
+        assert len(log_records) == 1
+        session = fake_app._payment_session_manager.get_session(sid)
+        assert session.status == "pending"
+        assert session.error is None
+        assert session.opened is False  # a failed capture changes nothing
+
+
+class TestEvictionGrace:
+    @pytest.fixture
+    def capped(self, fake_app, monkeypatch):
+        monkeypatch.setattr(psm, "MAX_SESSIONS_PER_CLIENT", 3)
+        return fake_app._payment_session_manager
+
+    def test_young_unopened_sessions_are_not_evicted(self, client, capped):
+        sids = [_new_session(client) for _ in range(3)]
+        resp = client.post("/api/start-payment-session")
+        assert resp.status_code == 429
+        grace = int(psm.EVICTION_GRACE.total_seconds())
+        assert grace - 5 <= int(resp.headers["retry-after"]) <= grace
+        assert all(sid in capped._sessions for sid in sids)
+
+    def test_retry_after_is_when_a_session_leaves_grace(self, client, capped):
+        sids = [_new_session(client) for _ in range(3)]
+        for sid in sids[:2]:
+            client.get(f"/payment-capture?session_id={sid}")
+        capped._sessions[sids[2]].created_at -= timedelta(seconds=50)
+        resp = client.post("/api/start-payment-session")
+        assert resp.status_code == 429
+        assert int(resp.headers["retry-after"]) in (10, 11)
+
+        capped._sessions[sids[2]].created_at -= timedelta(seconds=11)
+        assert client.post("/api/start-payment-session").status_code == 200
+        assert sids[2] not in capped._sessions
+
+
+class TestPerClientTokenBytes:
+    def test_one_client_cannot_fill_the_store(self, fake_app, monkeypatch):
+        token = _valid_json()
+        monkeypatch.setattr(
+            psm, "MAX_STORED_TOKEN_BYTES_PER_CLIENT", len(token.encode()) + 10
+        )
+        manager = fake_app._payment_session_manager
+        app = Starlette(routes=_routes_for(fake_app))
+        with TestClient(app, client=("10.0.0.1", 1000)) as one:
+            first, second = _new_session(one), _new_session(one)
+            assert _capture(one, first, token).status_code == 200
+            resp = _capture(one, second, token)
+            assert resp.status_code == 503
+            assert manager.get_session(second).status == "pending"
+        with TestClient(app, client=("10.0.0.2", 1000)) as other:
+            sid = _new_session(other)
+            assert _capture(other, sid, token).status_code == 200
+        assert manager._stored_bytes == 2 * len(token.encode())
+
+    def test_share_covers_a_full_client(self):
+        assert (
+            psm.MAX_SESSIONS_PER_CLIENT * MAX_PAYMENT_PAYLOAD_BYTES
+            < psm.MAX_STORED_TOKEN_BYTES_PER_CLIENT
+            < psm.MAX_STORED_TOKEN_BYTES
+        )
