@@ -20,9 +20,11 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 import secrets
 from typing import Callable
 
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
@@ -33,7 +35,9 @@ from x402.schemas.payments import ResourceInfo
 
 from bindu.server.applications import BinduApplication
 from bindu.server.middleware.x402.payment_session_manager import (
+    ClientSessionLimitExceeded,
     SessionLimitExceeded,
+    TokenStorageFull,
     redact_session_id,
 )
 from bindu.utils.logging import get_logger
@@ -45,15 +49,21 @@ logger = get_logger("bindu.server.endpoints.payment_sessions")
 PAYMENT_WAIT_TIMEOUT_SECONDS = 300  # 5 minutes
 
 # Shown to the browser and stored in session.error when a payment payload
-# cannot be parsed. Parser error text quotes parts of the submitted payload,
-# so it only goes to the server log, in sanitised form.
+# cannot be parsed. Parser error text quotes the submitted values, so only
+# the error type and locations are logged.
 INVALID_PAYMENT_MESSAGE = "Invalid payment payload."
 
-# Payment payloads are about 1 KB; anything far larger is rejected unparsed.
-MAX_PAYMENT_PAYLOAD_BYTES = 16 * 1024
+# A v2 exact-EVM payment payload is about 0.9 KB (1.2 KB base64); an SVM one
+# carrying a maximum-size Solana transaction about 2.1 KB (2.8 KB base64).
+# Larger payloads are rejected before parsing.
+MAX_PAYMENT_PAYLOAD_BYTES = 4 * 1024
 
-# Longest parser message (after repr) written to the log.
+# Longest parse-error description written to the log.
 MAX_LOGGED_ERROR_CHARS = 200
+
+# Field names shown in logged validation-error locations; anything else
+# (for example a key taken from the payload) is replaced by "?".
+_SAFE_LOC_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
 
 # Refuse framing by other origins. frame-ancestors restricts nothing else,
 # so it is safe on the x402 library's paywall page too.
@@ -86,13 +96,21 @@ async def start_payment_session_endpoint(
 
     assert app._payment_session_manager is not None  # Validated above
     try:
-        session = app._payment_session_manager.create_session()
-    except SessionLimitExceeded:
+        session = app._payment_session_manager.create_session(
+            client_key=request.client.host if request.client else ""
+        )
+    except ClientSessionLimitExceeded as e:
+        return JSONResponse(
+            content={"error": "Too many active payment sessions for this client"},
+            status_code=429,
+            headers={"Retry-After": str(e.retry_after_seconds)},
+        )
+    except SessionLimitExceeded as e:
         logger.warning("Payment session limit reached; refusing new session")
         return JSONResponse(
             content={"error": "Too many active payment sessions, try again later"},
             status_code=503,
-            headers={"Retry-After": "60"},
+            headers={"Retry-After": str(e.retry_after_seconds)},
         )
 
     # Construct browser URL using app's base URL
@@ -104,7 +122,8 @@ async def start_payment_session_endpoint(
             "browser_url": browser_url,
             "expires_at": session.expires_at.isoformat(),
             "status": session.status,
-        }
+        },
+        headers=_NO_STORE_HEADERS,
     )
 
 
@@ -134,10 +153,13 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     if session.is_completed():
         return _html_response(_get_success_html, session_id, status_code=200)
 
-    # Check for payment token (from header or query param). Only GET may
-    # change session state; HEAD (auto-routed here by Starlette) may not.
+    # Only GET may change session state; HEAD (auto-routed here by
+    # Starlette) may not.
     payment_token = ""
     if request.method == "GET":
+        # The page was opened: the session gets its full lifetime.
+        app._payment_session_manager.mark_opened(session_id)
+        # Payment token from header or query param.
         payment_token = request.headers.get(
             "X-PAYMENT", ""
         ) or request.query_params.get("payment", "")
@@ -155,34 +177,35 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
                 # v1 payloads are no longer supported on the verify side
                 # (middleware rejects them); reject here too for consistency.
                 raise ValueError("v1 payment payloads are no longer accepted")
-            payment_payload = parsed
-
-            # Store payment in session (NOT consumed yet!)
-            app._payment_session_manager.complete_session(session_id, payment_payload)
-
-            logger.info(
-                "Payment captured for session: {}", redact_session_id(session_id)
-            )
-
-            return _html_response(_get_success_html, session_id, status_code=200)
-
         except Exception as e:
-            # One line, no traceback. The parser message quotes the payload,
-            # so it is repr()'d (no raw CR/LF), truncated, and passed as an
-            # argument rather than in the template (loguru formats templates).
+            # One line, no traceback, no submitted values.
             logger.warning(
-                "Payment capture rejected for session {}: {}: {}",
+                "Payment capture rejected for session {}: {}",
                 redact_session_id(session_id),
-                type(e).__name__,
-                repr(str(e))[:MAX_LOGGED_ERROR_CHARS],
+                _describe_parse_error(e),
             )
             app._payment_session_manager.fail_session(
                 session_id, INVALID_PAYMENT_MESSAGE
             )
-
             return _html_response(
                 _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
             )
+
+        # Store the payment (NOT consumed yet!) as its JSON form only.
+        try:
+            app._payment_session_manager.complete_session(
+                session_id, parsed.model_dump_json(by_alias=True)
+            )
+        except TokenStorageFull:
+            logger.warning("Payment token storage full; capture refused")
+            return _html_response(
+                _get_error_html,
+                "Payment could not be stored right now. Please retry shortly.",
+                status_code=503,
+            )
+
+        logger.info("Payment captured for session: {}", redact_session_id(session_id))
+        return _html_response(_get_success_html, session_id, status_code=200)
 
     # No payment yet - show paywall
     if not app._payment_requirements or not app._paywall_config:
@@ -248,14 +271,46 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
         response_data["error"] = session.error
 
     # Include payment token if completed (but don't consume it!)
-    if session.is_completed() and session.payment_payload:
+    if session.is_completed() and session.payment_token is not None:
         # Return the payment payload as base64-encoded JSON
         # This can be used directly as X-PAYMENT header
-        payment_json = session.payment_payload.model_dump_json(by_alias=True)
-        payment_token = base64.b64encode(payment_json.encode("utf-8")).decode("utf-8")
-        response_data["payment_token"] = payment_token
+        response_data["payment_token"] = base64.b64encode(
+            session.payment_token.encode("utf-8")
+        ).decode("utf-8")
+        # The token has been handed out: release the session shortly.
+        app._payment_session_manager.mark_token_retrieved(session.session_id)
 
     return JSONResponse(content=response_data, headers=_NO_STORE_HEADERS)
+
+
+def _describe_parse_error(e: Exception) -> str:
+    """Describe a payload parse error without any submitted values.
+
+    Gives the exception type and, for validation errors, the failing
+    locations and error types. Parser messages quote the submitted values,
+    so they are never used.
+    """
+    name = type(e).__name__
+    if isinstance(e, ValidationError):
+        parts = []
+        for err in e.errors(
+            include_url=False, include_context=False, include_input=False
+        )[:5]:
+            loc = ".".join(
+                str(p)
+                if isinstance(p, int) or _SAFE_LOC_PART.fullmatch(str(p))
+                else "?"
+                for p in err["loc"]
+            )
+            parts.append(f"{loc or '(root)'}:{err['type']}")
+        # Parentheses, not brackets: the console log handler renders
+        # "[...]" as markup.
+        description = f"{name} ({', '.join(parts)})"
+    elif isinstance(e, json.JSONDecodeError):
+        description = f"{name} at char {e.pos}"
+    else:
+        description = name
+    return description[:MAX_LOGGED_ERROR_CHARS]
 
 
 def _html_response(
