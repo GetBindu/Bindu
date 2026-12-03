@@ -188,8 +188,13 @@ class TaskManager:
         """Clean up resources and stop all components."""
         if self._aexit_stack is None:
             raise RuntimeError("TaskManager was not properly initialized.")
-        await self._aexit_stack.__aexit__(exc_type, exc_value, traceback)
-        self._aexit_stack = None
+        try:
+            await self._aexit_stack.__aexit__(exc_type, exc_value, traceback)
+        finally:
+            self._aexit_stack = None
+            # Workers have stopped; give queued final push events a short,
+            # bounded window, then drop the rest (logged as one line).
+            await self._push_manager.aclose()
 
     def _create_error_response(
         self,
