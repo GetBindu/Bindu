@@ -92,3 +92,48 @@ class TestLoggingSinkSafety:
         handler.emit(record)
 
         assert "value=[/red] [bold]x" in buffer.getvalue()
+
+    def test_console_sink_does_not_write_local_variables(self, monkeypatch, tmp_path):
+        """The console sink (the only sink in docker_mode) also has diagnose off."""
+        from rich.logging import RichHandler
+
+        calls = self._configure_with_mock(monkeypatch, tmp_path)
+        console_calls = [c for c in calls if isinstance(c.args[0], RichHandler)]
+
+        assert len(console_calls) == 1
+        assert console_calls[0].kwargs["diagnose"] is False
+
+    def test_console_traceback_omits_local_values(self, monkeypatch, tmp_path):
+        """End to end: a logged exception doesn't print a local token value."""
+        import io
+        import uuid
+
+        from loguru import logger as real_logger
+        from rich.console import Console
+        from rich.logging import RichHandler
+
+        calls = self._configure_with_mock(monkeypatch, tmp_path)
+        call = next(c for c in calls if isinstance(c.args[0], RichHandler))
+        handler = call.args[0]
+        buffer = io.StringIO()
+        handler.console = Console(file=buffer, width=200)
+
+        # Built at runtime so it can only appear as a local variable's value,
+        # never as source text quoted in the traceback.
+        marker = "tok-" + uuid.uuid4().hex
+
+        def send_with_token(token=marker):
+            raise ValueError("delivery failed for " + "x" * len(token))
+
+        sink_id = real_logger.add(handler, **call.kwargs)
+        try:
+            try:
+                send_with_token()
+            except ValueError:
+                real_logger.exception("push failed")
+        finally:
+            real_logger.remove(sink_id)
+
+        output = buffer.getvalue()
+        assert "push failed" in output
+        assert marker not in output

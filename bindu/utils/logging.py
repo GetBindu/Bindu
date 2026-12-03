@@ -99,6 +99,9 @@ def configure_logger(
         ),
         format="{message}",
         level=level,
+        # Same as the file sink: no local variable values in tracebacks. In
+        # docker_mode this is the only sink.
+        diagnose=False,
     )
 
     _is_logging_configured = True
