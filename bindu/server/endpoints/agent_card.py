@@ -96,19 +96,14 @@ def _security_fields(
       mTLS extension, ``MTLS__REQUIRE_CLIENT_CERT=true``). A plain-HTTP bind
       or an optional cert is not a requirement.
 
-    ``AUTH__ENABLED=true`` with ``MTLS__MODE=mtls`` skips Hydra, so no
-    credential makes ``POST /`` succeed; the card then lists nothing rather
-    than a scheme that is not sufficient.
+    ``AUTH__ENABLED=true`` with ``MTLS__MODE=mtls`` never gets here: the app
+    refuses that combination at construction.
     """
     schemes: dict[str, SecurityScheme] = {}
     requirement: dict[str, list[str]] = {}
 
     # `is True` keeps Mock-based apps in tests from reading as auth-on.
-    hydra_runs = getattr(app, "_hydra_auth_active", False) is True
-    if app_settings.auth.enabled and not hydra_runs:
-        return {}, []
-
-    if hydra_runs:
+    if getattr(app, "_hydra_auth_active", False) is True:
         public_url = app_settings.hydra.public_url.rstrip("/")
         scopes = sorted(
             {s for scopes in app_settings.auth.permissions.values() for s in scopes}
@@ -129,6 +124,10 @@ def _security_fields(
         }
         requirement[HYDRA_SCHEME_NAME] = []
 
+    # Limitation: the app cannot see who terminates TLS. An mTLS extension
+    # is taken to mean bindufy's own uvicorn serves TLS with it. With
+    # run_server=False, or behind a TLS-terminating proxy, the card can list
+    # mutualTLS although this process never checks a client cert.
     cert_required = (
         getattr(app, "_mtls_auth_active", False) is True
         and getattr(app, "_mtls_extension", None) is not None

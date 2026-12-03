@@ -168,14 +168,6 @@ class TestAgentCardSecurityFields:
 
         assert set(card["securitySchemes"]) == {HYDRA_SCHEME_NAME}
 
-    def test_mtls_only_with_auth_on_advertises_nothing(self, monkeypatch):
-        """mtls mode skips Hydra while AUTH__ENABLED=true makes POST / demand a
-        token: no credential succeeds, so the card lists no scheme at all."""
-        card = _card_json(monkeypatch, auth=True, mtls_mode="mtls", serves_tls=True)
-
-        assert "securitySchemes" not in card
-        assert "security" not in card
-
     def test_mtls_only_with_auth_off_lists_the_required_cert(self, monkeypatch):
         """The cert is all a client needs to connect; the request then succeeds."""
         card = _card_json(monkeypatch, auth=False, mtls_mode="mtls", serves_tls=True)
