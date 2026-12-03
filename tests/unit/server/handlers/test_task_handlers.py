@@ -1,5 +1,6 @@
 """Minimal tests for task handlers."""
 
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 import pytest
 
@@ -79,7 +80,7 @@ class TestTaskHandlers:
         handler = TaskHandlers(
             scheduler=Mock(), storage=mock_storage, anonymous_list_allowed=True
         )
-        request = {"jsonrpc": "2.0", "id": "3", "params": {"length": 10}}
+        request: Any = {"jsonrpc": "2.0", "id": "3", "params": {"length": 10}}
 
         response = await handler.list_tasks(request)
 
@@ -94,7 +95,7 @@ class TestTaskHandlers:
         mock_storage.list_tasks.return_value = []
 
         handler = TaskHandlers(scheduler=Mock(), storage=mock_storage)
-        request = {"jsonrpc": "2.0", "id": "3b", "params": {"length": 5}}
+        request: Any = {"jsonrpc": "2.0", "id": "3b", "params": {"length": 5}}
 
         await handler.list_tasks(request, caller_did="did:bindu:alice")
 

@@ -9,14 +9,18 @@ operations are not affected.
 
 from __future__ import annotations
 
+import time
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from loguru import logger as loguru_logger
 from starlette.testclient import TestClient
 
 from bindu.common.models import AgentManifest
 from bindu.server.applications import BinduApplication
+from bindu.server.handlers import task_handlers as task_handlers_module
 from bindu.server.handlers.context_handlers import ContextHandlers
 from bindu.server.handlers.task_handlers import TaskHandlers
 from bindu.settings import app_settings
@@ -40,7 +44,7 @@ def _manifest() -> Mock:
     return manifest
 
 
-def _rpc(method: str, params: dict | None = None) -> dict:
+def _rpc(method: str, params: dict | None = None) -> Any:
     return {
         "jsonrpc": "2.0",
         "id": str(uuid4()),
@@ -58,6 +62,23 @@ def _call(app: BinduApplication, method: str, headers: dict | None = None) -> di
 
 def _refused(body: dict) -> bool:
     return body.get("error", {}).get("code") == AUTH_REQUIRED
+
+
+@pytest.fixture
+def loguru_records(monkeypatch):
+    """Capture Bindu's loguru records; start each test with a fresh refusal
+    rate limit."""
+    monkeypatch.setattr(task_handlers_module, "_last_refusal_warning", None)
+    records: list[dict] = []
+    sink_id = loguru_logger.add(
+        lambda message: records.append(message.record), level="DEBUG"
+    )
+    yield records
+    loguru_logger.remove(sink_id)
+
+
+def _refusal_records(records: list[dict]) -> list[dict]:
+    return [r for r in records if r["message"].startswith("Refused anonymous")]
 
 
 def _creator(response_class, request_id, error_class, message, code=-32001):
@@ -117,6 +138,72 @@ class TestHandlers:
         assert context_response["result"] == []
         storage.list_tasks.assert_called_once_with(5, owner_did="did:bindu:alice")
         storage.list_contexts.assert_called_once_with(5, owner_did="did:bindu:alice")
+
+
+class TestRefusalLogging:
+    @pytest.mark.asyncio
+    async def test_each_refusal_logged_once_rate_limited(self, loguru_records):
+        storage = AsyncMock()
+        tasks = TaskHandlers(
+            scheduler=Mock(), storage=storage, error_response_creator=_creator
+        )
+        contexts = ContextHandlers(storage=storage, error_response_creator=_creator)
+
+        await tasks.list_tasks(_rpc("tasks/list"))
+        await contexts.list_contexts(_rpc("contexts/list"))
+        await tasks.list_tasks(_rpc("tasks/list"))
+
+        refusals = _refusal_records(loguru_records)
+        assert [r["level"].name for r in refusals] == ["WARNING", "DEBUG", "DEBUG"]
+        assert "Refused anonymous tasks/list" in refusals[0]["message"]
+        assert "Refused anonymous contexts/list" in refusals[1]["message"]
+        assert "no identity" in refusals[0]["message"]
+        assert "loopback" in refusals[0]["message"]
+
+    @pytest.mark.asyncio
+    async def test_warning_again_after_the_interval(self, loguru_records, monkeypatch):
+        handler = TaskHandlers(
+            scheduler=Mock(), storage=AsyncMock(), error_response_creator=_creator
+        )
+
+        await handler.list_tasks(_rpc("tasks/list"))
+        await handler.list_tasks(_rpc("tasks/list"))
+        # Pretend the last warning was logged more than one interval ago.
+        monkeypatch.setattr(
+            task_handlers_module,
+            "_last_refusal_warning",
+            time.monotonic() - task_handlers_module._REFUSAL_LOG_INTERVAL_SECONDS - 1,
+        )
+        await handler.list_tasks(_rpc("tasks/list"))
+
+        levels = [r["level"].name for r in _refusal_records(loguru_records)]
+        assert levels == ["WARNING", "DEBUG", "WARNING"]
+
+    @pytest.mark.asyncio
+    async def test_refusal_not_logged_as_completed(self, loguru_records):
+        storage = AsyncMock()
+        storage.list_tasks.return_value = []
+        refused = TaskHandlers(
+            scheduler=Mock(), storage=storage, error_response_creator=_creator
+        )
+        allowed = TaskHandlers(
+            scheduler=Mock(),
+            storage=storage,
+            error_response_creator=_creator,
+            anonymous_list_allowed=True,
+        )
+
+        await refused.list_tasks(_rpc("tasks/list"))
+        assert not [
+            r for r in loguru_records if "completed successfully" in r["message"]
+        ]
+
+        await allowed.list_tasks(_rpc("tasks/list"))
+        completed = [
+            r for r in loguru_records if "completed successfully" in r["message"]
+        ]
+        assert len(completed) == 1
+        assert _refusal_records(loguru_records)[0]["level"].name == "WARNING"
 
 
 class TestThroughTheApplication:

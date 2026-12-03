@@ -194,14 +194,14 @@ Every task and context row records an owner: the `client_id` of the token that c
 **List operations** (`tasks/list`, `contexts/list`) filter by owner only when the caller has one. An anonymous caller would get no filter at all: the list would hold **every** row in the store, including rows owned by authenticated callers. On a paid agent, that means anyone could read other customers' paid answers without paying. So the agent decides once at startup, from the URL it was configured with, whether it is bound to loopback:
 
 - On a loopback bind (`localhost`, `127.0.0.1`, `::1`), anonymous listing works, so local development is unchanged.
-- On any other bind, including `0.0.0.0` and a tunnel URL, an anonymous `tasks/list` or `contexts/list` gets a JSON-RPC error with code `-32009` (authentication required). The message names the two ways out. A host the agent can't parse counts as "not loopback."
+- On any other bind, including `0.0.0.0` and a tunnel URL, an anonymous `tasks/list` or `contexts/list` gets a JSON-RPC error with code `-32009` (authentication required). The message names the two ways out. A host the agent can't parse counts as "not loopback." The agent logs the refusal as a warning, at most once a minute so a scanner can't flood your log; repeats within that minute go to debug.
 - If every caller of your public agent may see every other caller's tasks, opt back in with `AUTH__ALLOW_ANONYMOUS_LIST=true`.
 
 The decision never reads request headers such as `Host` or `X-Forwarded-For`, because the caller controls those. mTLS without Hydra counts as anonymous here: the certificate authenticates the connection, but it gives the caller no owner identity.
 
 With auth on none of this applies through the A2A endpoint: a request without a token gets a 401, and so does a token without a `client_id`, so every list is scoped to its caller. Rows created while auth was off keep their empty owner after you turn it on, so no authenticated caller can reach them through the point operations above any more. To hand them to someone, run `uv run python scripts/backfill_owner_did.py --owner-did <did>`.
 
-The fix is the same in every case: turn authentication on. Every caller then gets an owner identity, and the point and list operations above are scoped to it. If you run mTLS, use `MTLS__MODE=hybrid` together with `AUTH__ENABLED=true`. `mtls` mode on its own cannot serve authenticated A2A calls in this release: it skips Hydra, so the agent refuses to start in that mode with `AUTH__ENABLED=true`, and with auth off its certificate bootstrap has no Hydra credentials to request a certificate with.
+The fix is the same in every case: turn authentication on. Every caller then gets an owner identity, and the point and list operations above are scoped to it. If you run mTLS, use `MTLS__MODE=hybrid` together with `AUTH__ENABLED=true`. `mtls` mode on its own cannot serve authenticated A2A calls in this release: it skips Hydra, so the agent refuses to start in that mode with `AUTH__ENABLED=true` (one error line, exit status 1, before any key, Hydra client or certificate is created), and with auth off its certificate bootstrap has no Hydra credentials to request a certificate with.
 
 ---
 
