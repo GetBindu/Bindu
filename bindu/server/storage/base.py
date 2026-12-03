@@ -30,6 +30,21 @@ class OwnershipError(Exception):
     """
 
 
+# Upper bound on ``reference_task_ids`` per message. Clients reference the
+# task they are following up on (the gateway sends one id), so 64 leaves
+# ample headroom while bounding the history the worker assembles and the
+# size of the ownership lookup.
+MAX_REFERENCE_TASK_IDS = 64
+
+
+class ReferenceLimitError(ValueError):
+    """Raised when a message lists more ``reference_task_ids`` than allowed.
+
+    The message is safe to return to clients: it states the limit and
+    nothing else. Handlers should map it to an invalid-params error.
+    """
+
+
 class Storage(ABC, Generic[ContextT]):
     """Abstract storage interface for A2A protocol task and context management.
 
@@ -73,7 +88,25 @@ class Storage(ABC, Generic[ContextT]):
         message: Message,
         caller_did: str | None = None,
     ) -> Task:
-        """Create and store a new task.
+        """Create a new task, or continue an existing non-terminal one.
+
+        When ``message["task_id"]`` names an existing task, the message is
+        appended to its history and the task is reset to 'submitted'. That
+        continuation requires the caller to own the task (stored
+        ``owner_did == caller_did``) and ``context_id`` to equal the task's
+        stored context; otherwise ``OwnershipError`` is raised before any
+        write and before the terminal-state check. With auth disabled every
+        owner is ``None``, so ``None == None`` and dev-mode continuation is
+        allowed; a ``None``-owned task continued by an authenticated caller
+        is refused, consistent with ``get_task``.
+
+        ``message["reference_task_ids"]`` may list at most
+        ``MAX_REFERENCE_TASK_IDS`` ids (``ReferenceLimitError`` otherwise) and
+        is de-duplicated in order. Every id that names an existing task must
+        also be owned by ``caller_did`` (same ``None == None`` rule), or
+        ``OwnershipError`` is raised before any write. An id that names no
+        task is accepted, as before: there is nothing to read, and the worker
+        re-checks ownership when it loads referenced history.
 
         Args:
             context_id: Context to associate the task with
@@ -84,13 +117,22 @@ class Storage(ABC, Generic[ContextT]):
                 disabled.
 
         Returns:
-            Newly created task in 'submitted' state
+            The new or continued task in 'submitted' state
 
         Raises:
             OwnershipError: If ``context_id`` refers to an existing context
-                whose ``owner_did`` does not match ``caller_did``. Callers
-                must translate this to a ``ContextNotFoundError`` JSON-RPC
-                response to avoid leaking the context's existence.
+                whose ``owner_did`` does not match ``caller_did``; if the task
+                exists and its ``owner_did`` or ``context_id`` does not match;
+                or if a referenced task exists with a different owner.
+                Callers translate this to a not-found JSON-RPC response, so
+                the refusal carries none of the resource's data or state. It
+                does not hide existence: an id that is already taken is
+                refused, while an unused id creates a new task. The "before
+                any write" guarantee covers storage only; work a caller does
+                before calling ``submit_task`` (for example validating a push
+                config, which may resolve the webhook host) still happens.
+            ReferenceLimitError: If ``reference_task_ids`` is over the limit
+                (raised before any storage access).
             ValueError: If the existing task is in a terminal state (immutable).
         """
 
@@ -410,6 +452,23 @@ class Storage(ABC, Generic[ContextT]):
 
         Returns:
             Owner DID string if recorded, None otherwise
+        """
+
+    @abstractmethod
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Load a task and its ``owner_did`` in one read.
+
+        Use this when the owner decides whether the task's content may be
+        used: separate ``load_task`` and ``get_task_owner`` calls can see
+        different rows if the task is deleted and its id reused in between.
+
+        Args:
+            task_id: Unique identifier of the task
+
+        Returns:
+            ``(task, owner_did)`` if the task exists, None otherwise
         """
 
     @abstractmethod

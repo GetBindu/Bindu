@@ -35,6 +35,7 @@ from bindu.utils.logging import get_logger
 from bindu.utils.retry import retry_storage_operation
 
 from .base import OwnershipError, Storage
+from .helpers.normalization import check_reference_count, limit_reference_task_ids
 from .helpers.validation import validate_uuid_type
 
 logger = get_logger("bindu.server.storage.memory_storage")
@@ -158,6 +159,8 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         Raises:
             TypeError: If IDs are invalid types
             ValueError: If attempting to continue a terminal task
+            OwnershipError: If the context belongs to another caller, or the
+                task exists and belongs to another caller or another context
         """
         context_id = validate_uuid_type(context_id, "context_id")
 
@@ -190,6 +193,8 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         ref_ids_key = "reference_task_ids"
         if ref_ids_key in message:
             ref_ids = message[ref_ids_key]
+            # Refuse before parsing an arbitrarily long list.
+            check_reference_count(message)
             if ref_ids is not None:
                 normalized_refs = []
                 for ref_id in ref_ids:
@@ -202,6 +207,7 @@ class InMemoryStorage(Storage[dict[str, Any]]):
                             f"reference_task_id must be UUID or str, got {type(ref_id).__name__}"
                         )
                 message["reference_task_ids"] = normalized_refs
+                limit_reference_task_ids(message)
 
         # Refuse if the context already exists and is owned by someone else.
         # Checked before the task existence branch because a reused task_id on
@@ -213,10 +219,31 @@ class InMemoryStorage(Storage[dict[str, Any]]):
                     f"Context {context_id} is owned by a different caller."
                 )
 
+        # Referenced tasks feed their history to the agent, so each one that
+        # exists must belong to the caller (None == None in dev mode). An id
+        # that names no task is accepted; the worker re-checks on load.
+        for ref_id in message.get("reference_task_ids") or []:
+            if ref_id in self.tasks and self._task_owners.get(ref_id) != caller_did:
+                raise OwnershipError("Referenced task is not available to this caller.")
+
         # Check if task already exists
         existing_task = self.tasks.get(task_id)
 
         if existing_task:
+            # Continuing a task requires owning it, and the supplied context
+            # must be the task's own. Checked before the terminal-state check
+            # so a foreign task_id gets the same OwnershipError whatever its
+            # state, and nothing about it (history, state) reaches the caller.
+            # Dev mode (auth off) stores and passes owner None everywhere, so
+            # None == None and continuation stays allowed there; a None-owned
+            # task continued by an authenticated caller is refused, matching
+            # get_task.
+            if (
+                self._task_owners.get(task_id) != caller_did
+                or existing_task["context_id"] != context_id
+            ):
+                raise OwnershipError("Task is not available to this caller.")
+
             # Task exists - check if it's mutable
             current_state = existing_task["status"]["state"]
 
@@ -241,7 +268,9 @@ class InMemoryStorage(Storage[dict[str, Any]]):
                 state="submitted", timestamp=datetime.now(timezone.utc).isoformat()
             )
 
-            return existing_task
+            # Hand back a copy, as load_task does, so the caller cannot
+            # mutate stored state through the returned object.
+            return _fast_deepcopy(existing_task)
 
         # Task doesn't exist - create new task
         task_status = TaskStatus(
@@ -595,6 +624,16 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         """Return the owner DID for a task, or None if unknown or unowned."""
         task_id = validate_uuid_type(task_id, "task_id")
         return self._task_owners.get(task_id)
+
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Return a copy of the task and its owner DID, read together."""
+        task_id = validate_uuid_type(task_id, "task_id")
+        task = self.tasks.get(task_id)
+        if task is None:
+            return None
+        return _fast_deepcopy(task), self._task_owners.get(task_id)
 
     async def get_context_owner(self, context_id: UUID) -> str | None:
         """Return the owner DID for a context, or None if unknown or unowned."""

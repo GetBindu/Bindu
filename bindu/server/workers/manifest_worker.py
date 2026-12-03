@@ -515,11 +515,36 @@ class ManifestWorker(Worker):
 
         if reference_task_ids:
             # Strategy 1: Explicit references (A2A refinement pattern)
+            # Only history from tasks with the same owner as this task is
+            # used (None == None in dev mode). Storage refuses foreign
+            # references at submit time; this covers rows stored before that
+            # check existed and ids that were unused at submit time. If the
+            # current task is gone, its owner is unknown: use no references.
+            # Each task is read together with its owner, so a task deleted
+            # and re-created under the same id in between cannot mix them.
+            current = await self.storage.load_task_with_owner(task["id"])
+            task_owner = current[1] if current is not None else None
+            if current is None:
+                reference_task_ids = []
+            # Load each referenced task once, in the order first listed.
+            unique_ids = dict.fromkeys(
+                UUID(ref) if isinstance(ref, str) else ref for ref in reference_task_ids
+            )
             referenced_messages: list[Message] = []
-            for task_id in reference_task_ids:
-                # Ensure task_id is UUID object
-                task_id_uuid = UUID(task_id) if isinstance(task_id, str) else task_id
-                ref_task = await self.storage.load_task(task_id_uuid)
+            for task_id_uuid in unique_ids:
+                loaded = await self.storage.load_task_with_owner(task_id_uuid)
+                if loaded is None:
+                    continue
+                ref_task, ref_owner = loaded
+                if ref_owner != task_owner:
+                    logger.warning(
+                        "Skipping referenced task with a different owner",
+                        extra={
+                            "task_id": str(task["id"]),
+                            "reference_task_id": str(task_id_uuid),
+                        },
+                    )
+                    continue
                 if ref_task and ref_task.get("history"):
                     referenced_messages.extend(ref_task["history"])
 

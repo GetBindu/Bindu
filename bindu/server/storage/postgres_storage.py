@@ -55,6 +55,7 @@ from .helpers import (
     validate_uuid_type,
 )
 from .helpers.db_operations import get_current_utc_timestamp, prepare_jsonb_value
+from .helpers.normalization import check_reference_count, limit_reference_task_ids
 from .schema import (
     contexts_table,
     task_feedback_table,
@@ -156,6 +157,18 @@ class PostgresStorage(Storage[dict[str, Any]]):
             masked_url = mask_database_url(self.database_url)
             logger.info("Connecting to PostgreSQL database with SQLAlchemy...")
 
+            # Scope every pooled connection to the DID schema by passing
+            # search_path as a connection startup parameter. Unlike a SET run
+            # from a connect hook, a startup parameter is the session default:
+            # transaction rollbacks (including the pool's reset-on-return)
+            # cannot undo it.
+            connect_args: dict[str, Any] = {}
+            if self.schema_name:
+                sanitized_schema = sanitize_identifier(self.schema_name)
+                connect_args["server_settings"] = {
+                    "search_path": f'"{sanitized_schema}"'
+                }
+
             # Create async engine
             self._engine = create_async_engine(
                 self.database_url,
@@ -164,19 +177,8 @@ class PostgresStorage(Storage[dict[str, Any]]):
                 pool_timeout=self.timeout,
                 pool_pre_ping=True,  # Verify connections before using
                 echo=False,  # Set to True for SQL query logging
+                connect_args=connect_args,
             )
-
-            # Set up event listener to set search_path for DID schema
-            if self.schema_name:
-                from sqlalchemy import event
-
-                sanitized_schema = sanitize_identifier(self.schema_name)
-
-                @event.listens_for(self._engine.sync_engine, "connect")
-                def set_search_path(dbapi_conn, connection_record):
-                    cursor = dbapi_conn.cursor()
-                    cursor.execute(f'SET search_path TO "{sanitized_schema}"')
-                    cursor.close()
 
             # Create session factory
             self._session_factory = async_sessionmaker(
@@ -362,24 +364,68 @@ class PostgresStorage(Storage[dict[str, Any]]):
         Raises:
             TypeError: If IDs are invalid types
             ValueError: If attempting to continue a terminal task
+            OwnershipError: If the context belongs to another caller, or the
+                task exists and belongs to another caller or another context
         """
         context_id = validate_uuid_type(context_id, "context_id")
         task_id = normalize_uuid(message.get("task_id"), "task_id")
+        # Refuse before parsing an arbitrarily long list.
+        check_reference_count(message)
         message = normalize_message_uuids(
             message, task_id=task_id, context_id=context_id
         )
+        message = limit_reference_task_ids(message)
 
         self._ensure_connected()
 
         async def _submit():
             async with self._get_session_with_schema() as session:
                 async with session.begin():
-                    # Check if task exists
-                    stmt = select(tasks_table).where(tasks_table.c.id == task_id)
+                    # Check if task exists. FOR UPDATE: once the ownership
+                    # check below passes, the row cannot be deleted, replaced
+                    # or finished by another transaction until this append
+                    # commits.
+                    stmt = (
+                        select(tasks_table)
+                        .where(tasks_table.c.id == task_id)
+                        .with_for_update()
+                    )
                     result = await session.execute(stmt)
                     existing = result.first()
 
+                    # Referenced tasks feed their history to the agent, so
+                    # each one that exists must belong to the caller (None ==
+                    # None in dev mode). An id that names no task is accepted;
+                    # the worker re-checks on load.
+                    ref_ids = message.get("reference_task_ids") or []
+                    if ref_ids:
+                        ref_rows = await session.execute(
+                            select(tasks_table.c.owner_did).where(
+                                tasks_table.c.id.in_(ref_ids)
+                            )
+                        )
+                        if any(row.owner_did != caller_did for row in ref_rows):
+                            raise OwnershipError(
+                                "Referenced task is not available to this caller."
+                            )
+
                     if existing:
+                        # Continuing a task requires owning it, and the
+                        # supplied context must be the task's own. Checked
+                        # before the terminal-state check so a foreign task_id
+                        # gets the same OwnershipError whatever its state.
+                        # Dev mode (auth off) stores owner NULL and passes
+                        # caller None, so None == None and continuation stays
+                        # allowed; a NULL-owned task continued by an
+                        # authenticated caller is refused, matching get_task.
+                        if (
+                            existing.owner_did != caller_did
+                            or existing.context_id != context_id
+                        ):
+                            raise OwnershipError(
+                                "Task is not available to this caller."
+                            )
+
                         # Task exists - check if mutable
                         current_state = existing.state
 
@@ -394,9 +440,15 @@ class PostgresStorage(Storage[dict[str, Any]]):
                             f"Continuing existing task {task_id} from state '{current_state}'"
                         )
 
+                        # Guard on state as well. The row lock above already
+                        # prevents a concurrent change, so zero rows here
+                        # means the task is terminal; refuse it in this same
+                        # transaction.
+                        terminal_states = app_settings.agent.terminal_states
                         stmt = (
                             update(tasks_table)
                             .where(tasks_table.c.id == task_id)
+                            .where(tasks_table.c.state.notin_(terminal_states))
                             .values(
                                 history=func.jsonb_concat(
                                     tasks_table.c.history,
@@ -410,6 +462,20 @@ class PostgresStorage(Storage[dict[str, Any]]):
                         )
                         result = await session.execute(stmt)
                         updated_row = result.first()
+
+                        if updated_row is None:
+                            state_now = (
+                                await session.execute(
+                                    select(tasks_table.c.state).where(
+                                        tasks_table.c.id == task_id
+                                    )
+                                )
+                            ).scalar()
+                            raise ValueError(
+                                TERMINAL_STATE_ERROR_TEMPLATE.format(
+                                    task_id=task_id, state=state_now
+                                )
+                            )
 
                         return self._row_to_task(updated_row)
 
@@ -1132,6 +1198,24 @@ class PostgresStorage(Storage[dict[str, Any]]):
                 return row.owner_did
 
         return await self._retry_on_connection_error(_lookup)
+
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Return the task and its owner DID from the same row."""
+        task_id = validate_uuid_type(task_id, "task_id")
+        self._ensure_connected()
+
+        async def _load():
+            async with self._get_session_with_schema() as session:
+                stmt = select(tasks_table).where(tasks_table.c.id == task_id)
+                result = await session.execute(stmt)
+                row = result.first()
+                if row is None:
+                    return None
+                return self._row_to_task(row), row.owner_did
+
+        return await self._retry_on_connection_error(_load)
 
     async def get_context_owner(self, context_id: UUID) -> str | None:
         """Return the owner DID for a context, or None if unknown or unowned."""
