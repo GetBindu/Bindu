@@ -34,6 +34,10 @@ from bindu.common.protocol.types import (
 from bindu.settings import app_settings
 
 from bindu.utils.logging import get_logger
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    InvalidPushConfigError,
+)
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
 from bindu.server.errors import MalformedContextIdError
@@ -137,7 +141,22 @@ class MessageHandlers:
         request_params: Mapping[str, Any],
         caller_did: str | None = None,
     ) -> tuple[Task, UUID]:
-        """Submit task to storage and schedule it with shared send/stream logic."""
+        """Submit task to storage and schedule it with shared send/stream logic.
+
+        Order matters:
+
+        1. Message metadata is normalised and ``_payment_context`` is removed
+           *before* the message is stored, so payment authorizations never
+           reach task history.
+        2. A push config is validated before the task is stored, so a rejected
+           webhook leaves no orphaned task behind.
+        3. The push config is registered only *after* ``submit_task``, which
+           enforces task ownership.
+
+        Raises:
+            InvalidPushConfigError: If the push config is not an accepted
+                webhook (raised before anything is stored).
+        """
         message = request_params["message"]
         context_id = self.context_id_parser(message.get("context_id"))
 
@@ -155,8 +174,13 @@ class MessageHandlers:
             message["metadata"] = {}
             message_metadata = message["metadata"]
 
-        # ✅ SAFE payment context handling
+        # ✅ SAFE payment context handling: pop before storage sees the message
         payment_context = message_metadata.pop("_payment_context", None)
+
+        config = request_params.get("configuration", {})
+        push_config = config.get("push_notification_config")
+        if push_config and self.push_manager and self.push_manager.is_push_supported():
+            await self.push_manager.validate_push_config(push_config)
 
         task: Task = await self.storage.submit_task(
             context_id, message, caller_did=caller_did
@@ -168,16 +192,25 @@ class MessageHandlers:
             message=message,
         )
 
-        config = request_params.get("configuration", {})
         if history_length := config.get("history_length"):
             scheduler_params["history_length"] = history_length
 
-        push_config = config.get("push_notification_config")
         if push_config and self.push_manager:
+            # register_push_config ignores the config (with a warning) when
+            # push notifications are off for this agent.
             is_long_running = config.get("long_running", False)
-            await self.push_manager.register_push_config(
-                task["id"], push_config, persist=is_long_running
-            )
+            try:
+                await self.push_manager.register_push_config(
+                    task["id"], push_config, persist=is_long_running
+                )
+            except InvalidPushConfigError as exc:
+                # Validated above, so only a DNS change in between gets here.
+                # The task is already stored: run it without push.
+                logger.warning(
+                    "Push notification config rejected after task submit",
+                    task_id=str(task["id"]),
+                    reason=str(exc),
+                )
 
         if payment_context is not None:
             scheduler_params["payment_context"] = payment_context
@@ -246,6 +279,15 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except InvalidPushConfigError as exc:
+            logger.warning("Rejected push notification config", reason=str(exc))
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
+            )
         return SendMessageResponse(jsonrpc="2.0", id=request["id"], result=task)
 
     @trace_task_operation("stream_message")
@@ -290,6 +332,15 @@ class MessageHandlers:
                 request["id"],
                 ContextNotFoundError,
                 "Context not found",
+            )
+        except InvalidPushConfigError as exc:
+            logger.warning("Rejected push notification config", reason=str(exc))
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
             )
 
         async def stream_generator():
