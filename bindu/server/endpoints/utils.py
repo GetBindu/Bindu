@@ -105,11 +105,18 @@ def handle_endpoint_errors(endpoint_name: str) -> Callable:
             try:
                 return await func(*args, **kwargs)
             except Exception as e:
+                # Arguments, not an f-string: loguru str.format()s the
+                # template, and exception text may contain "{...}". The
+                # detail stays in the log; the client gets a generic error.
                 logger.error(
-                    f"Error serving {endpoint_name} to {client_ip}: {e}", exc_info=True
+                    "Error serving {} to {}: {}: {}",
+                    endpoint_name,
+                    client_ip,
+                    type(e).__name__,
+                    repr(str(e))[:500],
                 )
                 code, message = extract_error_fields(InternalError)
-                return jsonrpc_error(code, message, str(e), status=500)
+                return jsonrpc_error(code, message, status=500)
 
         return wrapper
 
