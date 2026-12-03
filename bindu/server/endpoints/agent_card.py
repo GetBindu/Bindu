@@ -9,8 +9,14 @@ from uuid import UUID
 from starlette.requests import Request
 from starlette.responses import Response
 
-from bindu.common.protocol.types import AgentCard, AgentCapabilities, agent_card_ta
+from bindu.common.protocol.types import (
+    AgentCard,
+    AgentCapabilities,
+    SecurityScheme,
+    agent_card_ta,
+)
 from bindu.server.applications import BinduApplication
+from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 from .utils import create_response_with_x402, handle_endpoint_errors, get_client_ip
 
@@ -71,6 +77,55 @@ def _serialize_extensions(capabilities: dict) -> None:
     capabilities["extensions"] = serializable_extensions
 
 
+HYDRA_SCHEME_NAME = "hydra_oauth2"
+MTLS_SCHEME_NAME = "mtls"
+
+
+def _security_fields(
+    app: BinduApplication,
+) -> tuple[dict[str, SecurityScheme], list[dict[str, list[str]]]]:
+    """Describe the inbound auth the app actually installed, in A2A shape.
+
+    Returns ``(security_schemes, security)``. Both are empty when no auth
+    middleware runs, so the card never advertises protection that isn't
+    there. When several layers run (Hydra + mTLS hybrid mode) the caller
+    needs all of them, so they share one requirement object (AND).
+    """
+    schemes: dict[str, SecurityScheme] = {}
+    requirement: dict[str, list[str]] = {}
+
+    # `is True` keeps Mock-based apps in tests from reading as auth-on.
+    if getattr(app, "_hydra_auth_active", False) is True:
+        public_url = app_settings.hydra.public_url.rstrip("/")
+        scopes = sorted(
+            {s for scopes in app_settings.auth.permissions.values() for s in scopes}
+        )
+        schemes[HYDRA_SCHEME_NAME] = {
+            "type": "oauth2",
+            "description": (
+                "Ory Hydra OAuth2. Send the access token as "
+                "'Authorization: Bearer <token>'. DID clients must also sign "
+                "requests (X-DID-Signature)."
+            ),
+            "flows": {
+                "clientCredentials": {
+                    "tokenUrl": f"{public_url}/oauth2/token",
+                    "scopes": {scope: scope for scope in scopes},
+                }
+            },
+        }
+        requirement[HYDRA_SCHEME_NAME] = []
+
+    if getattr(app, "_mtls_auth_active", False) is True:
+        schemes[MTLS_SCHEME_NAME] = {
+            "type": "mutualTLS",
+            "description": "Client certificate issued by the Bindu step-ca.",
+        }
+        requirement[MTLS_SCHEME_NAME] = []
+
+    return schemes, ([requirement] if requirement else [])
+
+
 def create_agent_card(app: BinduApplication) -> AgentCard:
     """Create agent card from application manifest.
 
@@ -119,7 +174,9 @@ def create_agent_card(app: BinduApplication) -> AgentCard:
     capabilities = dict(manifest.capabilities)
     _serialize_extensions(capabilities)
 
-    return AgentCard(
+    security_schemes, security = _security_fields(app)
+
+    card = AgentCard(
         id=agent_id,
         name=manifest.name,
         description=manifest.description or DEFAULT_AGENT_DESCRIPTION,
@@ -140,6 +197,10 @@ def create_agent_card(app: BinduApplication) -> AgentCard:
         default_input_modes=DEFAULT_INPUT_MODES,
         default_output_modes=DEFAULT_OUTPUT_MODES,
     )
+    if security_schemes:
+        card["security_schemes"] = security_schemes
+        card["security"] = security
+    return card
 
 
 @handle_endpoint_errors("agent card")
