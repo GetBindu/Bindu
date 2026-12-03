@@ -20,14 +20,12 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
-from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import UUID
 
 import grpc
 
-from bindu.common.models import AgentManifest
 from bindu.extensions.did.did_agent_extension import SDK_AGENTS_ROOT, is_within
 from bindu.grpc.client import GrpcAgentClient
 from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
@@ -35,6 +33,7 @@ from bindu.grpc.registry import (
     AgentRegistry,
     RegistrationConflictError,
     name_key,
+    safe_repr,
 )
 from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
@@ -107,14 +106,35 @@ CORE_LEVEL_CONFIG_KEYS = frozenset(
 #: listens and which browser origins it allows).
 SDK_DEPLOYMENT_KEYS = frozenset({"url", "expose", "protocol_version", "cors_origins"})
 
-#: ``extra_metadata`` keys are also set as attributes on the AgentManifest
-#: (see create_manifest), so a key that names anything the manifest already
-#: has (``id``, ``run``, ``global_webhook_url``, ``did_extension``, ...)
-#: would overwrite what the core set. Those, and private names, are refused.
-_RESERVED_METADATA_KEYS = frozenset(dir(AgentManifest)) | frozenset(
-    f.name for f in dataclass_fields(AgentManifest)
-)
+#: Where an operator sets each core-level option instead. Keys not listed
+#: here (``tunnel``, ``private_skills``, ``allowed_dids``, ``key_password``,
+#: ``recreate_keys`` and other ``oltp_*`` options) cannot be set for SDK
+#: agents in this release.
+CORE_LEVEL_KEY_ENV = {
+    "vault": "VAULT__ENABLED, VAULT__URL, VAULT__TOKEN",
+    "auth": "AUTH__ENABLED, AUTH__PROVIDER (HYDRA__* for Hydra)",
+    "storage": "STORAGE_TYPE, DATABASE_URL",
+    "scheduler": "SCHEDULER_TYPE, REDIS_URL",
+    "sentry": "SENTRY_ENABLED, SENTRY_DSN",
+    "global_webhook_url": "WEBHOOK_URL, applied to every push-enabled agent",
+    "global_webhook_token": "WEBHOOK_TOKEN, applied to every push-enabled agent",
+    "negotiation": "NEGOTIATION__*, OPENROUTER_API_KEY",
+    "oltp_endpoint": "OLTP_ENDPOINT",
+    "oltp_service_name": "OLTP_SERVICE_NAME",
+    "oltp_headers": "OLTP_HEADERS",
+}
+
+#: ``extra_metadata`` stays plain data on the gRPC path (the agent card's
+#: ``extra_data``); its keys are never set as manifest attributes. Keys are
+#: only bounded in length.
 MAX_METADATA_KEY_LENGTH = 64
+
+#: Seconds an admitted registration waits for a free slot before it gets
+#: RESOURCE_EXHAUSTED.
+REGISTRATION_SLOT_WAIT = 2.0
+
+#: Longest ``author`` accepted over gRPC (it becomes part of the DID).
+MAX_AUTHOR_LENGTH = 256
 
 #: Deepest JSON nesting accepted in ``config_json``.
 MAX_CONFIG_DEPTH = 32
@@ -130,11 +150,8 @@ class InvalidSdkConfigError(ValueError):
 
 
 def _key_list(keys: list[str]) -> str:
-    """Render key names for a log line or error, bounded in size."""
-    shown = [
-        k if len(k) <= MAX_LOGGED_KEY_LENGTH else k[:MAX_LOGGED_KEY_LENGTH] + "..."
-        for k in keys[:MAX_LOGGED_KEYS]
-    ]
+    """Render key names for a log line or error, bounded and escaped."""
+    shown = [safe_repr(k, MAX_LOGGED_KEY_LENGTH) for k in keys[:MAX_LOGGED_KEYS]]
     more = len(keys) - len(shown)
     return ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
 
@@ -152,6 +169,26 @@ def _json_depth(value: Any) -> int:
             depth = max(depth, level)
             stack.extend((v, level + 1) for v in item)
     return depth
+
+
+def _core_level_message(keys: list[str]) -> str:
+    """Explain, per key, where a refused core-level option can be set."""
+    via_env = [k for k in keys if k in CORE_LEVEL_KEY_ENV]
+    unavailable = [k for k in keys if k not in CORE_LEVEL_KEY_ENV]
+    parts = ["RegisterAgent cannot set options of the Bindu core itself."]
+    if via_env:
+        shown = [f"{k} ({CORE_LEVEL_KEY_ENV[k]})" for k in via_env]
+        parts.append(
+            "Set these in the core's environment instead: " + "; ".join(shown) + "."
+        )
+    if unavailable:
+        parts.append(
+            "Not available for SDK agents in this release: "
+            + _key_list(unavailable)
+            + "."
+        )
+    parts.append("Remove these keys from the agent config.")
+    return " ".join(parts)
 
 
 def _is_core_level_key(key: str) -> bool:
@@ -172,16 +209,11 @@ def filter_sdk_config(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]
     Raises:
         InvalidSdkConfigError: The config sets core-level keys (see
             ``CORE_LEVEL_CONFIG_KEYS``), or ``extra_metadata`` is not an
-            object or has a key that names a manifest attribute.
+            object or has a key longer than ``MAX_METADATA_KEY_LENGTH``.
     """
     core_level = sorted(k for k in config if _is_core_level_key(k))
     if core_level:
-        raise InvalidSdkConfigError(
-            f"Config keys {_key_list(core_level)} configure the Bindu core itself "
-            "and cannot be set through RegisterAgent. Set them on the core through "
-            "its environment (for example STORAGE_TYPE, AUTH__ENABLED, "
-            "VAULT__ENABLED) and remove them from the agent config."
-        )
+        raise InvalidSdkConfigError(_core_level_message(core_level))
 
     kept = {k: v for k, v in config.items() if k in SDK_CONFIG_KEYS}
     dropped = [k for k in config if k not in SDK_CONFIG_KEYS]
@@ -198,20 +230,43 @@ def filter_sdk_config(config: dict[str, Any]) -> tuple[dict[str, Any], list[str]
     if metadata is not None:
         if not isinstance(metadata, dict):
             raise InvalidSdkConfigError("extra_metadata must be a JSON object")
-        reserved = sorted(
-            k
-            for k in metadata
-            if k in _RESERVED_METADATA_KEYS
-            or k.startswith("_")
-            or len(k) > MAX_METADATA_KEY_LENGTH
-        )
-        if reserved:
+        too_long = sorted(k for k in metadata if len(k) > MAX_METADATA_KEY_LENGTH)
+        if too_long:
             raise InvalidSdkConfigError(
-                f"extra_metadata keys {_key_list(reserved)} are not allowed: they "
-                "name agent manifest fields, start with '_', or are longer than "
-                f"{MAX_METADATA_KEY_LENGTH} characters"
+                f"extra_metadata keys must be at most {MAX_METADATA_KEY_LENGTH} "
+                f"characters: {_key_list(too_long)}"
             )
+    _check_execution_cost(kept.get("execution_cost"))
     return kept, sorted(str(k) for k in dropped)
+
+
+#: execution_cost string fields end up in x402 log lines and payment
+#: requirements, so they are bounded and must be single-line.
+_EXECUTION_COST_FIELDS = ("amount", "token", "network", "pay_to_address")
+MAX_EXECUTION_COST_FIELD_LENGTH = 128
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) in _FORBIDDEN_NAME_CATEGORIES for ch in text)
+
+
+def _check_execution_cost(value: Any) -> None:
+    """Refuse execution_cost string fields that are oversized or multi-line."""
+    entries = value if isinstance(value, list) else [value]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue  # shape errors are reported by _bindufy_core
+        for field_name in _EXECUTION_COST_FIELDS:
+            field_value = entry.get(field_name)
+            if not isinstance(field_value, str):
+                continue
+            if len(field_value) > MAX_EXECUTION_COST_FIELD_LENGTH or _has_control_chars(
+                field_value
+            ):
+                raise InvalidSdkConfigError(
+                    f"execution_cost.{field_name} must be a single line of at most "
+                    f"{MAX_EXECUTION_COST_FIELD_LENGTH} characters"
+                )
 
 
 class _KeyedLocks:
@@ -318,6 +373,25 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
     return key_dir
 
 
+def _validate_author(author: Any) -> None:
+    """Check the author the way the name is checked: it becomes part of the DID.
+
+    Raises:
+        InvalidAgentNameError: Missing, not a string, blank, longer than
+            MAX_AUTHOR_LENGTH, or containing control characters / line breaks.
+    """
+    if not isinstance(author, str) or not author.strip():
+        raise InvalidAgentNameError("Agent config must include a non-empty 'author'")
+    if len(author) > MAX_AUTHOR_LENGTH:
+        raise InvalidAgentNameError(
+            f"Author must be at most {MAX_AUTHOR_LENGTH} characters"
+        )
+    if _has_control_chars(author):
+        raise InvalidAgentNameError(
+            "Author must not contain control characters or line breaks"
+        )
+
+
 def _expected_agent_id(config: dict) -> str:
     """Predict the agent_id _bindufy_core will assign, before running it.
 
@@ -384,14 +458,25 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
     """
 
     def __init__(
-        self, registry: AgentRegistry, max_concurrent_registrations: int = 2
+        self,
+        registry: AgentRegistry,
+        max_concurrent_registrations: int = 2,
+        max_waiting_registrations: int = 1,
     ) -> None:
-        """Serve ``registry``; allow this many registrations at once."""
+        """Serve ``registry`` with bounded registration concurrency.
+
+        Args:
+            registry: Agent registry shared with the server.
+            max_concurrent_registrations: Registrations that run at once.
+            max_waiting_registrations: Further registrations that may wait
+                (up to REGISTRATION_SLOT_WAIT) for a running one to finish.
+                Anything beyond gets RESOURCE_EXHAUSTED at once.
+        """
         self.registry = registry
-        # Non-blocking: a registration over the limit fails fast with
-        # RESOURCE_EXHAUSTED instead of parking a worker thread.
-        self._registration_slots = threading.BoundedSemaphore(
-            max(1, max_concurrent_registrations)
+        concurrent = max(1, max_concurrent_registrations)
+        self._registration_slots = threading.BoundedSemaphore(concurrent)
+        self._registration_admission = threading.BoundedSemaphore(
+            concurrent + max(0, max_waiting_registrations)
         )
         # Per name / agent_id: registrations of different agents never wait
         # for each other, and slow ones cannot tie up every worker thread.
@@ -431,17 +516,24 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             RegisterAgentResponse with agent_id, DID, and A2A URL.
         """
         # Registrations get a bounded share of the worker pool, so heartbeats
-        # and unregistrations always find a free thread.
-        if not self._registration_slots.acquire(blocking=False):
-            return self._reject(
-                context,
-                grpc.StatusCode.RESOURCE_EXHAUSTED,
-                "Too many registrations in progress on this core; retry shortly",
-            )
+        # and unregistrations always find a free thread. Admission (running
+        # + waiting) is checked without blocking; a registration that is
+        # admitted then waits up to REGISTRATION_SLOT_WAIT for a slot.
+        busy = (
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "Too many registrations in progress on this core; retry shortly",
+        )
+        if not self._registration_admission.acquire(blocking=False):
+            return self._reject(context, *busy)
         try:
-            return self._register(request, context)
+            if not self._registration_slots.acquire(timeout=REGISTRATION_SLOT_WAIT):
+                return self._reject(context, *busy)
+            try:
+                return self._register(request, context)
+            finally:
+                self._registration_slots.release()
         finally:
-            self._registration_slots.release()
+            self._registration_admission.release()
 
     def _register(
         self,
@@ -484,13 +576,15 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         author = config.get("author")
         callback = request.grpc_callback_address
         logger.info(
-            f"RegisterAgent received for {agent_name!r} with callback at {callback!r}"
+            f"RegisterAgent received for {safe_repr(agent_name)} with callback at "
+            f"{safe_repr(callback)}"
         )
 
         # 2. Validate the name as ONE folder under .bindu/agents, and predict
         #    the agent_id, before anything touches the filesystem.
         try:
             key_dir = resolve_agent_key_dir(agent_name)
+            _validate_author(author)
             agent_id = _expected_agent_id(config)
         except ValueError as e:
             return self._reject(
@@ -537,7 +631,10 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     caller_dir=key_dir,
                     skills_override=skills,
                     skip_handler_validation=True,
-                    run_server_in_background=True,  # Don't block the gRPC call
+                    run_server_in_background=True,  # returns once HTTP is up
+                    # Registrant metadata stays data (agent card extra_data);
+                    # it is never set as attributes on the manifest.
+                    extra_metadata_as_attributes=False,
                 )
 
                 # 8. Register in our registry
@@ -550,9 +647,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 )
 
                 logger.info(
-                    f"Agent {agent_name!r} registered successfully: "
-                    f"id={manifest.id}, did={manifest.did_extension.did}, "
-                    f"url={manifest.url}"
+                    f"Agent {safe_repr(agent_name)} registered successfully: "
+                    f"id={manifest.id}, did={safe_repr(manifest.did_extension.did)}, "
+                    f"url={safe_repr(manifest.url)}"
                 )
 
                 return agent_handler_pb2.RegisterAgentResponse(
@@ -568,9 +665,11 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except Exception as e:
                 self._remove_new_key_dir(key_dir, created_key_dir)
                 error_msg = f"Registration failed: {e}"
-                # opt(exception=True), not exc_info=True: loguru would run
-                # str.format on a message that may echo caller-supplied braces.
-                logger.opt(exception=True).error("Registration failed: {}", e)
+                # The message may echo caller-supplied text (braces, line
+                # breaks): log it as a bounded repr through a "{}" argument,
+                # never as the format string; the traceback goes to debug.
+                logger.error("Registration failed: {}", safe_repr(str(e), 300))
+                logger.opt(exception=True).debug("Registration failure traceback")
                 return agent_handler_pb2.RegisterAgentResponse(
                     success=False, error=error_msg
                 )
@@ -596,7 +695,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         message: str,
     ) -> agent_handler_pb2.RegisterAgentResponse:
         """Fail RegisterAgent with a gRPC status (callers see an RpcError)."""
-        logger.warning(f"RegisterAgent refused ({code.name}): {message}")
+        logger.warning(
+            f"RegisterAgent refused ({code.name}): {safe_repr(message, 400)}"
+        )
         context.set_code(code)
         context.set_details(message)
         return agent_handler_pb2.RegisterAgentResponse(success=False, error=message)
@@ -617,7 +718,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         """
         updated = self.registry.update_heartbeat(request.agent_id)
         if not updated:
-            logger.warning(f"Heartbeat from unknown agent: {request.agent_id}")
+            logger.warning(
+                f"Heartbeat from unknown agent: {safe_repr(request.agent_id)}"
+            )
         return agent_handler_pb2.HeartbeatResponse(
             acknowledged=updated,
             server_timestamp=int(time.time() * 1000),
@@ -650,7 +753,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
 
         removed = self.registry.unregister(request.agent_id)
         if removed:
-            logger.info(f"Agent {request.agent_id} unregistered successfully")
+            logger.info(
+                f"Agent {safe_repr(request.agent_id)} unregistered successfully"
+            )
         return agent_handler_pb2.UnregisterAgentResponse(
             success=removed,
             error="" if removed else f"Agent {request.agent_id} not found",

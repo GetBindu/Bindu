@@ -120,11 +120,15 @@ def start_grpc_server(
 
     # Register BinduService
     agent_handler_pb2_grpc.add_BinduServiceServicer_to_server(
-        # At most half the pool registers at once, so Heartbeat and
-        # UnregisterAgent always have a worker even while registrations
-        # run (or wait for a name lock).
+        # At most half the pool registers at once, and at most one less than
+        # the pool is inside RegisterAgent (running or waiting for a slot),
+        # so Heartbeat and UnregisterAgent always have a worker.
         BinduServiceImpl(
-            registry, max_concurrent_registrations=max(1, max_workers // 2)
+            registry,
+            max_concurrent_registrations=max(1, max_workers // 2),
+            max_waiting_registrations=max(
+                0, max_workers - 1 - max(1, max_workers // 2)
+            ),
         ),
         server,
     )

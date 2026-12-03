@@ -29,6 +29,20 @@ logger = get_logger("bindu.grpc.registry")
 LIVE_HEARTBEAT_WINDOW = timedelta(seconds=90)
 
 
+#: Longest repr of a caller-supplied value written to a log line.
+MAX_LOGGED_VALUE_LENGTH = 120
+
+
+def safe_repr(value: object, limit: int = MAX_LOGGED_VALUE_LENGTH) -> str:
+    """Render a caller-supplied value for a log line.
+
+    ``repr`` escapes line breaks and control characters, so a value cannot
+    start a fake log line; long values are cut to ``limit`` characters.
+    """
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 class RegistrationConflictError(Exception):
     """A live agent with a different author already holds this name or id."""
 
@@ -140,9 +154,10 @@ class AgentRegistry:
         conflict: RegisteredAgent,
     ) -> NoReturn:
         logger.warning(
-            f"Refused registration of agent '{name}' (id={agent_id}, "
-            f"callback={grpc_callback_address}): agent '{conflict.name}' "
-            f"(id={conflict.agent_id}, callback={conflict.grpc_callback_address}) "
+            f"Refused registration of agent {safe_repr(name)} (id={safe_repr(agent_id)}, "
+            f"callback={safe_repr(grpc_callback_address)}): agent "
+            f"{safe_repr(conflict.name)} (id={safe_repr(conflict.agent_id)}, "
+            f"callback={safe_repr(conflict.grpc_callback_address)}) "
             "is live with a different author"
         )
         raise RegistrationConflictError(
@@ -204,16 +219,19 @@ class AgentRegistry:
         for old in replaced:
             if old.author != author:
                 logger.info(
-                    f"Agent {agent_id} replaced stale entry {old.agent_id} "
+                    f"Agent {safe_repr(agent_id)} replaced stale entry "
+                    f"{safe_repr(old.agent_id)} "
                     f"(no heartbeat within {LIVE_HEARTBEAT_WINDOW.seconds}s)"
                 )
             elif old.grpc_callback_address != grpc_callback_address:
                 logger.info(
-                    f"Agent {agent_id} re-registered: callback moved from "
-                    f"{old.grpc_callback_address} to {grpc_callback_address}"
+                    f"Agent {safe_repr(agent_id)} re-registered: callback moved from "
+                    f"{safe_repr(old.grpc_callback_address)} to "
+                    f"{safe_repr(grpc_callback_address)}"
                 )
         logger.info(
-            f"Registered agent {agent_id} with callback at {grpc_callback_address}"
+            f"Registered agent {safe_repr(agent_id)} with callback at "
+            f"{safe_repr(grpc_callback_address)}"
         )
         return entry
 
@@ -241,9 +259,9 @@ class AgentRegistry:
         with self._lock:
             removed = self._agents.pop(agent_id, None)
         if removed:
-            logger.info(f"Unregistered agent {agent_id}")
+            logger.info(f"Unregistered agent {safe_repr(agent_id)}")
             return True
-        logger.warning(f"Attempted to unregister unknown agent {agent_id}")
+        logger.warning(f"Attempted to unregister unknown agent {safe_repr(agent_id)}")
         return False
 
     def update_heartbeat(self, agent_id: str) -> bool:

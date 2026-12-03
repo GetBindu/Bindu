@@ -12,6 +12,7 @@
 
 import inspect
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
@@ -345,6 +346,85 @@ def _create_deployment_config(
     )
 
 
+#: How long the gRPC registration path waits for an agent's HTTP server to
+#: finish starting (bind + application startup) before giving up.
+BACKGROUND_SERVER_STARTUP_TIMEOUT = 30.0
+
+
+def _start_background_server(
+    app: Any,
+    host: str,
+    port: int,
+    ssl_kwargs: dict[str, Any] | None,
+    thread_name: str,
+    timeout: float | None = None,
+) -> Any:
+    """Start uvicorn in a daemon thread and wait until it is serving.
+
+    Used only by the gRPC registration path, so RegisterAgent can tell the
+    SDK whether the agent's HTTP server really came up. Success is uvicorn's
+    own ``Server.started`` flag (set after the socket is bound and the app's
+    startup completed). Failure is the thread ending first: a bind error, a
+    lifespan startup error, or any exception.
+
+    Args:
+        app: ASGI application to serve.
+        host: Bind host.
+        port: Bind port.
+        ssl_kwargs: Optional uvicorn TLS arguments.
+        thread_name: Name of the server thread.
+        timeout: Seconds to wait (default BACKGROUND_SERVER_STARTUP_TIMEOUT).
+
+    Returns:
+        The running ``uvicorn.Server``.
+
+    Raises:
+        RuntimeError: The server stopped before it started, or did not start
+            within the timeout (it is then told to exit).
+    """
+    import threading
+
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, **(ssl_kwargs or {}))
+    )
+    finished = threading.Event()
+    failure: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            server.run()
+        except BaseException as exc:  # SystemExit on a bind error, too
+            failure.append(exc)
+        finally:
+            finished.set()
+
+    scheme = "https" if ssl_kwargs else "http"
+    logger.info(f"Starting uvicorn server at {scheme}://{host}:{port}...")
+    thread = threading.Thread(target=serve, daemon=True, name=thread_name)
+    thread.start()
+
+    wait = BACKGROUND_SERVER_STARTUP_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + wait
+    while not server.started and not finished.is_set():
+        if time.monotonic() >= deadline:
+            server.should_exit = True
+            raise RuntimeError(
+                f"Agent HTTP server on {host}:{port} did not start within {wait:g}s"
+            )
+        finished.wait(0.05)
+
+    if server.started and not finished.is_set():
+        logger.info(f"HTTP server started in background thread on {host}:{port}")
+        return server
+    reason = f" ({type(failure[0]).__name__})" if failure else ""
+    raise RuntimeError(
+        f"Agent HTTP server on {host}:{port} failed to start{reason}; "
+        "see the core log for the cause"
+    )
+
+
 def _bindufy_core(
     config: Dict[str, Any],
     handler_callable: Callable,
@@ -355,6 +435,7 @@ def _bindufy_core(
     skills_override: list | None = None,
     skip_handler_validation: bool = False,
     run_server_in_background: bool = False,
+    extra_metadata_as_attributes: bool = True,
 ) -> AgentManifest:
     """Core bindufy logic shared by both Python and gRPC registration paths.
 
@@ -377,7 +458,13 @@ def _bindufy_core(
         skip_handler_validation: If True, skip validate_agent_function().
             Used for gRPC path where handler is a GrpcAgentClient.
         run_server_in_background: If True, start uvicorn in a background thread
-            instead of blocking. Used by gRPC service so RegisterAgent can return.
+            instead of blocking, and return once it is serving (raise if it
+            fails to start). Used by gRPC service so RegisterAgent can return.
+        extra_metadata_as_attributes: If True (Python path), each
+            ``extra_metadata`` key is also set as a manifest attribute, as
+            create_manifest always did. The gRPC path passes False: the
+            registrant's metadata then lives only in ``manifest.extra_data``
+            (shown in the agent card) and never becomes an attribute.
 
     Returns:
         AgentManifest: The manifest for the bindufied agent.
@@ -545,18 +632,24 @@ def _bindufy_core(
         ),
         negotiation=validated_config.get("negotiation"),
         documentation_url=validated_config["documentation_url"],
-        extra_metadata=validated_config["extra_metadata"],
+        extra_metadata=(
+            validated_config["extra_metadata"] if extra_metadata_as_attributes else None
+        ),
         global_webhook_url=validated_config.get("global_webhook_url"),
         global_webhook_token=validated_config.get("global_webhook_token"),
         private_skills=private_skills_list,
         allowed_dids=allowed_dids_list,
     )
 
+    if not extra_metadata_as_attributes:
+        _manifest.extra_data = dict(validated_config.get("extra_metadata") or {})
+
     # Log manifest creation
     skill_count = len(_manifest.skills) if _manifest.skills else 0
     logger.info(f"Agent '{did_extension.did}' successfully bindufied!")
     logger.debug(
-        f"Manifest: {_manifest.name} v{_manifest.version} | {_manifest.kind} | {skill_count} skills | {_manifest.url}"
+        f"Manifest: {_manifest.name!r} v{_manifest.version!r} | {_manifest.kind} | "
+        f"{skill_count} skills | {_manifest.url!r}"
     )
 
     # Register agent in Hydra if authentication is enabled with Hydra provider
@@ -654,23 +747,16 @@ def _bindufy_core(
             )
 
         if run_server_in_background:
-            # Start uvicorn in a background thread (used by gRPC service)
-            import threading
-
-            server_thread = threading.Thread(
-                target=start_uvicorn_server,
-                args=(bindu_app,),
-                kwargs={
-                    "host": host,
-                    "port": port,
-                    "display_info": True,
-                    "ssl_kwargs": ssl_kwargs,
-                },
-                daemon=True,
-                name=f"uvicorn-{validated_config['name']}",
+            # gRPC path: start uvicorn in a background thread and wait until
+            # it is actually serving, so a failed start fails the
+            # registration instead of being reported as success.
+            _start_background_server(
+                bindu_app,
+                host=host,
+                port=port,
+                ssl_kwargs=ssl_kwargs,
+                thread_name=f"uvicorn-{validated_config['name']}",
             )
-            server_thread.start()
-            logger.info(f"HTTP server started in background thread on {host}:{port}")
         else:
             # Run server blocking (normal Python bindufy path)
             start_uvicorn_server(
