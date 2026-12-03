@@ -783,6 +783,16 @@ class BinduApplication(Starlette):
                 "authenticated callers would share one anonymous task namespace. "
                 "Set AUTH__ENABLED=true, or pass auth_enabled=False."
             )
+        if hydra_skipped and app_settings.auth.enabled:
+            # mtls mode skips Hydra, but AUTH__ENABLED=true makes the A2A
+            # endpoint demand request.state.user, which only Hydra sets.
+            raise ValueError(
+                "AUTH__ENABLED=true cannot be combined with MTLS__MODE=mtls: "
+                "mtls mode skips the Hydra middleware, so no request carries a "
+                "token identity and the A2A endpoint would reject every call "
+                "with 401. Use MTLS__MODE=hybrid to run Hydra and mTLS "
+                "together, or set AUTH__ENABLED=false."
+            )
         if (auth_enabled or app_settings.auth.enabled) and not hydra_skipped:
             if app_settings.auth.enabled:
                 # ensure config value drives logging
@@ -841,17 +851,6 @@ class BinduApplication(Starlette):
         if self._caller_identity_active:
             return
 
-        if app_settings.auth.enabled:
-            # AUTH__ENABLED=true with MTLS__MODE=mtls: Hydra is skipped, so no
-            # request ever carries a user and the A2A endpoint answers 401.
-            logger.warning(
-                "AUTH__ENABLED=true but MTLS__MODE=mtls skips the Hydra "
-                "middleware, so no request carries a token identity and every "
-                "call to POST / is rejected with 401. Use MTLS__MODE=hybrid to "
-                "keep Hydra, or set AUTH__ENABLED=false."
-            )
-            return
-
         url = getattr(self, "url", None) or ""
         try:
             host = urlparse(url).hostname
@@ -865,6 +864,13 @@ class BinduApplication(Starlette):
             else ""
         )
 
+        # The fix must work when followed: mtls mode skips Hydra, so turning
+        # auth on there alone would reject every call (and is refused above).
+        if self._mtls_auth_active and app_settings.mtls.mode == "mtls":
+            fix = "Set MTLS__MODE=hybrid together with AUTH__ENABLED=true"
+        else:
+            fix = "Set AUTH__ENABLED=true"
+
         if _is_loopback_host(host):
             logger.info(
                 f"No per-caller identity (Hydra auth is off) on loopback {url}. "
@@ -872,9 +878,8 @@ class BinduApplication(Starlette):
                 f"namespace.{mtls_note} Loopback is not a security boundary: a "
                 "web page open in your browser can send requests to this port, "
                 "and a tunnel or reverse proxy you run yourself (ngrok, "
-                "cloudflared, ssh -R) is not detected. Set AUTH__ENABLED=true "
-                "before anyone else can reach this agent. See "
-                "docs/AUTHENTICATION.md."
+                f"cloudflared, ssh -R) is not detected. {fix} before anyone "
+                "else can reach this agent. See docs/AUTHENTICATION.md."
             )
             return
 
@@ -884,9 +889,9 @@ class BinduApplication(Starlette):
             f"{mtls_note} Anyone who can reach it can run the agent and read, "
             "cancel or clear tasks and contexts created by other callers: "
             "tasks/list and contexts/list return every caller's rows. x402 "
-            "payment gates running the agent, not reading tasks. Set "
-            "AUTH__ENABLED=true (Hydra) to give each caller its own namespace. "
-            "See docs/AUTHENTICATION.md."
+            f"payment gates running the agent, not reading tasks. {fix} so "
+            "each caller gets an owner identity and the task and context point "
+            "and list operations are scoped to it. See docs/AUTHENTICATION.md."
         )
 
     def _create_auth_middleware(self) -> Middleware:

@@ -196,7 +196,7 @@ class TestBinduApplicationInitialization:
     def test_init_with_auth_enabled(self, monkeypatch):
         """Test initialization with authentication enabled."""
         # auth_enabled=True requires AUTH__ENABLED=true; see
-        # test_auth_posture_warning.py::TestAuthEnabledArgumentMismatch.
+        # test_auth_posture_warning.py::TestAuthConfigurationErrors.
         monkeypatch.setattr(app_settings.auth, "enabled", True)
         mock_manifest = Mock(spec=AgentManifest)
         mock_manifest.name = "test-agent"

@@ -49,8 +49,13 @@ def _manifest() -> Mock:
 
 
 def _posture_records(records: list[dict]) -> list[dict]:
-    markers = ("no per-caller identity", "skips the hydra middleware")
-    return [r for r in records if any(m in r["message"].lower() for m in markers)]
+    return [r for r in records if "no per-caller identity" in r["message"].lower()]
+
+
+def _set_mtls(monkeypatch, mode: str | None) -> None:
+    monkeypatch.setattr(app_settings.mtls, "enabled", mode is not None)
+    if mode is not None:
+        monkeypatch.setattr(app_settings.mtls, "mode", mode)
 
 
 def _levels(records: list[dict]) -> list[str]:
@@ -105,6 +110,8 @@ class TestAuthPostureLine:
         assert "no per-caller identity" in message
         assert "tasks/list" in message and "contexts/list" in message
         assert "AUTH__ENABLED=true" in message
+        assert "owner identity" in message
+        assert "own namespace" not in message
         assert "mTLS" not in message
 
     def test_malformed_url_logs_loud_warning(self, auth_off, loguru_records):
@@ -185,24 +192,61 @@ class TestAuthPostureLine:
 
         assert _levels(loguru_records) == ["WARNING"]
 
-    def test_mtls_only_mode_with_auth_on_warns_every_call_is_rejected(
-        self, monkeypatch, loguru_records
+
+# Each mode's advice, and what happens when the operator follows it.
+# (mTLS mode or None for "MTLS__ENABLED=false", advised settings).
+ADVICE_BY_MODE = [
+    (None, {"auth": True, "mtls_mode": None}),
+    ("off", {"auth": True, "mtls_mode": "off"}),
+    ("hybrid", {"auth": True, "mtls_mode": "hybrid"}),
+    ("mtls", {"auth": True, "mtls_mode": "hybrid"}),
+]
+
+
+class TestAuthPostureAdvice:
+    @pytest.mark.parametrize("url", ["http://localhost:3860", "http://0.0.0.0:3861"])
+    @pytest.mark.parametrize("mode", [None, "off", "hybrid"])
+    def test_advice_is_auth_enabled_when_hydra_can_run(
+        self, monkeypatch, loguru_records, mode, url
     ):
-        """AUTH__ENABLED=true + MTLS__MODE=mtls skips Hydra, so POST / can
-        never see a token identity and answers 401 to everyone."""
-        monkeypatch.setattr(app_settings.auth, "enabled", True)
-        monkeypatch.setattr(app_settings.mtls, "enabled", True)
-        monkeypatch.setattr(app_settings.mtls, "mode", "mtls")
-        app = BinduApplication(manifest=_manifest(), url="http://0.0.0.0:3861")
+        monkeypatch.setattr(app_settings.auth, "enabled", False)
+        _set_mtls(monkeypatch, mode)
+        app = BinduApplication(manifest=_manifest(), url=url)
 
         app._log_auth_posture()
 
-        posture = _posture_records(loguru_records)
-        assert [r["level"].name for r in posture] == ["WARNING"]
-        assert "401" in posture[0]["message"]
+        message = _posture_records(loguru_records)[0]["message"]
+        assert "Set AUTH__ENABLED=true" in message
+        assert "MTLS__MODE=hybrid" not in message
+
+    @pytest.mark.parametrize("url", ["http://localhost:3860", "http://0.0.0.0:3861"])
+    def test_advice_in_mtls_mode_names_hybrid(self, monkeypatch, loguru_records, url):
+        """mtls mode skips Hydra, so AUTH__ENABLED=true alone would reject
+        every call; the advice must switch the mode too."""
+        monkeypatch.setattr(app_settings.auth, "enabled", False)
+        _set_mtls(monkeypatch, "mtls")
+        app = BinduApplication(manifest=_manifest(), url=url)
+
+        app._log_auth_posture()
+
+        message = _posture_records(loguru_records)[0]["message"]
+        assert "Set MTLS__MODE=hybrid together with AUTH__ENABLED=true" in message
+
+    @pytest.mark.parametrize(("mode", "advised"), ADVICE_BY_MODE)
+    def test_following_the_advice_gives_callers_an_identity(
+        self, monkeypatch, loguru_records, mode, advised
+    ):
+        monkeypatch.setattr(app_settings.auth, "enabled", advised["auth"])
+        _set_mtls(monkeypatch, advised["mtls_mode"])
+
+        app = BinduApplication(manifest=_manifest(), url="http://0.0.0.0:3861")
+        app._log_auth_posture()
+
+        assert app._caller_identity_active is True
+        assert _posture_records(loguru_records) == []
 
 
-class TestAuthEnabledArgumentMismatch:
+class TestAuthConfigurationErrors:
     def test_auth_enabled_without_settings_raises(self, auth_off):
         """Hydra would check tokens, but the A2A endpoint would still treat
         every caller as anonymous; refuse to build that app."""
@@ -220,6 +264,19 @@ class TestAuthEnabledArgumentMismatch:
         )
 
         assert app._hydra_auth_active is True
+
+    def test_auth_on_with_mtls_only_mode_raises(self, monkeypatch):
+        """mtls mode skips Hydra while AUTH__ENABLED=true makes POST / demand
+        a token identity: every call would get 401, so refuse to build it."""
+        monkeypatch.setattr(app_settings.auth, "enabled", True)
+        _set_mtls(monkeypatch, "mtls")
+
+        with pytest.raises(ValueError) as excinfo:
+            BinduApplication(manifest=_manifest(), url="http://localhost:3860")
+
+        message = str(excinfo.value)
+        assert "MTLS__MODE=mtls" in message
+        assert "MTLS__MODE=hybrid" in message
 
 
 class TestServerStillStarts:
