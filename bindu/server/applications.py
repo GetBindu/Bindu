@@ -17,9 +17,11 @@ that serves AI agents following the A2A (Agent-to-Agent) protocol.
 
 from __future__ import annotations as _annotations
 
+import ipaddress
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, AsyncIterator, Callable, Sequence
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from starlette.applications import Starlette
@@ -52,6 +54,23 @@ UNKNOWN_AUTH_PROVIDER_ERROR = (
     "Unknown authentication provider: '{provider}'. Supported providers: {supported}"
 )
 TASKMANAGER_NOT_INITIALIZED_ERROR = "TaskManager was not properly initialized."
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Return True when ``host`` only accepts connections from this machine.
+
+    Unknown or empty hosts count as non-loopback, so the caller errs on the
+    side of the louder warning.
+    """
+    if not host:
+        return False
+    host = host.strip("[]").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class BinduApplication(Starlette):
@@ -108,6 +127,11 @@ class BinduApplication(Starlette):
         # set so the cert is re-issued before expiry without the operator
         # having to run a sidecar process.
         self._mtls_extension = mtls_extension
+        # Which inbound auth layers are installed. Set by _setup_middleware;
+        # read by the startup warning and the agent card's security fields.
+        self._hydra_auth_active = False
+        self._mtls_auth_active = False
+        self._auth_posture_logged = False
 
         # Create default lifespan if none provided
         if lifespan is None:
@@ -327,6 +351,10 @@ class BinduApplication(Starlette):
 
         @asynccontextmanager
         async def lifespan(app: BinduApplication) -> AsyncIterator[None]:
+            # Say up front whether callers are authenticated. Runs here, not
+            # in __init__, so a tunnel URL assigned after construction counts.
+            self._log_auth_posture()
+
             # Initialize storage in the correct event loop
             logger.info("🔧 Initializing storage...")
             from .storage.factory import create_storage
@@ -729,6 +757,7 @@ class BinduApplication(Starlette):
         # the token's client_id against it. In mtls-only mode this is the sole
         # auth layer; in hybrid mode both run; off/disabled is a no-op.
         mtls_runs = app_settings.mtls.enabled and app_settings.mtls.mode != "off"
+        self._mtls_auth_active = mtls_runs
         if mtls_runs:
             from .middleware.auth import MTLSMiddleware
 
@@ -748,6 +777,7 @@ class BinduApplication(Starlette):
             auth_middleware = self._create_auth_middleware()
             # Add auth middleware after CORS and X402
             middleware_list.append(auth_middleware)
+            self._hydra_auth_active = True
         elif hydra_skipped:
             logger.info("mTLS-only mode — skipping Hydra auth middleware")
 
@@ -759,6 +789,44 @@ class BinduApplication(Starlette):
         logger.info("Metrics middleware enabled for Prometheus monitoring")
 
         return middleware_list
+
+    def _log_auth_posture(self) -> None:
+        """Log once at startup when no inbound auth layer is installed.
+
+        With neither Hydra nor mTLS, every caller is anonymous: they share one
+        task/context namespace, and ``tasks/list`` / ``contexts/list`` return
+        every row. That is fine for local development and for public
+        pay-per-call x402 agents that accept it on purpose, so the server still
+        starts. The message is informational on a loopback bind and a warning
+        on anything else.
+        """
+        if self._auth_posture_logged:
+            return
+        self._auth_posture_logged = True
+
+        if self._hydra_auth_active or self._mtls_auth_active:
+            return
+
+        url = getattr(self, "url", None) or ""
+        host = urlparse(url).hostname
+        if _is_loopback_host(host):
+            logger.info(
+                f"Authentication is OFF (no Hydra, no mTLS) on loopback {url}. "
+                "Every caller is anonymous and shares one task/context namespace. "
+                "Fine for local development; set AUTH__ENABLED=true before "
+                "exposing this agent. See docs/AUTHENTICATION.md."
+            )
+            return
+
+        logger.warning(
+            f"SECURITY: authentication is OFF (no Hydra, no mTLS) and this agent "
+            f"is reachable beyond loopback at {url or '<unknown host>'}. Anyone "
+            "who can reach it can run the agent and read, cancel or clear tasks "
+            "and contexts created by other callers: tasks/list and contexts/list "
+            "return every caller's rows. x402 payment gates running the agent, "
+            "not reading tasks. Set AUTH__ENABLED=true (Hydra) to give each "
+            "caller its own namespace. See docs/AUTHENTICATION.md."
+        )
 
     def _create_auth_middleware(self) -> Middleware:
         """Create authentication middleware based on provider.
