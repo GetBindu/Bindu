@@ -420,10 +420,14 @@ paths:
                   cap the number of tasks returned. *Spec bug we've
                   flagged — see below.*
 
-                  Send the bearer token. Without one, the caller is
-                  anonymous: a loopback agent lists every task, and
-                  any other agent answers `-32009` unless its
-                  operator set `AUTH__ALLOW_ANONYMOUS_LIST=true`.
+                  When Hydra authentication is enabled
+                  (`AUTH__ENABLED=true`), send the bearer token and
+                  the list holds only your tasks. With authentication
+                  off, a token gives no caller identity: a loopback
+                  agent lists every caller's tasks, and any other
+                  agent answers `-32009` unless its operator enables
+                  authentication or sets
+                  `AUTH__ALLOW_ANONYMOUS_LIST=true`.
                 value:
                   jsonrpc: "2.0"
                   method: "tasks/list"
@@ -464,10 +468,14 @@ paths:
                   `history_length` caps tasks-per-context in the
                   returned view. Does not cap number of contexts.
 
-                  Send the bearer token. Without one, the caller is
-                  anonymous: a loopback agent lists every context,
-                  and any other agent answers `-32009` unless its
-                  operator set `AUTH__ALLOW_ANONYMOUS_LIST=true`.
+                  When Hydra authentication is enabled
+                  (`AUTH__ENABLED=true`), send the bearer token and
+                  the list holds only your contexts. With
+                  authentication off, a token gives no caller
+                  identity: a loopback agent lists every caller's
+                  contexts, and any other agent answers `-32009`
+                  unless its operator enables authentication or sets
+                  `AUTH__ALLOW_ANONYMOUS_LIST=true`.
                 value:
                   jsonrpc: "2.0"
                   method: "contexts/list"

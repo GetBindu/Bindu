@@ -158,7 +158,7 @@
 								""
 							]
 						},
-						"description": "List all tasks. Optional params: limit (1-100), offset (0+). Send the bearer token: without one the caller is anonymous, and an agent bound beyond loopback answers -32009 unless its operator set AUTH__ALLOW_ANONYMOUS_LIST=true."
+						"description": "List all tasks. Optional params: limit (1-100), offset (0+). When Hydra authentication is enabled (AUTH__ENABLED=true), send the bearer token and the list holds only your tasks. With authentication off, a token gives no caller identity: a loopback agent lists every caller's tasks, and any other agent answers -32009 unless its operator enables authentication or sets AUTH__ALLOW_ANONYMOUS_LIST=true."
 					}
 				},
 				{
@@ -248,7 +248,7 @@
 								""
 							]
 						},
-						"description": "List conversation contexts. Optional param: length (1-100). Send the bearer token: without one the caller is anonymous, and an agent bound beyond loopback answers -32009 unless its operator set AUTH__ALLOW_ANONYMOUS_LIST=true."
+						"description": "List conversation contexts. Optional param: length (1-100). When Hydra authentication is enabled (AUTH__ENABLED=true), send the bearer token and the list holds only your contexts. With authentication off, a token gives no caller identity: a loopback agent lists every caller's contexts, and any other agent answers -32009 unless its operator enables authentication or sets AUTH__ALLOW_ANONYMOUS_LIST=true."
 					}
 				},
 				{
