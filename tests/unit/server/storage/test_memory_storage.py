@@ -1076,3 +1076,40 @@ class TestReferenceTaskOwnership:
         stored = await storage.load_task(tid)
         assert stored["status"]["state"] == "input-required"
         assert len(stored["history"]) == 1
+
+
+class TestReferenceTaskLimits:
+    """reference_task_ids are capped and de-duplicated at submit time."""
+
+    @staticmethod
+    def _msg(task_id, context_id, refs):
+        return TestReferenceTaskOwnership._msg(task_id, context_id, refs)
+
+    @pytest.mark.asyncio
+    async def test_over_limit_refused_before_parsing(self, storage):
+        """The size check runs before each id is parsed: a long list of
+        unparseable entries gets the limit error, not a TypeError."""
+        from bindu.server.storage.base import (
+            MAX_REFERENCE_TASK_IDS,
+            ReferenceLimitError,
+        )
+
+        ctx, tid = uuid4(), uuid4()
+        with pytest.raises(ReferenceLimitError):
+            await storage.submit_task(
+                ctx, self._msg(tid, ctx, [object()] * (MAX_REFERENCE_TASK_IDS + 1))
+            )
+        assert await storage.load_task(tid) is None
+        assert ctx not in storage.contexts
+
+    @pytest.mark.asyncio
+    async def test_duplicates_stored_once_in_order(self, storage):
+        from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
+
+        a, b = uuid4(), uuid4()
+        refs = [str(a), b, a, str(b)] + [a] * (MAX_REFERENCE_TASK_IDS - 4)
+        ctx, tid = uuid4(), uuid4()
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx, refs))
+
+        assert task["history"][0]["reference_task_ids"] == [a, b]

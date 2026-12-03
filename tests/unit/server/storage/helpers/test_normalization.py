@@ -3,8 +3,12 @@
 from uuid import UUID, uuid4
 from typing import cast
 
+import pytest
+
 from bindu.common.protocol.types import Message
+from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS, ReferenceLimitError
 from bindu.server.storage.helpers.normalization import (
+    limit_reference_task_ids,
     normalize_uuid,
     normalize_message_uuids,
 )
@@ -90,3 +94,54 @@ class TestNormalization:
 
         assert len(result["reference_task_ids"]) == 2
         assert all(isinstance(rid, UUID) for rid in result["reference_task_ids"])
+
+
+class TestLimitReferenceTaskIds:
+    """limit_reference_task_ids caps the list and drops repeats in order."""
+
+    @staticmethod
+    def _msg(refs):
+        return cast(Message, {"role": "user", "reference_task_ids": refs})
+
+    def test_duplicates_removed_first_order_kept(self):
+        a, b, c = uuid4(), uuid4(), uuid4()
+        message = self._msg([b, a, b, c, a])
+
+        result = limit_reference_task_ids(message)
+
+        assert result is message
+        assert result["reference_task_ids"] == [b, a, c]
+
+    def test_exactly_at_limit_accepted(self):
+        refs = [uuid4() for _ in range(MAX_REFERENCE_TASK_IDS)]
+
+        result = limit_reference_task_ids(self._msg(list(refs)))
+
+        assert result["reference_task_ids"] == refs
+
+    def test_over_limit_refused_and_left_unchanged(self):
+        refs = [uuid4() for _ in range(MAX_REFERENCE_TASK_IDS + 1)]
+        message = self._msg(list(refs))
+
+        with pytest.raises(ReferenceLimitError) as exc:
+            limit_reference_task_ids(message)
+
+        assert isinstance(exc.value, ValueError)
+        assert str(MAX_REFERENCE_TASK_IDS) in str(exc.value)
+        assert message["reference_task_ids"] == refs
+
+    def test_limit_counts_before_deduplication(self):
+        """65 copies of one id is over the limit even though one is unique."""
+        same = uuid4()
+        with pytest.raises(ReferenceLimitError):
+            limit_reference_task_ids(self._msg([same] * (MAX_REFERENCE_TASK_IDS + 1)))
+
+    def test_absent_or_empty_list_passes_through(self):
+        no_key = cast(Message, {"role": "user"})
+        assert limit_reference_task_ids(no_key) == {"role": "user"}
+
+        empty = self._msg([])
+        assert limit_reference_task_ids(empty)["reference_task_ids"] == []
+
+        none = self._msg(None)
+        assert limit_reference_task_ids(none)["reference_task_ids"] is None

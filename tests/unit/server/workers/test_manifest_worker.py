@@ -1,6 +1,6 @@
 """Minimal tests for ManifestWorker."""
 
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 import pytest
@@ -1144,3 +1144,121 @@ class TestManifestWorker:
         assert isinstance(history, list)
         # Should not call list_tasks_by_context when disabled
         mock_storage.list_tasks_by_context.assert_not_called()
+
+
+class TestReferencedHistoryOwnership:
+    """Explicit references only contribute history from same-owner tasks."""
+
+    @staticmethod
+    async def _submit(storage, owner, text):
+        from bindu.common.protocol.types import Message, TextPart
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(
+            ctx,
+            Message(
+                message_id=uuid4(),
+                task_id=tid,
+                context_id=ctx,
+                kind="message",
+                role="user",
+                parts=[TextPart(kind="text", text=text)],
+            ),
+            caller_did=owner,
+        )
+        return tid
+
+    @staticmethod
+    def _texts(history):
+        return [m["parts"][0]["text"] for m in history]
+
+    @staticmethod
+    def _worker(storage):
+        return ManifestWorker(manifest=Mock(), scheduler=Mock(), storage=storage)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["did:a", None])
+    async def test_reference_with_other_owner_skipped(self, owner):
+        from unittest.mock import patch
+
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        own = await self._submit(storage, owner, "own")
+        other = await self._submit(storage, "did:b", "other")
+        current = await self._submit(storage, owner, "current")
+        task = await storage.load_task(current)
+        assert task is not None
+        task["history"][0]["reference_task_ids"] = [other, own]
+
+        with patch("bindu.server.workers.manifest_worker.logger") as log:
+            history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["own", "current"]
+        log.warning.assert_called_once()
+        assert log.warning.call_args.kwargs["extra"] == {
+            "task_id": str(current),
+            "reference_task_id": str(other),
+        }
+
+    @pytest.mark.asyncio
+    async def test_each_reference_loaded_once_and_missing_skipped(self):
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        ref = await self._submit(storage, "did:a", "ref")
+        current = await self._submit(storage, "did:a", "current")
+        missing = uuid4()
+        task = await storage.load_task(current)
+        assert task is not None
+        cast(Any, task["history"][0])["reference_task_ids"] = [
+            ref,
+            str(ref),
+            missing,
+            ref,
+        ]
+
+        load_spy = AsyncMock(wraps=storage.load_task)
+        setattr(storage, "load_task", load_spy)
+
+        history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["ref", "current"]
+        loaded = [c.args[0] for c in load_spy.call_args_list]
+        assert loaded.count(ref) == 1
+        assert loaded.count(missing) == 1
+
+    @pytest.mark.asyncio
+    async def test_vanished_current_task_uses_no_references(self):
+        """With the current task gone its owner is unknown, so even a
+        reference that would match in dev mode (None == None) is dropped."""
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        ref = await self._submit(storage, None, "ref")
+        gone = cast(
+            Task,
+            {
+                "id": uuid4(),
+                "context_id": uuid4(),
+                "kind": "task",
+                "status": {"state": "working", "timestamp": "2024-01-01T00:00:00Z"},
+                "history": [
+                    {
+                        "message_id": uuid4(),
+                        "kind": "message",
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "current"}],
+                        "reference_task_ids": [ref],
+                    }
+                ],
+            },
+        )
+
+        load_spy = AsyncMock(wraps=storage.load_task)
+        setattr(storage, "load_task", load_spy)
+
+        history = await self._worker(storage)._build_complete_message_history(gone)
+
+        assert self._texts(history) == ["current"]
+        assert ref not in [c.args[0] for c in load_spy.call_args_list]
