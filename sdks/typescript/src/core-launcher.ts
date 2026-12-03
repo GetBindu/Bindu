@@ -166,12 +166,18 @@ export function buildCoreSpawnSpec(
  *   2. `uv run bindu serve --grpc` (uv-managed)
  *   3. `python -m bindu.cli serve --grpc` (fallback)
  *
- * The child is killed when this process exits. Signal handling (and
- * unregistering the agent first) is left to bindufy().
+ * The child is killed when this process exits. Unless `handleSignals` is
+ * false, SIGINT/SIGTERM handlers that stop the child and exit are installed
+ * right after the spawn, so a signal during startup never leaves a core
+ * running with a token nobody knows. bindufy() passes false because it
+ * installs its own handlers (which unregister the agent first) before
+ * calling this.
  *
  * @param grpcPort - Port for the gRPC server (default: 3774).
  * @param httpPort - Port for the HTTP A2A server (default: 3773).
  * @param token - Bearer token the core should require (passed via env).
+ * @param options.handleSignals - Install stop-and-exit signal handlers
+ *   (default true).
  * @returns The child process and the actual ports.
  * @throws CorePortInUseError if the port is taken before we start.
  * @throws Error if the core exits, or is not ready within 30s.
@@ -179,7 +185,8 @@ export function buildCoreSpawnSpec(
 export async function launchCore(
   grpcPort: number = 3774,
   httpPort: number = 3773,
-  token?: string
+  token?: string,
+  options: { handleSignals?: boolean } = {}
 ): Promise<{ process: ChildProcess; grpcPort: number; httpPort: number }> {
   if (await isPortOpen(grpcPort)) {
     throw new CorePortInUseError(grpcPort);
@@ -194,6 +201,23 @@ export async function launchCore(
     detached: false,
     env,
   });
+
+  // Stop the child when this process exits, however it exits. Installed
+  // before anything can await, so no window leaves the child behind.
+  const stopChild = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+    }
+  };
+  process.on("exit", stopChild);
+  if (options.handleSignals !== false) {
+    const onSignal = () => {
+      stopChild();
+      process.exit(130);
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+  }
 
   // Pipe core output to console with prefix
   child.stdout?.on("data", (data: Buffer) => {
@@ -232,13 +256,6 @@ export async function launchCore(
   child.on("exit", (code: number | null) => {
     if (code !== null && code !== 0) {
       console.error(`Bindu core exited with code ${code}`);
-    }
-  });
-
-  // Kill the child when this process exits, however it exits.
-  process.on("exit", () => {
-    if (!child.killed && child.exitCode === null) {
-      child.kill("SIGTERM");
     }
   });
 

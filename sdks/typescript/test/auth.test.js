@@ -201,7 +201,7 @@ test("launchCore fails clearly when the core exits before its port is ready", as
   process.env.PATH = `${binDir}${path.delimiter}${savedPath}`;
   const started = Date.now();
   try {
-    await assert.rejects(launchCore(await freePort(), 3773, "t"), (err) => {
+    await assert.rejects(launchCore(await freePort(), 3773, "t", { handleSignals: false }), (err) => {
       assert.match(err.message, /exited \(code 3\) before its gRPC port \d+ was ready/);
       return true;
     });
@@ -260,4 +260,89 @@ test("bindufy() registers with the token and unregisters on SIGTERM", async () =
     if (child.exitCode === null) child.kill("SIGKILL");
     core.server.forceShutdown();
   }
+});
+
+/** A fake `bindu` that records its PID and then never opens the port. */
+function fakeSlowCore() {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "bindu-slow-"));
+  const pidFile = path.join(binDir, "core.pid");
+  fs.writeFileSync(
+    path.join(binDir, "bindu"),
+    '#!/bin/sh\necho $$ > "$FAKE_CORE_PIDFILE"\nexec sleep 30\n',
+    { mode: 0o755 }
+  );
+  return { binDir, pidFile };
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Run `script` in a child node, SIGTERM it once the fake core started. */
+async function signalDuringStartup(script) {
+  const { binDir, pidFile } = fakeSlowCore();
+  const child = spawn(process.execPath, ["-e", script], {
+    env: {
+      ...process.env,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+      FAKE_CORE_PIDFILE: pidFile,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (d) => (output += d));
+  child.stderr.on("data", (d) => (output += d));
+  try {
+    const started = Date.now();
+    while (!fs.existsSync(pidFile) || fs.readFileSync(pidFile, "utf8").trim() === "") {
+      if (Date.now() - started > 10000) throw new Error(`core never started:\n${output}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const corePid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(isAlive(corePid));
+    const exitCode = await new Promise((resolve) => {
+      child.once("exit", (code) => resolve(code));
+      child.kill("SIGTERM");
+    });
+    const deadline = Date.now() + 3000;
+    while (isAlive(corePid) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return { exitCode, coreAlive: isAlive(corePid), corePid, output };
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+}
+
+const DIST = JSON.stringify(path.resolve(__dirname, "..", "dist"));
+
+test("a signal while launchCore() waits for the core stops the core", async () => {
+  const port = await freePort();
+  const result = await signalDuringStartup(`
+    require(${DIST} + "/core-launcher").launchCore(${port}, 3773, "t");
+  `);
+  if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
+  assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
+  assert.equal(result.exitCode, 130, result.output);
+});
+
+test("a signal while bindufy() starts the core stops the core", async () => {
+  const port = await freePort();
+  const result = await signalDuringStartup(`
+    require(${DIST}).bindufy({
+      author: "dev@example.com",
+      name: "startup-agent",
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "127.0.0.1:${port}",
+    }, async () => "ok");
+  `);
+  if (result.coreAlive) process.kill(result.corePid, "SIGKILL");
+  assert.equal(result.coreAlive, false, `core left running:\n${result.output}`);
+  assert.equal(result.exitCode, 0, result.output);
 });

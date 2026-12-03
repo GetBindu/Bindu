@@ -147,25 +147,12 @@ export async function bindufy(
   // handed to the core via env (never argv) and sent on every call.
   const coreToken = resolveCoreToken();
 
-  try {
-    await launchCore(grpcPort, httpPort, coreToken);
-  } catch (err: any) {
-    if (!(err instanceof CorePortInUseError)) {
-      throw err;
-    }
-    // A core is already listening on that port: register with it.
-    console.log(`  ${err.message}`);
-  }
-
-  // Step 2: Start AgentHandler gRPC server (receives HandleMessages from core)
-  const { server: agentServer, port: boundPort } =
-    await startAgentHandlerServer(handler, callbackPort);
-  console.log(`  AgentHandler gRPC server on :${boundPort}`);
-
   // On Ctrl+C / SIGTERM: unregister (so a restart finds the name free at
   // once), stop the handler server, then exit. Exiting also stops the core
-  // child process started above.
+  // child process (see launchCore). Installed before the core is spawned,
+  // so a signal at any point of startup still stops the child.
   let agentId: string | undefined;
+  let agentServer: { forceShutdown(): void } | undefined;
   let heartbeatInterval: NodeJS.Timeout | undefined;
   let shuttingDown = false;
   const shutdown = async () => {
@@ -179,11 +166,27 @@ export async function bindufy(
         // The core may already be gone (it shares our Ctrl+C); exit anyway.
       }
     }
-    agentServer.forceShutdown();
+    agentServer?.forceShutdown();
     process.exit(0);
   };
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+
+  try {
+    await launchCore(grpcPort, httpPort, coreToken, { handleSignals: false });
+  } catch (err: any) {
+    if (!(err instanceof CorePortInUseError)) {
+      throw err;
+    }
+    // A core is already listening on that port: register with it.
+    console.log(`  ${err.message}`);
+  }
+
+  // Step 2: Start AgentHandler gRPC server (receives HandleMessages from core)
+  const handlerServer = await startAgentHandlerServer(handler, callbackPort);
+  agentServer = handlerServer.server;
+  const boundPort = handlerServer.port;
+  console.log(`  AgentHandler gRPC server on :${boundPort}`);
 
   // Step 3: Load skills from filesystem
   const skills = loadSkills(config.skills, callerDir);
