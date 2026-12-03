@@ -199,6 +199,11 @@ IPv6 link-local addresses (`fe80::/10`) are skipped rather than rejected, becaus
 
 A rejected config gets JSON-RPC error `-32602` with a generic message: the resolver's output and the resolved address stay in your logs. On `message/send`, the check runs before the task is stored, so a rejected webhook leaves no task behind.
 
+**Webhook work has its own small thread pool.** Lookups and deliveries don't use the event loop's default executor, so a slow DNS server can't hold up the rest of the agent. Each agent process runs at most **4 webhook lookups and 4 deliveries at once**. A lookup that times out keeps its slot until the resolver actually gives up. When every slot is taken:
+
+- New registrations are refused at once with JSON-RPC error `-32603` and a "retry later" message, instead of waiting in a queue.
+- An event that can't get a delivery slot is dropped and logged.
+
 **What Bindu does on every delivery.** Each event is sent like this:
 
 1. The hostname is resolved again (5 second limit), and every address is checked against the same rules.
