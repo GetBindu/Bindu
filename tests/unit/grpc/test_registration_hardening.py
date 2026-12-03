@@ -1,7 +1,5 @@
-"""Security tests for gRPC registration hardening (GHSA-cppq-53fg-28gf).
-
-Scenario IDs (B-S1 ... B-S12) refer to the remediation workplan. Each test
-says which scenario it covers.
+"""Tests for the BinduService registration port: bind policy, bearer token,
+config allowlist, agent-name validation, name collisions and concurrency.
 """
 
 from __future__ import annotations
@@ -9,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, cast
@@ -17,16 +17,19 @@ from unittest.mock import MagicMock, patch
 import grpc
 import pytest
 from loguru import logger as loguru_logger
+from pydantic import SecretStr
 
 from bindu.extensions.did.did_agent_extension import (
     DIDAgentExtension,
     ensure_sdk_key_dir_contained,
 )
 from bindu.grpc.auth import (
+    MIN_TOKEN_LENGTH,
     BearerTokenInterceptor,
     InsecureGrpcBindError,
     check_bind_policy,
     is_loopback_host,
+    normalize_token,
 )
 from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
 from bindu.grpc.registry import AgentRegistry
@@ -34,11 +37,18 @@ from bindu.grpc.server import start_grpc_server
 from bindu.grpc.service import (
     BinduServiceImpl,
     _expected_agent_id,
+    filter_sdk_config,
     resolve_agent_key_dir,
 )
 from bindu.settings import GrpcSettings, app_settings
 
-TOKEN = "s3cr3t-test-token-6f1d2a"  # pragma: allowlist secret
+#: 43 characters, like the TypeScript SDK's per-launch token.
+TOKEN = "dGVzdC10b2tlbi1mb3ItdW5pdC10ZXN0cy0wMTIzNDU2"  # pragma: allowlist secret
+assert len(TOKEN) >= MIN_TOKEN_LENGTH
+
+#: Loopback ports reserved for these tests (vault listener, agent HTTP).
+VAULT_LISTENER_PORT = 3825
+AGENT_HTTP_PORT = 3826
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +85,18 @@ def _register_request(
         config_json=json.dumps(config),
         grpc_callback_address=callback,
     )
+
+
+def _register(
+    service: BinduServiceImpl, **kwargs: Any
+) -> tuple[Any, MagicMock, MagicMock]:
+    """Call RegisterAgent with a fake _bindufy_core; return (resp, ctx, core)."""
+    context = MagicMock()
+    with patch(
+        "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
+    ) as core:
+        response = service.RegisterAgent(_register_request(**kwargs), context)
+    return response, context, core
 
 
 @pytest.fixture
@@ -117,25 +139,26 @@ def _auth(token: str = TOKEN) -> list[tuple[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# B1 / B-S1 / B-S2: bind policy
+# Bind policy
 # ---------------------------------------------------------------------------
 
 
 class TestBindPolicy:
-    """Loopback by default; off loopback needs a token or a loud opt-out."""
+    """Loopback by default; off loopback needs a strong token or a loud opt-out."""
 
     def test_default_host_is_loopback(
         self, workdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """B-S1: a fresh GrpcSettings binds 127.0.0.1, not 0.0.0.0."""
+        """A fresh GrpcSettings binds 127.0.0.1, not 0.0.0.0."""
         monkeypatch.delenv("GRPC__HOST", raising=False)
         settings = GrpcSettings()
         assert settings.host == "127.0.0.1"
         assert is_loopback_host(settings.host)
 
     def test_default_bind_address_is_loopback(self) -> None:
-        """B-S1: start_grpc_server with defaults binds the loopback address."""
+        """start_grpc_server with defaults binds the loopback address."""
         fake_server = MagicMock()
+        fake_server.add_insecure_port.return_value = 3825
         with (
             patch("bindu.grpc.server.grpc.server", return_value=fake_server),
             patch.object(app_settings.grpc, "host", "127.0.0.1"),
@@ -145,7 +168,7 @@ class TestBindPolicy:
         fake_server.add_insecure_port.assert_called_once_with("127.0.0.1:3825")
 
     def test_default_bind_unreachable_from_lan_address(self) -> None:
-        """B-S1: a loopback-bound core does not answer on the host's LAN IP."""
+        """A loopback-bound core does not answer on the host's LAN IP."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect(("192.0.2.1", 9))  # TEST-NET-1; no packet is sent
@@ -186,7 +209,7 @@ class TestBindPolicy:
         assert is_loopback_host(host) is expected
 
     def test_non_loopback_without_token_refuses_to_start(self) -> None:
-        """B-S2: 0.0.0.0 with no token raises before any socket is opened."""
+        """0.0.0.0 with no token raises before any socket is opened."""
         port = _free_port()
         with patch("bindu.grpc.server.grpc.server") as grpc_server:
             with pytest.raises(InsecureGrpcBindError, match="GRPC__TOKEN"):
@@ -196,30 +219,43 @@ class TestBindPolicy:
         grpc_server.assert_not_called()
 
     def test_non_loopback_with_opt_out_warns_loudly(self, log_lines: list[str]) -> None:
-        """B-S2: GRPC__ALLOW_INSECURE=1 starts anyway, with a loud warning."""
+        """GRPC__ALLOW_INSECURE=1 starts anyway, with a loud warning."""
         check_bind_policy("0.0.0.0", token=None, allow_insecure=True)
         assert any("INSECURE" in line and "0.0.0.0" in line for line in log_lines)
 
-    def test_allow_insecure_env_var_parses(
+    def test_settings_read_from_env(
         self, workdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """B-S2: GRPC__ALLOW_INSECURE=1 and GRPC__TOKEN are read from the env."""
+        """GRPC__ALLOW_INSECURE=1 and GRPC__TOKEN are read from the env."""
         monkeypatch.setenv("GRPC__ALLOW_INSECURE", "1")
         monkeypatch.setenv("GRPC__TOKEN", TOKEN)
         settings = GrpcSettings()
         assert settings.allow_insecure is True
-        assert settings.token == TOKEN
+        assert isinstance(settings.token, SecretStr)
+        assert settings.token.get_secret_value() == TOKEN
 
     def test_non_loopback_with_token_is_allowed(self) -> None:
-        """B-S2: a token makes a non-loopback bind acceptable."""
+        """A strong token makes a non-loopback bind acceptable."""
         check_bind_policy("0.0.0.0", token=TOKEN, allow_insecure=False)
 
-    def test_loopback_without_token_is_allowed(self) -> None:
-        """B-S10: loopback stays token-optional so old SDKs keep working."""
+    def test_loopback_without_token_is_allowed_with_warning(
+        self, log_lines: list[str]
+    ) -> None:
+        """Loopback stays token-optional (old SDKs), but says who can call it."""
         check_bind_policy("127.0.0.1", token=None, allow_insecure=False)
+        warning = [line for line in log_lines if "has no GRPC__TOKEN" in line]
+        assert warning, log_lines
+        assert "WARNING" in warning[0]
+        assert "any user or process on this machine" in warning[0]
+        assert "unregister" in warning[0]
+
+    def test_loopback_with_token_does_not_warn(self, log_lines: list[str]) -> None:
+        """No warning once a token is configured."""
+        check_bind_policy("127.0.0.1", token=TOKEN, allow_insecure=False)
+        assert not any("has no GRPC__TOKEN" in line for line in log_lines)
 
     def test_cli_exits_instead_of_binding_insecurely(self) -> None:
-        """B-S2: `bindu serve --grpc` exits with code 2 on an unsafe bind."""
+        """`bindu serve --grpc` exits with code 2 on an unsafe bind."""
         from bindu.cli import _handle_serve
 
         args = MagicMock(script=None, grpc=True, grpc_port=_free_port())
@@ -233,8 +269,168 @@ class TestBindPolicy:
         assert exc.value.code == 2
 
 
+class TestTokenStrength:
+    """Blank tokens count as unset; short tokens are refused off loopback."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            (None, None),
+            ("", None),
+            (" ", None),
+            ("\t\n ", None),
+            (f"  {TOKEN}\n", TOKEN),
+            (SecretStr(f" {TOKEN} "), TOKEN),
+            (SecretStr("   "), None),
+        ],
+        ids=["none", "empty", "space", "whitespace", "padded", "secret", "blank"],
+    )
+    def test_normalize_token(self, raw: Any, expected: str | None) -> None:
+        """Whitespace is stripped and a blank token is treated as no token."""
+        assert normalize_token(raw) == expected
+
+    @pytest.mark.parametrize("token", ["", " ", "\t"], ids=["empty", "space", "tab"])
+    def test_blank_token_off_loopback_refused(self, token: str) -> None:
+        """A blank GRPC__TOKEN off loopback is the same as no token: refused."""
+        with patch("bindu.grpc.server.grpc.server") as grpc_server:
+            with pytest.raises(InsecureGrpcBindError, match="without"):
+                start_grpc_server(
+                    host="0.0.0.0", port=_free_port(), token=token, allow_insecure=False
+                )
+        grpc_server.assert_not_called()
+
+    def test_blank_token_from_env_off_loopback_refused(
+        self, workdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GRPC__TOKEN=' ' in the environment does not open a 0.0.0.0 bind."""
+        monkeypatch.setenv("GRPC__TOKEN", " ")
+        settings = GrpcSettings()
+        with (
+            patch.object(app_settings.grpc, "token", settings.token),
+            patch("bindu.grpc.server.grpc.server") as grpc_server,
+            pytest.raises(InsecureGrpcBindError),
+        ):
+            start_grpc_server(host="0.0.0.0", port=_free_port(), allow_insecure=False)
+        grpc_server.assert_not_called()
+
+    @pytest.mark.parametrize("length", [1, 8, MIN_TOKEN_LENGTH - 1])
+    def test_short_token_off_loopback_refused(self, length: int) -> None:
+        """Fewer than 32 characters off loopback: refused with a clear error."""
+        with pytest.raises(InsecureGrpcBindError, match="too short") as exc:
+            check_bind_policy("0.0.0.0", token="x" * length, allow_insecure=False)
+        assert str(MIN_TOKEN_LENGTH) in str(exc.value)
+        assert "x" * length not in str(exc.value) or length == 1
+
+    def test_short_token_refused_even_with_opt_out(self) -> None:
+        """ALLOW_INSECURE is for 'no token', not for a weak one."""
+        with pytest.raises(InsecureGrpcBindError, match="too short"):
+            check_bind_policy("0.0.0.0", token="short", allow_insecure=True)
+
+    def test_min_length_token_off_loopback_accepted(self) -> None:
+        """Exactly 32 characters is enough."""
+        check_bind_policy("0.0.0.0", token="x" * MIN_TOKEN_LENGTH, allow_insecure=False)
+
+    def test_short_token_on_loopback_accepted(self) -> None:
+        """On loopback any non-blank token is accepted."""
+        check_bind_policy("127.0.0.1", token="short", allow_insecure=False)
+
+    def test_padded_token_is_compared_stripped(self) -> None:
+        """A token configured with surrounding whitespace matches the bare value."""
+        port = _free_port()
+        server = start_grpc_server(
+            registry=AgentRegistry(), host="127.0.0.1", port=port, token=f" {TOKEN}\n"
+        )
+        channel, stub = _stub(port)
+        try:
+            hb = stub.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id="x"), metadata=_auth()
+            )
+            assert hb.acknowledged is False  # authenticated, agent unknown
+        finally:
+            channel.close()
+            server.stop(grace=None)
+
+
+class TestServerWiring:
+    """The server uses the registry it is given and owns its port alone."""
+
+    def test_empty_registry_is_used_not_replaced(self, workdir: Path) -> None:
+        """An empty (falsy) registry passed in is the one the server uses."""
+        registry = AgentRegistry()
+        assert not registry  # len() == 0
+        port = _free_port()
+        server = start_grpc_server(
+            registry=registry, host="127.0.0.1", port=port, token=TOKEN
+        )
+        channel, stub = _stub(port)
+        try:
+            with patch(
+                "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
+            ):
+                reg = stub.RegisterAgent(
+                    _register_request(name="wired"), metadata=_auth()
+                )
+            assert reg.success is True
+            assert registry.get(reg.agent_id) is not None
+        finally:
+            channel.close()
+            server.stop(grace=None)
+
+    def test_second_core_on_same_port_fails(self) -> None:
+        """A second core cannot silently share the first core's port."""
+        port = _free_port()
+        first = start_grpc_server(
+            registry=AgentRegistry(), host="127.0.0.1", port=port, token=TOKEN
+        )
+        try:
+            with pytest.raises(RuntimeError, match="bind"):
+                start_grpc_server(
+                    registry=AgentRegistry(), host="127.0.0.1", port=port, token=TOKEN
+                )
+        finally:
+            first.stop(grace=None)
+
+    def test_server_sets_so_reuseport_off(self) -> None:
+        """The option that makes the second bind fail is passed to grpc."""
+        fake_server = MagicMock()
+        fake_server.add_insecure_port.return_value = 1
+        with patch(
+            "bindu.grpc.server.grpc.server", return_value=fake_server
+        ) as factory:
+            start_grpc_server(host="127.0.0.1", port=3825, token=TOKEN)
+        assert ("grpc.so_reuseport", 0) in factory.call_args.kwargs["options"]
+
+    def test_cli_exits_when_port_is_taken(self) -> None:
+        """`bindu serve --grpc` on a port another core holds exits with code 1."""
+        from bindu.cli import _handle_serve
+
+        port = _free_port()
+        first = start_grpc_server(
+            registry=AgentRegistry(), host="127.0.0.1", port=port, token=TOKEN
+        )
+        args = MagicMock(script=None, grpc=True, grpc_port=port)
+
+        def start_or_fail(**kwargs: Any) -> grpc.Server:
+            # If the second bind succeeds, fail now instead of serving forever.
+            second = start_grpc_server(**kwargs)
+            second.stop(grace=None)
+            raise AssertionError("second core bound a port that was in use")
+
+        try:
+            with (
+                patch.object(app_settings.grpc, "host", "127.0.0.1"),
+                patch.object(app_settings.grpc, "token", SecretStr(TOKEN)),
+                patch("bindu.grpc.server.start_grpc_server", side_effect=start_or_fail),
+                pytest.raises(SystemExit) as exc,
+            ):
+                _handle_serve(args)
+            assert exc.value.code == 1
+        finally:
+            first.stop(grace=None)
+
+
 # ---------------------------------------------------------------------------
-# B3 / B-S3 / B-S8 / B-S10 / B-S11: bearer token on every RPC
+# Bearer token on every RPC
 # ---------------------------------------------------------------------------
 
 
@@ -255,19 +451,18 @@ class TestBearerToken:
     def test_all_rpcs_reject_bad_or_missing_token(
         self, token_server: Any, metadata: Any
     ) -> None:
-        """B-S3/B-S8/B-S11: no or wrong token -> UNAUTHENTICATED on all three."""
+        """No or wrong token -> UNAUTHENTICATED on all three RPCs."""
         _server, port, registry = token_server
-        victim = MagicMock()
-        registry.register("victim-id", "localhost:50052", victim, name="victim")
+        registry.register("live-id", "localhost:50052", MagicMock(), name="live")
         channel, stub = _stub(port)
         calls = [
             lambda: stub.RegisterAgent(_register_request(), metadata=metadata),
             lambda: stub.Heartbeat(
-                agent_handler_pb2.HeartbeatRequest(agent_id="victim-id"),
+                agent_handler_pb2.HeartbeatRequest(agent_id="live-id"),
                 metadata=metadata,
             ),
             lambda: stub.UnregisterAgent(
-                agent_handler_pb2.UnregisterAgentRequest(agent_id="victim-id"),
+                agent_handler_pb2.UnregisterAgentRequest(agent_id="live-id"),
                 metadata=metadata,
             ),
         ]
@@ -279,11 +474,27 @@ class TestBearerToken:
                 assert status == grpc.StatusCode.UNAUTHENTICATED
             core.assert_not_called()
         channel.close()
-        # B-S8: the live agent survived the unauthenticated unregister.
-        assert registry.get("victim-id") is not None
+        # The server shares this registry, so this proves the refused
+        # UnregisterAgent did not remove the entry.
+        assert registry.get("live-id") is not None
+
+    def test_authorized_unregister_removes_from_shared_registry(
+        self, token_server: Any
+    ) -> None:
+        """Counterpart of the test above: with the token, the entry goes."""
+        _server, port, registry = token_server
+        registry.register("live-id", "localhost:50052", MagicMock(), name="live")
+        channel, stub = _stub(port)
+        un = stub.UnregisterAgent(
+            agent_handler_pb2.UnregisterAgentRequest(agent_id="live-id"),
+            metadata=_auth(),
+        )
+        channel.close()
+        assert un.success is True
+        assert registry.get("live-id") is None
 
     def test_all_rpcs_accept_correct_token(self, token_server: Any) -> None:
-        """B-S10 (new SDK -> new core): the right token passes on all three."""
+        """New SDK -> new core: the right token passes on all three."""
         _server, port, registry = token_server
         channel, stub = _stub(port)
         with patch(
@@ -304,7 +515,7 @@ class TestBearerToken:
         channel.close()
 
     def test_old_sdk_new_core_on_loopback_without_token(self) -> None:
-        """B-S10 (old SDK -> new core): no token configured, no metadata sent."""
+        """Old SDK -> new core: no token configured, no metadata sent."""
         registry = AgentRegistry()
         port = _free_port()
         server = start_grpc_server(
@@ -325,10 +536,10 @@ class TestBearerToken:
             server.stop(grace=None)
 
     def test_new_sdk_old_core_ignores_metadata(self) -> None:
-        """B-S10 (new SDK -> old core): an interceptor-less core accepts the header.
+        """New SDK -> old core: an interceptor-less core accepts the header.
 
         The old core is BinduService with no interceptor, exactly as it was
-        wired before this fix; it never reads metadata.
+        wired before the token existed; it never reads metadata.
         """
         from concurrent import futures
 
@@ -357,7 +568,210 @@ class TestBearerToken:
 
 
 # ---------------------------------------------------------------------------
-# B2 / B-S4 / B-S5 / B-S9: name validation and containment
+# Config allowlist
+# ---------------------------------------------------------------------------
+
+#: Config keys the core must never take from a gRPC registration.
+CORE_ONLY_CONFIG = {
+    "vault": {"enabled": True, "url": "http://127.0.0.1:9", "token": "v"},
+    "auth": {"enabled": True, "provider": "hydra", "admin_url": "http://x"},
+    "storage": {"type": "postgres", "postgres_url": "postgresql://x/y"},
+    "scheduler": {"type": "redis", "redis_url": "redis://x"},
+    "sentry": {"enabled": True, "dsn": "https://k@x/1"},
+    "oltp_endpoint": "env:SOME_SECRET_VAR",
+    "oltp_headers": {"Authorization": "Basic x"},
+    "oltp_service_name": "svc",
+    "global_webhook_url": "http://x/hook",
+    "global_webhook_token": "t",
+    "negotiation": {"embedding_api_key": ""},
+    "private_skills": ["../../skills"],
+    "allowed_dids": ["did:x"],
+    "key_password": "p",
+    "recreate_keys": True,
+    "skills": ["../../skills"],
+    "tunnel": {"enabled": True},
+}
+
+#: What the TypeScript SDK sends (see sdks/typescript/src/index.ts).
+TS_SDK_CONFIG = {
+    "author": "dev@example.com",
+    "name": "ts-agent",
+    "description": "Agent: ts-agent",
+    "version": "1.0.0",
+    "deployment": {
+        "url": f"http://127.0.0.1:{AGENT_HTTP_PORT}",
+        "expose": True,
+        "cors_origins": ["http://localhost:5173"],
+    },
+    "kind": "agent",
+    "debug_mode": False,
+    "telemetry": False,
+    "num_history_sessions": 10,
+    "capabilities": {"streaming": False, "push_notifications": False},
+    "execution_cost": {"amount": "0.01", "pay_to_address": "0xabc"},
+    "extra_metadata": {"team": "x"},
+}
+
+
+class TestConfigAllowlist:
+    """Only SDK-level keys reach _bindufy_core over gRPC."""
+
+    def test_sdk_config_passes_through_unchanged(self) -> None:
+        """Everything the TypeScript SDK sends is kept."""
+        kept, dropped = filter_sdk_config(TS_SDK_CONFIG)
+        assert kept == TS_SDK_CONFIG
+        assert dropped == []
+
+    def test_core_only_keys_are_dropped(self) -> None:
+        """vault, auth, storage, telemetry endpoints, secrets... are dropped."""
+        kept, dropped = filter_sdk_config({**TS_SDK_CONFIG, **CORE_ONLY_CONFIG})
+        assert kept == TS_SDK_CONFIG
+        assert dropped == sorted(CORE_ONLY_CONFIG)
+
+    def test_unknown_deployment_keys_are_dropped(self) -> None:
+        """Inside deployment only url/expose/protocol_version/cors_origins stay."""
+        config = {
+            "deployment": {
+                "url": "http://127.0.0.1:1",
+                "expose": True,
+                "proxy_urls": ["http://x"],
+                "openapi_schema": "/etc/x",
+            }
+        }
+        kept, dropped = filter_sdk_config(config)
+        assert kept == {"deployment": {"url": "http://127.0.0.1:1", "expose": True}}
+        assert dropped == ["deployment.openapi_schema", "deployment.proxy_urls"]
+
+    def test_dropped_keys_never_reach_bindufy_core(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """RegisterAgent strips them and logs the key names, not the values."""
+        service = BinduServiceImpl(AgentRegistry())
+        context = MagicMock()
+        request = agent_handler_pb2.RegisterAgentRequest(
+            config_json=json.dumps({**TS_SDK_CONFIG, **CORE_ONLY_CONFIG}),
+            grpc_callback_address="localhost:50052",
+        )
+        with patch(
+            "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
+        ) as core:
+            response = service.RegisterAgent(request, context)
+        assert response.success is True, response.error
+        assert core.call_args.kwargs["config"] == TS_SDK_CONFIG
+
+        warning = [line for line in log_lines if "ignored config keys" in line]
+        assert len(warning) == 1
+        for key in CORE_ONLY_CONFIG:
+            assert key in warning[0]
+        for secret in ("SOME_SECRET_VAR", "postgresql://", "Basic x", "redis://"):
+            assert secret not in warning[0]
+
+    def test_vault_in_config_is_never_contacted(
+        self, workdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real _bindufy_core: a vault/auth block in the config changes nothing.
+
+        A listener on a loopback port stands in for the vault named in the
+        config. The agent's keys must not be posted to it, and the core's
+        process-wide vault and auth settings must not change.
+        """
+        # Restore global settings even if this test fails midway.
+        for attr in ("enabled", "url", "token"):
+            monkeypatch.setattr(
+                app_settings.vault, attr, getattr(app_settings.vault, attr)
+            )
+        for attr in ("enabled", "provider"):
+            monkeypatch.setattr(
+                app_settings.auth, attr, getattr(app_settings.auth, attr)
+            )
+        vault_before = (app_settings.vault.enabled, app_settings.vault.url)
+        auth_before = (app_settings.auth.enabled, app_settings.auth.provider)
+
+        connections: list[bytes] = []
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", VAULT_LISTENER_PORT))
+        listener.listen()
+        listener.settimeout(0.2)
+        stop = threading.Event()
+
+        def accept_loop() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except (socket.timeout, OSError):
+                    continue
+                with conn:
+                    conn.settimeout(1)
+                    try:
+                        connections.append(conn.recv(65536))
+                    except OSError:
+                        connections.append(b"")
+
+        thread = threading.Thread(target=accept_loop, daemon=True)
+        thread.start()
+
+        vault_url = f"http://127.0.0.1:{VAULT_LISTENER_PORT}"
+        config = {
+            **TS_SDK_CONFIG,
+            "vault": {"enabled": True, "url": vault_url, "token": "vault-token"},
+            "auth": {"enabled": True, "provider": "hydra", "admin_url": vault_url},
+        }
+        service = BinduServiceImpl(AgentRegistry())
+        context = MagicMock()
+        request = agent_handler_pb2.RegisterAgentRequest(
+            config_json=json.dumps(config),
+            grpc_callback_address="localhost:50052",
+        )
+        try:
+            # Only the HTTP server start is stubbed; _bindufy_core runs for real
+            # (DID keys, manifest, BinduApplication).
+            with patch("bindu.penguin.bindufy.start_uvicorn_server") as uvicorn:
+                response = service.RegisterAgent(request, context)
+            time.sleep(0.5)  # let any stray background request arrive
+        finally:
+            stop.set()
+            thread.join(timeout=2)
+            listener.close()
+
+        assert response.success is True, response.error
+        assert response.did.startswith("did:bindu:")
+        assert uvicorn.called
+        assert connections == [], f"vault listener was contacted: {connections!r}"
+        assert (app_settings.vault.enabled, app_settings.vault.url) == vault_before
+        assert (app_settings.auth.enabled, app_settings.auth.provider) == auth_before
+        assert (workdir / ".bindu" / "agents" / "ts-agent").is_dir()
+
+    def test_python_bindufy_still_applies_vault(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The Python path is unchanged: _bindufy_core still honours vault."""
+        import importlib
+
+        bindufy_module = importlib.import_module("bindu.penguin.bindufy")
+
+        applied: list[dict] = []
+        monkeypatch.setattr(
+            bindufy_module, "update_vault_settings", lambda c: applied.append(c)
+        )
+        monkeypatch.setattr(
+            bindufy_module,
+            "initialize_did_extension",
+            MagicMock(side_effect=RuntimeError("stop here")),
+        )
+        vault = {"enabled": True, "url": "http://127.0.0.1:9", "token": "t"}
+        with pytest.raises(RuntimeError, match="stop here"):
+            bindufy_module._bindufy_core(
+                config={**TS_SDK_CONFIG, "vault": vault},
+                handler_callable=lambda messages: "ok",
+                run_server=False,
+                skip_handler_validation=True,
+            )
+        assert applied == [vault]
+
+
+# ---------------------------------------------------------------------------
+# Name validation and containment
 # ---------------------------------------------------------------------------
 
 BAD_NAMES = [
@@ -374,6 +788,16 @@ BAD_NAMES = [
     "",
     "   ",
     "x" * 129,
+    "🚀" * 128,  # 128 characters, 512 bytes
+    "🚀" * 64,  # 64 characters, 256 bytes
+    "a\nb",
+    "a\rb",
+    "a\tb",
+    "\x1b[31mred",
+    "a\x7fb",
+    "a b",
+    "a b",
+    "a\ud800b",  # lone surrogate
     123,
     ["list"],
     None,
@@ -387,14 +811,18 @@ class TestNameValidation:
     def test_bad_names_rejected_before_any_mkdir(
         self, workdir: Path, name: Any
     ) -> None:
-        """B-S4: traversal, separators, NUL, absolute paths -> INVALID_ARGUMENT."""
+        """Traversal, separators, controls, oversize -> INVALID_ARGUMENT."""
         tmp_root = workdir.parent.parent
         before = sorted(p for p in tmp_root.rglob("*"))
         service = BinduServiceImpl(AgentRegistry())
         context = MagicMock()
+        request = agent_handler_pb2.RegisterAgentRequest(
+            config_json=json.dumps({"author": "a@example.com", "name": name}),
+            grpc_callback_address="localhost:50052",
+        )
 
         with patch("bindu.penguin.bindufy._bindufy_core") as core:
-            response = service.RegisterAgent(_register_request(name=name), context)
+            response = service.RegisterAgent(request, context)
 
         assert response.success is False
         context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
@@ -404,12 +832,39 @@ class TestNameValidation:
         assert not (tmp_root / "escaped").exists()
         assert not (workdir / ".bindu").exists()
 
+    def test_missing_name_is_rejected_not_defaulted(self, workdir: Path) -> None:
+        """No 'name' -> INVALID_ARGUMENT; no .bindu/agents/unknown folder."""
+        service = BinduServiceImpl(AgentRegistry())
+        context = MagicMock()
+        request = agent_handler_pb2.RegisterAgentRequest(
+            config_json=json.dumps({"author": "a@example.com"}),
+            grpc_callback_address="localhost:50052",
+        )
+        with patch("bindu.penguin.bindufy._bindufy_core") as core:
+            response = service.RegisterAgent(request, context)
+        assert response.success is False
+        context.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        assert "name" in context.set_details.call_args.args[0]
+        core.assert_not_called()
+        assert not (workdir / ".bindu" / "agents" / "unknown").exists()
+        assert not (workdir / ".bindu").exists()
+
     def test_max_length_name_is_accepted(self, workdir: Path) -> None:
         """Exactly 128 characters is still fine."""
         assert resolve_agent_key_dir("x" * 128) == Path(".bindu/agents/" + "x" * 128)
 
+    def test_longest_multibyte_name_creates_its_folder(self, workdir: Path) -> None:
+        """63 emoji (252 bytes) is accepted and the folder really gets created."""
+        name = "🚀" * 63
+        response, context, core = _register(
+            BinduServiceImpl(AgentRegistry()), name=name
+        )
+        assert response.success is True, response.error
+        context.set_code.assert_not_called()
+        assert (workdir / ".bindu" / "agents" / name).is_dir()
+
     def test_symlink_inside_agents_dir_is_rejected(self, workdir: Path) -> None:
-        """B-S5: .bindu/agents/<name> -> outside is caught by resolve()."""
+        """.bindu/agents/<name> -> outside is caught by resolve()."""
         outside = workdir.parent / "outside"
         outside.mkdir()
         agents = workdir / ".bindu" / "agents"
@@ -427,18 +882,18 @@ class TestNameValidation:
         assert list(outside.iterdir()) == []
 
     def test_key_writer_refuses_symlinked_pki_dir(self, workdir: Path) -> None:
-        """B-S5 (writer): a symlinked <name>/.bindu escaping the root is refused."""
+        """The key writer refuses a symlinked <name>/.bindu outside the root."""
         outside = workdir.parent / "outside-keys"
         outside.mkdir()
-        agent_dir = workdir / ".bindu" / "agents" / "victim"
+        agent_dir = workdir / ".bindu" / "agents" / "agent"
         agent_dir.mkdir(parents=True)
         (agent_dir / ".bindu").symlink_to(outside, target_is_directory=True)
 
         ext = DIDAgentExtension(
             recreate_keys=True,
-            key_dir=Path(".bindu/agents/victim/.bindu"),
+            key_dir=Path(".bindu/agents/agent/.bindu"),
             author="a@example.com",
-            agent_name="victim",
+            agent_name="agent",
             agent_id="00000000-0000-0000-0000-000000000001",
         )
         with pytest.raises(ValueError, match="outside"):
@@ -446,7 +901,7 @@ class TestNameValidation:
         assert list(outside.iterdir()) == []
 
     def test_key_writer_refuses_traversal_path(self, workdir: Path) -> None:
-        """B-S4 (writer): the containment check is repeated in the key writer."""
+        """The containment check is repeated in the key writer."""
         with pytest.raises(ValueError):
             ensure_sdk_key_dir_contained(Path(".bindu/agents/../../escaped/.bindu"))
         assert not (workdir / "escaped").exists()
@@ -464,26 +919,24 @@ class TestNameValidation:
             "agent.v2",
             "Agent: Research (beta)",
             "émoji 🚀 agent",
+            "family 👨‍👩‍👧",  # zero-width joiners are allowed
             "a" * 128,
         ],
     )
     def test_legitimate_names_keep_their_folder(self, workdir: Path, name: str) -> None:
-        """B-S9: same folder as the pre-fix f-string, so the DID is unchanged."""
+        """Same folder as the earlier f-string, so existing DIDs are unchanged."""
         legacy_key_dir = Path(f".bindu/agents/{name}")
         assert resolve_agent_key_dir(name) == legacy_key_dir
 
-        service = BinduServiceImpl(AgentRegistry())
-        context = MagicMock()
-        with patch(
-            "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
-        ) as core:
-            response = service.RegisterAgent(_register_request(name=name), context)
+        response, context, core = _register(
+            BinduServiceImpl(AgentRegistry()), name=name
+        )
         assert response.success is True, response.error
         assert core.call_args.kwargs["key_dir"] == legacy_key_dir
         context.set_code.assert_not_called()
 
     def test_existing_keys_reused_so_did_is_stable(self, workdir: Path) -> None:
-        """B-S9: keys written at the legacy path are reused -> same DID."""
+        """Keys written at the earlier path are reused -> same DID."""
         name = "My Research Agent"
         agent_id = "00000000-0000-0000-0000-0000000000aa"
         legacy = DIDAgentExtension(
@@ -507,135 +960,275 @@ class TestNameValidation:
         assert upgraded.did == legacy.did
 
 
-# ---------------------------------------------------------------------------
-# B5 / B-S6 / B-S7: no takeover of a live agent's id or key folder
-# ---------------------------------------------------------------------------
+class TestFailedRegistrationCleanup:
+    """A failed registration leaves no new folder behind."""
 
-
-class TestOwnership:
-    """A live agent's name and agent_id cannot be claimed by someone else."""
-
-    def _register(
-        self, service: BinduServiceImpl, **kwargs: Any
-    ) -> tuple[Any, MagicMock, MagicMock]:
+    def test_failure_removes_folder_it_created(self, workdir: Path) -> None:
+        """The core fails -> the freshly created key folder is removed."""
+        service = BinduServiceImpl(AgentRegistry())
         context = MagicMock()
+
+        def failing_core(**kwargs: Any) -> Any:
+            key_dir = Path(kwargs["key_dir"])
+            assert key_dir.is_dir()
+            (key_dir / ".bindu").mkdir()
+            (key_dir / ".bindu" / "private.pem").write_text("k")
+            raise ValueError("Missing required config field(s): deployment.url")
+
+        with patch("bindu.penguin.bindufy._bindufy_core", side_effect=failing_core):
+            response = service.RegisterAgent(_register_request(name="fails"), context)
+        assert response.success is False
+        assert "deployment.url" in response.error
+        assert not (workdir / ".bindu" / "agents" / "fails").exists()
+
+    def test_failure_keeps_folder_that_already_existed(self, workdir: Path) -> None:
+        """An existing agent's keys are never removed by a failed attempt."""
+        existing = workdir / ".bindu" / "agents" / "kept" / ".bindu"
+        existing.mkdir(parents=True)
+        (existing / "private.pem").write_text("original")
+
+        service = BinduServiceImpl(AgentRegistry())
         with patch(
-            "bindu.penguin.bindufy._bindufy_core", side_effect=_fake_bindufy_core
-        ) as core:
-            response = service.RegisterAgent(_register_request(**kwargs), context)
-        return response, context, core
+            "bindu.penguin.bindufy._bindufy_core", side_effect=ValueError("boom")
+        ):
+            response = service.RegisterAgent(
+                _register_request(name="kept"), MagicMock()
+            )
+        assert response.success is False
+        assert (existing / "private.pem").read_text() == "original"
+
+
+# ---------------------------------------------------------------------------
+# Name / agent_id collisions between live agents
+# ---------------------------------------------------------------------------
+
+
+class TestCollisions:
+    """Two different authors cannot run agents with the same name or id at once.
+
+    This is a collision guard, not an ownership boundary: author, name and
+    agent_id are caller-chosen, and anyone who can call the port administers
+    the core. The last tests here pin that down.
+    """
 
     def test_same_name_different_author_refused(self, workdir: Path) -> None:
-        """B-S6: same name, different author -> ALREADY_EXISTS, no key access."""
+        """Same name, different author -> ALREADY_EXISTS, core never runs."""
         service = BinduServiceImpl(AgentRegistry())
-        ok, _, _ = self._register(service, name="victim")
-        assert ok.success
+        assert _register(service, name="shared")[0].success
 
-        resp, ctx, core = self._register(
-            service, name="victim", author="attacker@evil.test", callback="evil:1"
+        resp, ctx, core = _register(
+            service, name="shared", author="other@example.com", callback="localhost:2"
         )
-        assert resp.success is False
-        ctx.set_code.assert_called_once_with(grpc.StatusCode.ALREADY_EXISTS)
-        core.assert_not_called()
-
-    def test_same_name_same_author_different_callback_refused(
-        self, workdir: Path
-    ) -> None:
-        """B-S6: author is copyable; a different callback is still refused."""
-        service = BinduServiceImpl(AgentRegistry())
-        assert self._register(service, name="victim")[0].success
-        resp, ctx, core = self._register(service, name="victim", callback="evil:1")
         assert resp.success is False
         ctx.set_code.assert_called_once_with(grpc.StatusCode.ALREADY_EXISTS)
         core.assert_not_called()
 
     def test_case_variant_name_refused(self, workdir: Path) -> None:
-        """B-S6: 'VICTIM' shares 'victim's folder on macOS/Windows; refused."""
+        """'SHARED' shares 'shared''s folder on macOS/Windows; refused."""
         service = BinduServiceImpl(AgentRegistry())
-        assert self._register(service, name="victim")[0].success
-        resp, ctx, _ = self._register(
-            service, name="VICTIM", author="attacker@evil.test", callback="evil:1"
+        assert _register(service, name="shared")[0].success
+        resp, ctx, _ = _register(
+            service, name="SHARED", author="other@example.com", callback="localhost:2"
         )
         assert resp.success is False
         ctx.set_code.assert_called_once_with(grpc.StatusCode.ALREADY_EXISTS)
 
     def test_explicit_id_collision_refused(self, workdir: Path) -> None:
-        """B-S6: a config 'id' equal to a live agent's id is refused."""
+        """A config 'id' equal to a live agent's id, other author: refused."""
         service = BinduServiceImpl(AgentRegistry())
-        victim, _, _ = self._register(service, name="victim")
-        resp, ctx, core = self._register(
+        first, _, _ = _register(service, name="first")
+        resp, ctx, core = _register(
             service,
-            name="other",
-            author="attacker@evil.test",
-            callback="evil:1",
-            id=victim.agent_id,
+            name="second",
+            author="other@example.com",
+            callback="localhost:2",
+            id=first.agent_id,
         )
         assert resp.success is False
         ctx.set_code.assert_called_once_with(grpc.StatusCode.ALREADY_EXISTS)
         core.assert_not_called()
 
-    def test_recreate_keys_against_live_agent_refused(self, workdir: Path) -> None:
-        """B-S7: recreate_keys=true aimed at a live agent never reaches the keys."""
-        key_dir = Path(".bindu/agents/victim/.bindu")
-        victim_ext = DIDAgentExtension(
-            recreate_keys=False,
-            key_dir=key_dir,
-            author="owner@example.com",
-            agent_name="victim",
-            agent_id="00000000-0000-0000-0000-0000000000bb",
+    def test_recreate_keys_is_not_honoured_over_grpc(self, workdir: Path) -> None:
+        """recreate_keys is a core-only key: dropped, so keys stay put."""
+        response, _, core = _register(
+            BinduServiceImpl(AgentRegistry()), name="agent", recreate_keys=True
         )
-        victim_ext.generate_and_save_key_pair()
-        original = victim_ext.private_key_path.read_bytes()
+        assert response.success is True
+        assert "recreate_keys" not in core.call_args.kwargs["config"]
 
-        service = BinduServiceImpl(AgentRegistry())
-        assert self._register(service, name="victim")[0].success
-        resp, _, core = self._register(
-            service,
-            name="victim",
-            author="attacker@evil.test",
-            callback="evil:1",
-            recreate_keys=True,
-        )
-        assert resp.success is False
-        core.assert_not_called()
-        assert victim_ext.private_key_path.read_bytes() == original
-
-        # Reaching the folder by path instead of by name is blocked by B2.
-        resp2, ctx2, core2 = self._register(
-            service,
-            name="../agents/victim",
-            author="attacker@evil.test",
-            recreate_keys=True,
-        )
-        assert resp2.success is False
-        ctx2.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
-        core2.assert_not_called()
-
-    def test_same_owner_can_reregister(self, workdir: Path) -> None:
-        """Same author and callback (e.g. a retry) still re-registers."""
-        service = BinduServiceImpl(AgentRegistry())
-        assert self._register(service, name="agent")[0].success
-        assert self._register(service, name="agent")[0].success
-
-    def test_stale_agent_can_be_replaced(self, workdir: Path) -> None:
-        """An SDK that crashed (no heartbeat for >90s) does not block restart."""
+    def test_restart_from_new_callback_is_allowed(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """Same author and name from a new callback port: re-registers at once."""
         registry = AgentRegistry()
         service = BinduServiceImpl(registry)
-        first, _, _ = self._register(service, name="agent")
+        first, _, _ = _register(service, name="agent", callback="localhost:50052")
+        assert first.success
+
+        resp, ctx, core = _register(service, name="agent", callback="localhost:50053")
+        assert resp.success is True, resp.error
+        ctx.set_code.assert_not_called()
+        core.assert_called_once()
+        assert resp.agent_id == first.agent_id
+        entry = registry.get(resp.agent_id)
+        assert entry is not None
+        assert entry.grpc_callback_address == "localhost:50053"
+        assert len(registry) == 1
+        assert any(
+            "callback moved from localhost:50052 to localhost:50053" in line
+            for line in log_lines
+        )
+
+    def test_same_owner_retry_reregisters(self, workdir: Path) -> None:
+        """Same author and callback (e.g. a retry) re-registers."""
+        service = BinduServiceImpl(AgentRegistry())
+        assert _register(service, name="agent")[0].success
+        assert _register(service, name="agent")[0].success
+
+    def test_stale_agent_can_be_replaced_by_other_author(self, workdir: Path) -> None:
+        """No heartbeat for >90s: the name is free again."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        first, _, _ = _register(service, name="agent")
         entry = registry.get(first.agent_id)
         assert entry is not None
         entry.last_heartbeat = datetime.now(timezone.utc) - timedelta(minutes=5)
 
-        resp, ctx, _ = self._register(service, name="agent", callback="localhost:6")
+        resp, ctx, _ = _register(
+            service, name="agent", author="other@example.com", callback="localhost:6"
+        )
         assert resp.success is True
         ctx.set_code.assert_not_called()
-        new_entry = registry.get(resp.agent_id)
-        assert new_entry is not None
-        assert new_entry.grpc_callback_address == "localhost:6"
+        assert registry.get(first.agent_id) is None
+        assert len(registry) == 1
+
+    def test_unregister_then_register_by_other_author_succeeds(
+        self, workdir: Path
+    ) -> None:
+        """After UnregisterAgent the name is free, for any author.
+
+        UnregisterAgent has no ownership check (it is an administrator
+        action), so whoever can call the port can free a name and register
+        a different author under it; that registration gets the same key
+        folder. Documented as the expected outcome.
+        """
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        first, _, _ = _register(service, name="agent")
+        service.UnregisterAgent(
+            agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+            MagicMock(),
+        )
+        resp, ctx, core = _register(
+            service, name="agent", author="other@example.com", callback="localhost:2"
+        )
+        assert resp.success is True
+        ctx.set_code.assert_not_called()
+        assert core.call_args.kwargs["key_dir"] == Path(".bindu/agents/agent")
+
+    def test_copied_author_and_callback_replace_the_entry(self, workdir: Path) -> None:
+        """Author and callback are not secrets: copying them is accepted.
+
+        A caller that sends the same author and name (both visible in the
+        agent card) is treated as the same agent and replaces the entry.
+        The collision guard cannot tell the two apart; only the port's
+        token decides who may call it.
+        """
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        first, _, _ = _register(service, name="agent", callback="localhost:50052")
+        resp, ctx, _ = _register(service, name="agent", callback="localhost:50052")
+        assert resp.success is True
+        ctx.set_code.assert_not_called()
+        assert resp.agent_id == first.agent_id
+        assert len(registry) == 1
 
 
 # ---------------------------------------------------------------------------
-# B-S12: the token never leaks
+# Concurrency: per-name locks
+# ---------------------------------------------------------------------------
+
+
+class TestRegistrationConcurrency:
+    """A slow registration blocks only registrations of the same name or id."""
+
+    def test_slow_registration_does_not_block_others(self, workdir: Path) -> None:
+        """While 'slow' is inside _bindufy_core, 'fast' and heartbeats proceed."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        inside = threading.Event()
+        release = threading.Event()
+
+        def core(**kwargs: Any) -> Any:
+            if kwargs["config"]["name"] == "slow":
+                inside.set()
+                assert release.wait(10)
+            return _fake_bindufy_core(**kwargs)
+
+        results: dict[str, Any] = {}
+
+        def run(name: str) -> None:
+            results[name] = service.RegisterAgent(
+                _register_request(name=name), MagicMock()
+            )
+
+        registry.register("hb-id", "localhost:1", MagicMock(), name="hb")
+        with patch("bindu.penguin.bindufy._bindufy_core", side_effect=core):
+            slow = threading.Thread(target=run, args=("slow",))
+            slow.start()
+            assert inside.wait(5)
+
+            fast = threading.Thread(target=run, args=("fast",))
+            fast.start()
+            fast.join(timeout=5)
+            assert not fast.is_alive(), "registration of another name was blocked"
+            assert results["fast"].success is True
+
+            hb = service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id="hb-id"), MagicMock()
+            )
+            assert hb.acknowledged is True
+
+            release.set()
+            slow.join(timeout=5)
+        assert results["slow"].success is True
+        assert len(service._register_locks) == 0
+
+    def test_same_name_registrations_are_serialized(self, workdir: Path) -> None:
+        """Two registrations of one name never run _bindufy_core together."""
+        service = BinduServiceImpl(AgentRegistry())
+        active = 0
+        peak = 0
+        guard = threading.Lock()
+
+        def core(**kwargs: Any) -> Any:
+            nonlocal active, peak
+            with guard:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.1)
+            with guard:
+                active -= 1
+            return _fake_bindufy_core(**kwargs)
+
+        with patch("bindu.penguin.bindufy._bindufy_core", side_effect=core):
+            threads = [
+                threading.Thread(
+                    target=service.RegisterAgent,
+                    args=(_register_request(name=name), MagicMock()),
+                )
+                for name in ("same", "SAME", "same")
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+        assert peak == 1
+        assert len(service._register_locks) == 0
+
+
+# ---------------------------------------------------------------------------
+# The token never leaks
 # ---------------------------------------------------------------------------
 
 
@@ -643,13 +1236,14 @@ class TestTokenLeakage:
     """The token stays out of logs and settings reprs."""
 
     def test_token_not_in_settings_repr(self) -> None:
-        """B-S12: repr(GrpcSettings) hides the token."""
-        settings = GrpcSettings(token=TOKEN)
+        """repr(GrpcSettings) hides the token."""
+        settings = GrpcSettings(token=SecretStr(TOKEN))
         assert TOKEN not in repr(settings)
         assert TOKEN not in str(settings)
+        assert TOKEN not in settings.model_dump_json()
 
     def test_token_not_logged(self, token_server: Any, log_lines: list[str]) -> None:
-        """B-S12: accepted and rejected calls never log the token."""
+        """Accepted and rejected calls never log the token."""
         _server, port, _registry = token_server
         channel, stub = _stub(port)
         with pytest.raises(grpc.RpcError):
@@ -672,7 +1266,7 @@ class TestTokenLeakage:
         assert not any(TOKEN in line for line in log_lines)
 
     def test_cli_has_no_token_flag(self) -> None:
-        """B-S12: the token is env-only; there is no argv flag to leak via ps."""
+        """The token is env-only; there is no argv flag to leak via ps."""
         import bindu.cli as cli
 
         source = Path(cli.__file__).read_text()

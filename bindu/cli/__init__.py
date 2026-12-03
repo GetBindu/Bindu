@@ -58,6 +58,11 @@ def _handle_serve(args: argparse.Namespace) -> None:
     except InsecureGrpcBindError as exc:
         logger.error(str(exc))
         sys.exit(2)
+    except RuntimeError as exc:
+        logger.error(
+            f"{exc}. Is another Bindu core already listening on port {grpc_port}?"
+        )
+        sys.exit(1)
 
     def _shutdown(signum: int, frame: object) -> None:
         logger.info("Shutting down gRPC server...")

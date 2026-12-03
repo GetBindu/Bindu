@@ -24,7 +24,11 @@ from concurrent import futures
 
 import grpc
 
-from bindu.grpc.auth import BearerTokenInterceptor, check_bind_policy
+from bindu.grpc.auth import (
+    BearerTokenInterceptor,
+    check_bind_policy,
+    normalize_token,
+)
 from bindu.grpc.generated import agent_handler_pb2_grpc
 from bindu.grpc.registry import AgentRegistry
 from bindu.grpc.service import BinduServiceImpl
@@ -59,8 +63,9 @@ def start_grpc_server(
             When None, the server falls back to ``add_insecure_port`` — used
             for SDK-on-the-same-host setups where the bus is over localhost.
         token: Bearer token every call must present. Defaults to
-            app_settings.grpc.token (``GRPC__TOKEN``). When unset, calls are
-            not authenticated, which is only allowed on a loopback bind.
+            app_settings.grpc.token (``GRPC__TOKEN``). Whitespace is stripped;
+            blank means unset. When unset, calls are not authenticated, which
+            is only allowed on a loopback bind (and logs a warning).
         allow_insecure: Permit a non-loopback bind without a token. Defaults
             to app_settings.grpc.allow_insecure (``GRPC__ALLOW_INSECURE``).
 
@@ -69,14 +74,19 @@ def start_grpc_server(
         or stop() to shut down.
 
     Raises:
-        InsecureGrpcBindError: The bind is off loopback with no token, no mTLS
-            credentials and no ``allow_insecure`` opt-out.
+        InsecureGrpcBindError: The bind is off loopback with a token shorter
+            than 32 characters, or with no token, no mTLS credentials and no
+            ``allow_insecure`` opt-out.
+        RuntimeError: The port could not be bound (for example, another core
+            already listens on it).
     """
-    registry = registry or AgentRegistry()
+    # `is None`, not `or`: an empty AgentRegistry is falsy (it has __len__).
+    if registry is None:
+        registry = AgentRegistry()
     host = host or app_settings.grpc.host
     port = port or app_settings.grpc.port
     max_workers = max_workers or app_settings.grpc.max_workers
-    token = token or app_settings.grpc.token or None
+    token = normalize_token(token if token is not None else app_settings.grpc.token)
     if allow_insecure is None:
         allow_insecure = app_settings.grpc.allow_insecure
 
@@ -101,6 +111,9 @@ def start_grpc_server(
                 "grpc.max_send_message_length",
                 app_settings.grpc.max_message_length,
             ),
+            # A second core on the same port must fail to bind, not silently
+            # share the port (and its callers) with the first one.
+            ("grpc.so_reuseport", 0),
         ],
         interceptors=interceptors,
     )
@@ -115,11 +128,14 @@ def start_grpc_server(
     # gRPC port can't be downgraded relative to the HTTP A2A port.
     bind_address = f"{host}:{port}"
     if server_credentials is not None:
-        server.add_secure_port(bind_address, server_credentials)
+        bound_port = server.add_secure_port(bind_address, server_credentials)
         scheme = "grpcs"
     else:
-        server.add_insecure_port(bind_address)
+        bound_port = server.add_insecure_port(bind_address)
         scheme = "grpc"
+    if bound_port == 0:
+        # Older grpcio returns 0 instead of raising when the bind fails.
+        raise RuntimeError(f"Failed to bind gRPC server to {bind_address}")
 
     # Start serving
     server.start()

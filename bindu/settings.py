@@ -7,7 +7,7 @@ import re
 
 from pydantic import Field, computed_field, BaseModel, HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AliasChoices
+from pydantic import AliasChoices, SecretStr
 from typing import Literal
 
 
@@ -1222,11 +1222,11 @@ class GrpcSettings(BaseSettings):
     # Shared bearer token for BinduService (RegisterAgent, Heartbeat,
     # UnregisterAgent). When set, every call must carry
     # ``authorization: Bearer <token>`` metadata. Optional on a loopback bind;
-    # required on any other bind unless ``allow_insecure`` is set.
-    # repr=False keeps the token out of any logged settings repr.
-    token: str | None = Field(
+    # required (at least 32 characters) on any other bind unless
+    # ``allow_insecure`` is set. Surrounding whitespace is ignored, and a
+    # blank value counts as unset. SecretStr keeps it out of reprs and logs.
+    token: SecretStr | None = Field(
         default=None,
-        repr=False,
         description="Bearer token required on every BinduService call",
     )
 

@@ -1,16 +1,20 @@
 """Bearer-token authentication for the BinduService gRPC port (3774).
 
-The registration port can create agents, choose their DID key folder, and
-remove live agents. Two rules keep it closed:
+Whoever can call this port administers the core: it can register agents
+(choosing their name, and so their DID key folder), heartbeat them, and
+unregister any of them. Two rules decide who that is:
 
 1. Bind policy (checked at startup by :func:`check_bind_policy`): a loopback
-   bind may run without a token; any other bind needs ``GRPC__TOKEN``, or the
-   explicit ``GRPC__ALLOW_INSECURE=1`` opt-out, which logs a loud warning.
+   bind may run without a token, which makes every local user an
+   administrator (a warning says so). Any other bind needs ``GRPC__TOKEN``
+   of at least 32 characters, or the explicit ``GRPC__ALLOW_INSECURE=1``
+   opt-out, which logs a loud warning.
 2. Call policy (:class:`BearerTokenInterceptor`): when a token is configured,
    every RPC must carry ``authorization: Bearer <token>`` metadata. Anything
    else gets ``UNAUTHENTICATED`` before the servicer runs.
 
-The token is a shared secret, compared in constant time. It is never logged.
+The token is one shared secret for the whole port, compared in constant
+time and never logged. It does not tell one agent's owner from another.
 """
 
 from __future__ import annotations
@@ -29,8 +33,26 @@ AUTHORIZATION_METADATA_KEY = "authorization"
 BEARER_PREFIX = "Bearer "
 
 
+#: Shortest token accepted on a non-loopback bind. The TypeScript SDK's
+#: per-launch token is 43 characters (32 random bytes, base64url).
+MIN_TOKEN_LENGTH = 32
+
+
 class InsecureGrpcBindError(RuntimeError):
     """Raised when the gRPC port would be exposed off loopback without a token."""
+
+
+def normalize_token(raw: Any) -> str | None:
+    """Return the configured token stripped of whitespace, or None if empty.
+
+    Accepts a plain string or a pydantic ``SecretStr``. A token that is only
+    whitespace counts as no token at all.
+    """
+    if raw is None:
+        return None
+    value = raw.get_secret_value() if hasattr(raw, "get_secret_value") else raw
+    value = str(value).strip()
+    return value or None
 
 
 def is_loopback_host(host: str) -> bool:
@@ -66,9 +88,29 @@ def check_bind_policy(
             which authenticates callers by certificate instead.
 
     Raises:
-        InsecureGrpcBindError: Non-loopback bind, no token, no mTLS, no opt-out.
+        InsecureGrpcBindError: Non-loopback bind with a token shorter than
+            ``MIN_TOKEN_LENGTH``, or with no token, no mTLS and no opt-out.
     """
-    if token or has_server_credentials or is_loopback_host(host):
+    token = normalize_token(token)
+    loopback = is_loopback_host(host)
+    if token:
+        if not loopback and len(token) < MIN_TOKEN_LENGTH:
+            raise InsecureGrpcBindError(
+                f"GRPC__TOKEN is too short ({len(token)} characters) for a gRPC "
+                f"port bound to {host!r}. Use at least {MIN_TOKEN_LENGTH} random "
+                "characters, for example the output of "
+                "`openssl rand -base64 32`."
+            )
+        return
+    if has_server_credentials:
+        return
+    if loopback:
+        logger.warning(
+            f"gRPC registration port on {host} has no GRPC__TOKEN: any user or "
+            "process on this machine can register, heartbeat and unregister "
+            "agents on this core. Set GRPC__TOKEN to a long random secret "
+            "(SDKs send it as 'authorization: Bearer <token>') to restrict it."
+        )
         return
     if allow_insecure:
         logger.warning(
