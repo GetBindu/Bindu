@@ -314,7 +314,9 @@ class TestManifestWorker:
             "history": [{"role": "user", "content": "previous"}],
         }
 
-        mock_storage.load_task.return_value = ref_task
+        mock_storage.load_task_with_owner.side_effect = lambda tid: (
+            (ref_task, None) if tid == ref_task_id else (task, None)
+        )
 
         worker = ManifestWorker(
             manifest=mock_manifest, scheduler=mock_scheduler, storage=mock_storage
@@ -322,8 +324,8 @@ class TestManifestWorker:
 
         history = await worker._build_complete_message_history(task)
 
-        assert isinstance(history, list)
-        mock_storage.load_task.assert_called()
+        assert [m["content"] for m in history] == ["previous", "test"]
+        mock_storage.load_task_with_owner.assert_called_with(ref_task_id)
 
     @pytest.mark.asyncio
     async def test_build_complete_message_history_without_references(self):
@@ -1218,8 +1220,8 @@ class TestReferencedHistoryOwnership:
             ref,
         ]
 
-        load_spy = AsyncMock(wraps=storage.load_task)
-        setattr(storage, "load_task", load_spy)
+        load_spy = AsyncMock(wraps=storage.load_task_with_owner)
+        setattr(storage, "load_task_with_owner", load_spy)
 
         history = await self._worker(storage)._build_complete_message_history(task)
 
@@ -1255,10 +1257,35 @@ class TestReferencedHistoryOwnership:
             },
         )
 
-        load_spy = AsyncMock(wraps=storage.load_task)
-        setattr(storage, "load_task", load_spy)
+        load_spy = AsyncMock(wraps=storage.load_task_with_owner)
+        setattr(storage, "load_task_with_owner", load_spy)
 
         history = await self._worker(storage)._build_complete_message_history(gone)
 
         assert self._texts(history) == ["current"]
         assert ref not in [c.args[0] for c in load_spy.call_args_list]
+
+    @pytest.mark.asyncio
+    async def test_owner_read_with_the_same_row_as_history(self):
+        """A reference deleted and re-created by another owner between two
+        reads must not pair the old owner's history with the new owner.
+
+        Separate ``load_task`` / ``get_task_owner`` calls are made to
+        disagree here; the worker must use only the combined read.
+        """
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        victim_ref = await self._submit(storage, "did:victim", "victim secret")
+        current = await self._submit(storage, "did:attacker", "current")
+        task = await storage.load_task(current)
+        assert task is not None
+        task["history"][0]["reference_task_ids"] = [victim_ref]
+
+        # The separate getters describe a row swap: the victim's history, but
+        # the attacker as owner (as if the id had been re-used in between).
+        setattr(storage, "get_task_owner", AsyncMock(return_value="did:attacker"))
+
+        history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["current"]

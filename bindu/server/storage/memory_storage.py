@@ -625,6 +625,16 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         task_id = validate_uuid_type(task_id, "task_id")
         return self._task_owners.get(task_id)
 
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Return a copy of the task and its owner DID, read together."""
+        task_id = validate_uuid_type(task_id, "task_id")
+        task = self.tasks.get(task_id)
+        if task is None:
+            return None
+        return _fast_deepcopy(task), self._task_owners.get(task_id)
+
     async def get_context_owner(self, context_id: UUID) -> str | None:
         """Return the owner DID for a context, or None if unknown or unowned."""
         context_id = validate_uuid_type(context_id, "context_id")

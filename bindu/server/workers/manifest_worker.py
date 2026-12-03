@@ -520,8 +520,11 @@ class ManifestWorker(Worker):
             # references at submit time; this covers rows stored before that
             # check existed and ids that were unused at submit time. If the
             # current task is gone, its owner is unknown: use no references.
-            task_owner = await self.storage.get_task_owner(task["id"])
-            if task_owner is None and await self.storage.load_task(task["id"]) is None:
+            # Each task is read together with its owner, so a task deleted
+            # and re-created under the same id in between cannot mix them.
+            current = await self.storage.load_task_with_owner(task["id"])
+            task_owner = current[1] if current is not None else None
+            if current is None:
                 reference_task_ids = []
             # Load each referenced task once, in the order first listed.
             unique_ids = dict.fromkeys(
@@ -529,10 +532,11 @@ class ManifestWorker(Worker):
             )
             referenced_messages: list[Message] = []
             for task_id_uuid in unique_ids:
-                ref_task = await self.storage.load_task(task_id_uuid)
-                if ref_task is None:
+                loaded = await self.storage.load_task_with_owner(task_id_uuid)
+                if loaded is None:
                     continue
-                if await self.storage.get_task_owner(task_id_uuid) != task_owner:
+                ref_task, ref_owner = loaded
+                if ref_owner != task_owner:
                     logger.warning(
                         "Skipping referenced task with a different owner",
                         extra={

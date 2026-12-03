@@ -1199,6 +1199,24 @@ class PostgresStorage(Storage[dict[str, Any]]):
 
         return await self._retry_on_connection_error(_lookup)
 
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Return the task and its owner DID from the same row."""
+        task_id = validate_uuid_type(task_id, "task_id")
+        self._ensure_connected()
+
+        async def _load():
+            async with self._get_session_with_schema() as session:
+                stmt = select(tasks_table).where(tasks_table.c.id == task_id)
+                result = await session.execute(stmt)
+                row = result.first()
+                if row is None:
+                    return None
+                return self._row_to_task(row), row.owner_did
+
+        return await self._retry_on_connection_error(_load)
+
     async def get_context_owner(self, context_id: UUID) -> str | None:
         """Return the owner DID for a context, or None if unknown or unowned."""
         context_id = validate_uuid_type(context_id, "context_id")

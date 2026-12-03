@@ -819,6 +819,21 @@ class TestTaskContinuationOwnership:
         assert len(replaced["history"]) == 1
 
 
+class TestLoadTaskWithOwner:
+    """The combined read returns the task and owner of one row."""
+
+    @pytest.mark.asyncio
+    async def test_returns_task_and_owner(self, backend_manager):
+        mgr = backend_manager
+        _, atid = await _alice_task(mgr, state="completed")
+        loaded = await mgr.storage.load_task_with_owner(atid)
+        assert loaded is not None
+        task, owner = loaded
+        assert task["id"] == atid
+        assert owner == ALICE
+        assert await mgr.storage.load_task_with_owner(uuid4()) is None
+
+
 class TestReferenceTaskOwnership:
     """reference_task_ids may only name the caller's own tasks; the worker
     only folds in history from tasks with the same owner."""
@@ -1041,14 +1056,14 @@ class TestReferenceTaskLimits:
             storage=mgr.storage,
             manifest=cast(Any, MockManifest()),
         )
-        real_load = mgr.storage.load_task
+        real_load = mgr.storage.load_task_with_owner
         loaded = []
 
         async def load_spy(task_id, *args, **kwargs):
             loaded.append(task_id)
             return await real_load(task_id, *args, **kwargs)
 
-        monkeypatch.setattr(mgr.storage, "load_task", load_spy)
+        monkeypatch.setattr(mgr.storage, "load_task_with_owner", load_spy)
         history = await worker._build_complete_message_history(stored)
         assert json.dumps(history, default=str).count(OWNER_TEXT) == 1
         assert [str(t) for t in loaded].count(str(atid)) == 1

@@ -455,6 +455,23 @@ class Storage(ABC, Generic[ContextT]):
         """
 
     @abstractmethod
+    async def load_task_with_owner(
+        self, task_id: UUID
+    ) -> tuple[Task, str | None] | None:
+        """Load a task and its ``owner_did`` in one read.
+
+        Use this when the owner decides whether the task's content may be
+        used: separate ``load_task`` and ``get_task_owner`` calls can see
+        different rows if the task is deleted and its id reused in between.
+
+        Args:
+            task_id: Unique identifier of the task
+
+        Returns:
+            ``(task, owner_did)`` if the task exists, None otherwise
+        """
+
+    @abstractmethod
     async def get_context_owner(self, context_id: UUID) -> str | None:
         """Return the ``owner_did`` for a context.
 
