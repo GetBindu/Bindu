@@ -1026,7 +1026,7 @@ class TestReferenceTaskLimits:
         ]
 
     @pytest.mark.asyncio
-    async def test_worker_loads_each_reference_once(self, backend_manager):
+    async def test_worker_loads_each_reference_once(self, backend_manager, monkeypatch):
         mgr = backend_manager
         actx, atid = await _alice_task(mgr, state="completed")
         tid = uuid4()
@@ -1041,8 +1041,17 @@ class TestReferenceTaskLimits:
             storage=mgr.storage,
             manifest=cast(Any, MockManifest()),
         )
+        real_load = mgr.storage.load_task
+        loaded = []
+
+        async def load_spy(task_id, *args, **kwargs):
+            loaded.append(task_id)
+            return await real_load(task_id, *args, **kwargs)
+
+        monkeypatch.setattr(mgr.storage, "load_task", load_spy)
         history = await worker._build_complete_message_history(stored)
         assert json.dumps(history, default=str).count(OWNER_TEXT) == 1
+        assert [str(t) for t in loaded].count(str(atid)) == 1
 
     @pytest.mark.asyncio
     async def test_worker_ignores_references_when_task_is_gone(self, backend_manager):
