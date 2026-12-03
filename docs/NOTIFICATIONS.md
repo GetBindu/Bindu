@@ -6,11 +6,15 @@ Bindu supports **real-time webhook notifications** for long-running tasks, follo
 
 ### Environment Variables
 
+The operator's global webhook receives every task's events unless a task registers its own. It is read from these variables, and only when the agent's `push_notifications` capability is on:
+
 ```bash
 # Global webhook configuration
-GLOBAL_WEBHOOK_URL=http://your-server.com/webhooks/task-updates
-GLOBAL_WEBHOOK_TOKEN=your_secret_token_here
+WEBHOOK_URL=http://your-server.com/webhooks/task-updates
+WEBHOOK_TOKEN=your_secret_token_here
 ```
+
+You can also set it in the agent config as `global_webhook_url` and `global_webhook_token`; values in the config win over the environment.
 
 ### Agent Configuration
 
@@ -18,31 +22,39 @@ GLOBAL_WEBHOOK_TOKEN=your_secret_token_here
 config = {
     "name": "my_agent",
     "capabilities": {"push_notifications": True},
-    # Webhook URL and token loaded from environment variables
+    # Webhook URL and token loaded from WEBHOOK_URL / WEBHOOK_TOKEN
 }
 
 bindufy(config, handler)
 ```
 
-### Per-Task Webhook Override
+### Per-Task Webhook
 
-Clients can override the global webhook for specific tasks:
+A client can give a task its own webhook in `message/send`. The task then gets its events there instead of at the global webhook:
 
 ```bash
 curl -X POST http://localhost:3773/ \
   -H "Content-Type: application/json" \
   -d '{
     "jsonrpc": "2.0",
+    "id": "1",
     "method": "message/send",
     "params": {
       "message": {...},
       "configuration": {
-        "webhook_url": "http://custom-endpoint.com/webhook",
-        "webhook_token": "custom_token"
+        "accepted_output_modes": ["text"],
+        "push_notification_config": {
+          "id": "0f4c9d1e-6a8b-4c2d-9e3f-1a2b3c4d5e6f",
+          "url": "http://custom-endpoint.com/webhook",
+          "token": "custom_token"
+        },
+        "long_running": true
       }
     }
   }'
 ```
+
+With `"long_running": true` the config is also stored, so it survives a restart. `tasks/pushNotificationConfig/set`, `get`, `list` and `delete` manage it afterwards. Deleting it removes the stored copy too.
 
 ## Event Types
 
@@ -203,32 +215,41 @@ A rejected config gets JSON-RPC error `-32602` with a generic message: the resol
 
 - **16 lookups at once in total.** A lookup waits up to 2 seconds for a free slot before it is refused.
 - **A 5 second limit per lookup.** The caller gets its error and its slot back at 5 seconds. The OS resolver can't be interrupted, though, so its thread keeps running in the background until the resolver gives up (often 20–30 seconds).
-- **At most 2 resolver threads per hostname, and per authenticated caller.** Threads still stuck from earlier timed-out lookups count, and the check runs before a new lookup starts. So a hostname (or caller) whose lookups hang is refused at once, while other hostnames are unaffected, including siblings like `shop.co.uk` next to `a.evil.co.uk`.
-- **At most 64 resolver threads per process.** That limit is shared. Someone with 32 or more distinct hostnames that never answer can reach it, and from then on every new name lookup is refused at once until a stuck thread returns (often 20–30 seconds). IP-literal URLs keep working, and so does the operator's global webhook, which resolves on its own small resolver.
+- **At most 2 resolver threads per hostname, and per authenticated caller,** counting threads still stuck from earlier lookups. A hostname whose lookups hang is refused at once after that.
+- **At most 64 resolver threads per process.**
+
+The operator's global webhook resolves on its own small resolver, so none of these limits affect it.
 
 A refused lookup at registration gets JSON-RPC error `-32603` with a "retry later" message. Nothing is stored.
 
-**How events are delivered.** Your agent's task execution never waits for a webhook. When a task changes state or produces an artifact, the event is serialized, added to that task's queue, and the worker moves on. A background sender delivers each task's events **in the order they were produced**, one at a time per task. For each event it resolves the hostname, then waits for a slot for the **resolved address and port**, then for a shared slot.
+**How events are delivered.** When a task changes state or produces an artifact, the event is serialized, added to that task's queue, and the worker moves on. A background sender delivers each task's events in order, one at a time per task. For each event it resolves the hostname, then waits for one of the 2 slots for the resolved `IP:port`, then for one of 16 shared slots. The operator's global webhook uses 2 reserved slots instead.
 
-What is isolated:
+**What holds:**
 
-- **Per resolved address.** At most 16 deliveries run at once across all task webhooks, and at most **2 per resolved `IP:port`**. Many hostnames that point at one address share those 2 slots. An event waiting for a busy address holds no shared slot.
-- **Dead addresses are cooled down.** After 3 attempts in a row to one `IP:port` get no HTTP response (a timeout or a connection error), its events are dropped without an attempt for 60 seconds, and the log gets one warning line. Any HTTP response, even an error status, resets the count.
-- **The operator's global webhook is kept apart.** It has 2 reserved delivery slots, its own queue allowance (256 events, 8 MB), and its own resolver. Tenants' queues, slots and lookups don't count against it.
+- **The worker never waits for a webhook.** Task execution isn't slowed by slow or dead receivers.
+- **Order per task.** A task's events arrive in the order they were produced.
+- **The global webhook has its own capacity.** It has 2 reserved delivery slots, its own queue allowance (256 events, 8 MB) and its own resolver. Tenants' queues, slots, lookups and failures don't count against it.
+- **One slow `IP:port` doesn't delay others.** It gets at most 2 delivery slots, however many hostnames point at it, and events waiting for it hold no shared slot.
+- **A failing webhook only cools itself down.** After 3 attempts in a row to one task's registered webhook get no HTTP response (a timeout, a connection error, a TLS failure), that registration's later events are dropped for 60 seconds, with one warning line. Other tasks' webhooks at the same address, and the global webhook, are not affected. Any HTTP response, even an error status, resets the count.
+- **Refused URLs never cause a lookup or a connection.** The checks above run first.
+- **Shutdown is bounded.** It takes at most about 3 seconds and sends queued final events first (see below).
 
-What is not isolated:
+**What is only a delay:** many destinations on different `IP:port` pairs that keep answering slowly can together hold the 16 shared slots. Other tenants' events then wait in their queues. They aren't dropped, but they can be late; delays of 36–90 seconds have been measured under such load.
 
-- **The shared slots.** Every address can use 2 of the 16 shared slots, so 8 or more distinct addresses that never answer can occupy all of them. Each attempt holds a slot for at most 10 seconds, plus retries for final events, until the cool-down starts. Other events wait in their queues meanwhile; they aren't dropped for lack of a slot.
-- **The shared queue.** Admission is capped per destination `hostname:port` at 256 queued events, final events included. Overall, tenant events are capped at 4,096 events and 64 MB of serialized bodies. A caller using 16 or more destination names can fill the overall cap, and after that new tenant events, final ones included, are dropped until the queue drains. The global webhook's allowance is not affected.
+**What is not guaranteed:**
 
-**What is dropped, and when.** Each drop is counted. The log gets one warning line per destination per 5 seconds, with the destination (`host:port`) and the count in the message text.
+- **The shared queue can fill.** Tenant events are capped at 4,096 queued events and 64 MB. A caller using many destination names (16 or more at 256 events each) can fill that, and then other callers' new events are dropped when they are produced. The global webhook is not affected.
+- **Hostname lookups can be blocked for everyone for a while.** 16 or more distinct hostnames whose DNS never answers occupy all 16 lookup slots, so other new hostname lookups wait and are refused for a few seconds. 32 or more can reach the 64-thread cap, and then new hostname lookups are refused until stuck threads return (often 20–30 seconds). IP-literal URLs and the global webhook keep working.
+- **Per-caller fairness.** Quotas per caller need a reliable caller identity, so they are left to the authorization rework. Until then, the limits above are per destination and per process, not per caller.
 
-- An event over its destination's 256-event cap, over the overall 4,096 events, or over the 64 MB budget is dropped when it is produced.
-- An event for an address in its 60 second cool-down is dropped when it reaches the front of its task's queue.
-- When a task's webhook is deleted or replaced, its queued events are dropped. An event already being sent finishes its attempt.
+**What is dropped, and when.** Each drop is counted, and the log gets one warning line per destination per 5 seconds, with the destination (`host:port`) and the count in the message text.
+
+- An event over its destination's 256-event cap, over the overall 4,096 events, or over the 64 MB budget is dropped when it is produced. A final event first evicts a queued intermediate event for the same destination, so a burst of `working` updates can't push out the `completed` event.
+- An event for a webhook in its 60 second cool-down is dropped when it reaches the front of its task's queue.
+- When a task's webhook is deleted or replaced, or its context is cleared, its queued events are dropped, and the log gets one line with the destination and the count. An event already being sent finishes its attempt.
 - At shutdown, delivery stops at once; an intermediate event that is mid-send is abandoned. Then every task's queued final events are sent, all tasks at once and in order within each task, for up to 3 seconds in total, one attempt each. Everything else is dropped, and the log gets one line with the number of final events sent and the number dropped. A final event that was mid-send when shutdown began is sent again, so a receiver can see it twice (with the same `event_id`).
 
-**Retries.** A final event (a terminal status, or a complete artifact) that fails for a temporary reason is retried twice, after 0.5 and 2 seconds. Temporary reasons are no response, a 5xx, a 429, a DNS failure or a full lookup allowance. Intermediate events (`working`, streamed artifact chunks) get one attempt. A `4xx`, a refused address, or a cooled-down address isn't retried.
+**Retries.** A final event (a terminal status, or a complete artifact) that fails for a temporary reason is retried twice, after 0.5 and 2 seconds. Temporary reasons are no response, a 5xx, a 429, a DNS failure or a full lookup allowance. Intermediate events (`working`, streamed artifact chunks) get one attempt. A `4xx`, a refused address, or a webhook in its cool-down isn't retried.
 
 Delivery and lookup threads are daemon threads, so even one stuck in the OS resolver can't keep the process from exiting.
 
@@ -258,6 +279,10 @@ If you expose an agent beyond your own machine, do one of these:
 1. **Turn auth on.** See [AUTHENTICATION.md](./AUTHENTICATION.md). Then only authenticated callers can register webhooks, and only on tasks they own.
 2. **Turn push off if you don't use it.** With `"capabilities": {"push_notifications": False}`, a `message/send` that carries a `push_notification_config` still succeeds. The config is ignored with a warning: it's never resolved and never stored, and the client polls `tasks/get` instead. `tasks/pushNotificationConfig/set` returns error `-32005`.
 3. **Restrict egress at the network layer.** A security group, firewall rule or Kubernetes `NetworkPolicy` that only lets the agent reach your real webhook receivers is the only control that covers every port and every internal host.
+
+### Tracebacks Can Contain Tokens
+
+Bindu's logs never print webhook tokens or payment payloads on purpose. One setting can change that: `LOGGING__SHOW_LOCALS=true` makes uncaught-exception tracebacks on the console print every local variable's value, and that can include webhook tokens, payment signatures and key passwords. It is off by default. Turn it on only for local debugging, never on a server whose console output is collected.
 
 ### Event Processing
 
