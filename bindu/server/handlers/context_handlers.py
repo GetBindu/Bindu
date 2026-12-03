@@ -28,6 +28,7 @@ from bindu.common.protocol.types import (
 
 from bindu.utils.task_telemetry import trace_context_operation
 
+from bindu.server.handlers.task_handlers import anonymous_list_refusal
 from bindu.server.storage import Storage
 
 
@@ -37,6 +38,9 @@ class ContextHandlers:
 
     storage: Storage[Any]
     error_response_creator: Any = None
+    # Whether a caller without an identity may list contexts. The
+    # application decides this once at startup from its bind URL.
+    anonymous_list_allowed: bool = False
 
     @trace_context_operation("list_contexts")
     async def list_contexts(
@@ -47,9 +51,18 @@ class ContextHandlers:
         """List contexts owned by the caller.
 
         When ``caller_did`` is non-None, storage filters by the owner index so
-        only the caller's contexts are returned. Unfiltered when None (auth
-        disabled).
+        only the caller's contexts are returned. A caller with no identity
+        would see every caller's contexts, so the call is refused unless
+        ``anonymous_list_allowed`` is set.
         """
+        if caller_did is None and not self.anonymous_list_allowed:
+            return anonymous_list_refusal(
+                self.error_response_creator,
+                ListContextsResponse,
+                request["id"],
+                "contexts/list",
+            )
+
         # Support both 'length' and 'history_length' for backwards compatibility
         params = request.get("params", {})
         length = params.get("length") or params.get("history_length")

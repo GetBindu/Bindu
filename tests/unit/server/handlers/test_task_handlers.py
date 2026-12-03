@@ -76,7 +76,9 @@ class TestTaskHandlers:
             {"id": "task2", "status": {"state": "completed"}},
         ]
 
-        handler = TaskHandlers(scheduler=Mock(), storage=mock_storage)
+        handler = TaskHandlers(
+            scheduler=Mock(), storage=mock_storage, anonymous_list_allowed=True
+        )
         request = {"jsonrpc": "2.0", "id": "3", "params": {"length": 10}}
 
         response = await handler.list_tasks(request)

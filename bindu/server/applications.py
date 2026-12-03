@@ -158,6 +158,11 @@ class BinduApplication(Starlette):
         self._hydra_auth_active = False
         self._mtls_auth_active = False
         self._auth_posture_logged = False
+        # Decided once at startup from ``self.url`` (see _decide_bind). Until
+        # then anonymous list calls are refused.
+        self._bind_decided = False
+        self._loopback_bind = False
+        self._anonymous_list_allowed = False
 
         # Create default lifespan if none provided
         if lifespan is None:
@@ -468,7 +473,10 @@ class BinduApplication(Starlette):
                 if manifest:
                     logger.info("🔧 Starting TaskManager...")
                     task_manager = TaskManager(
-                        scheduler=scheduler, storage=storage, manifest=manifest
+                        scheduler=scheduler,
+                        storage=storage,
+                        manifest=manifest,
+                        anonymous_list_allowed=app._anonymous_list_allowed,
                     )
                     async with task_manager:
                         app.task_manager = task_manager
@@ -836,6 +844,8 @@ class BinduApplication(Starlette):
 
         @asynccontextmanager
         async def lifespan_with_auth_posture(app: Any) -> AsyncIterator[Any]:
+            # Logging decides the bind first, so the TaskManager the inner
+            # lifespan builds sees the final anonymous-list decision.
             self._log_auth_posture()
             async with inner(app) as state:
                 yield state
@@ -852,15 +862,39 @@ class BinduApplication(Starlette):
         """
         return self._hydra_auth_active and app_settings.auth.enabled
 
+    def _decide_bind(self) -> None:
+        """Decide once whether this agent is bound to loopback.
+
+        Runs at startup, after bindufy may have swapped ``self.url`` for a
+        tunnel URL. The answer comes from the configured URL only, never from
+        a request's ``Host`` or forwarded headers, which the caller controls.
+        An unknown or malformed host counts as not loopback.
+        """
+        if self._bind_decided:
+            return
+        self._bind_decided = True
+
+        url = getattr(self, "url", None) or ""
+        try:
+            host = urlparse(url).hostname
+        except ValueError:
+            host = None
+        self._loopback_bind = _is_loopback_host(host)
+        self._anonymous_list_allowed = (
+            self._loopback_bind or app_settings.auth.allow_anonymous_list
+        )
+
     def _log_auth_posture(self) -> None:
         """Log once at startup when callers get no per-caller identity.
 
-        Without Hydra every caller is anonymous: they share one task/context
-        namespace, and ``tasks/list`` / ``contexts/list`` return every row.
-        That is a supported posture (local development, public pay-per-call
-        x402 agents), so the server still starts. The line is informational
-        on a loopback bind and a warning on anything else.
+        Without Hydra every caller is anonymous and they share one
+        task/context namespace. That is a supported posture (local
+        development, public pay-per-call x402 agents), so the server still
+        starts. The line is informational on a loopback bind and a warning on
+        anything else, where anonymous list calls are refused unless
+        ``AUTH__ALLOW_ANONYMOUS_LIST`` is set.
         """
+        self._decide_bind()
         if self._auth_posture_logged:
             return
         self._auth_posture_logged = True
@@ -869,10 +903,6 @@ class BinduApplication(Starlette):
             return
 
         url = getattr(self, "url", None) or ""
-        try:
-            host = urlparse(url).hostname
-        except ValueError:
-            host = None
 
         mtls_note = (
             " mTLS is on: it authenticates the transport but does not separate "
@@ -889,25 +919,39 @@ class BinduApplication(Starlette):
         else:
             fix = "Set AUTH__ENABLED=true"
 
-        if _is_loopback_host(host):
+        if self._loopback_bind:
             logger.info(
                 f"No per-caller identity (Hydra auth is off) on loopback {url}. "
                 "Every caller is anonymous and shares one task/context "
-                f"namespace.{mtls_note} Loopback is not a security boundary: a "
-                "web page open in your browser can send requests to this port, "
-                "and a tunnel or reverse proxy you run yourself (ngrok, "
-                f"cloudflared, ssh -R) is not detected. {fix} before anyone "
-                "else can reach this agent. See docs/AUTHENTICATION.md."
+                f"namespace.{mtls_note} tasks/list and contexts/list work here "
+                "because the bind is loopback; on any other bind they are "
+                "refused to anonymous callers unless "
+                "AUTH__ALLOW_ANONYMOUS_LIST=true. Loopback is not a security "
+                "boundary: a web page open in your browser can send requests "
+                "to this port, and a tunnel or reverse proxy you run yourself "
+                f"(ngrok, cloudflared, ssh -R) is not detected. {fix} before "
+                "anyone else can reach this agent. See docs/AUTHENTICATION.md."
             )
             return
 
+        if app_settings.auth.allow_anonymous_list:
+            lists = (
+                "AUTH__ALLOW_ANONYMOUS_LIST=true is set, so tasks/list and "
+                "contexts/list return every caller's rows."
+            )
+        else:
+            lists = (
+                "Anonymous tasks/list and contexts/list calls are refused "
+                "(AUTH__ALLOW_ANONYMOUS_LIST=true would return every caller's "
+                "rows)."
+            )
         logger.warning(
             "SECURITY: no per-caller identity (Hydra auth is off) and this "
             f"agent is reachable beyond loopback at {url or '<unknown host>'}."
-            f"{mtls_note} Anyone who can reach it can run the agent and read, "
-            "cancel or clear tasks and contexts created by other callers: "
-            "tasks/list and contexts/list return every caller's rows. x402 "
-            f"payment gates running the agent, not reading tasks. {fix} so "
+            f"{mtls_note} Anyone who can reach it can run the agent, and "
+            "anyone who knows a task or context id can read, cancel or clear "
+            f"it, whoever created it. {lists} x402 payment gates running the "
+            f"agent, not reading tasks. {fix} so "
             "each caller gets an owner identity and the task and context point "
             "and list operations are scoped to it. See docs/AUTHENTICATION.md."
         )

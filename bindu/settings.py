@@ -594,6 +594,11 @@ class AuthSettings(BaseSettings):
     # Enable/disable authentication
     enabled: bool = False
 
+    # Let anonymous callers use tasks/list and contexts/list on an agent
+    # bound beyond loopback. Without an identity those calls return every
+    # caller's rows, so they are refused there unless this is true.
+    allow_anonymous_list: bool = False
+
     # Authentication provider
     provider: str = "hydra"
 

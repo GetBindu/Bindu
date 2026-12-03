@@ -3,7 +3,8 @@
 Only Hydra gives a caller an owner for tasks and contexts. Without it every
 caller is anonymous and shares one task/context namespace. The server must
 still start (public pay-per-call x402 agents run this way on purpose), but it
-has to say so: informational on loopback, a warning on any other bind. mTLS
+has to say so: informational on loopback, a warning on any other bind, where
+anonymous list calls are refused unless the operator opts in. mTLS
 authenticates the transport but does not change this.
 
 Bindu logs through loguru, which pytest's ``caplog`` does not see, so the
@@ -42,6 +43,7 @@ def loguru_records():
 @pytest.fixture
 def auth_off(monkeypatch):
     monkeypatch.setattr(app_settings.auth, "enabled", False)
+    monkeypatch.setattr(app_settings.auth, "allow_anonymous_list", False)
     monkeypatch.setattr(app_settings.mtls, "enabled", False)
 
 
@@ -97,6 +99,8 @@ class TestAuthPostureLine:
         assert "web page" in message
         assert "ngrok" in message and "ssh -R" in message
         assert "fine" not in message.lower()
+        assert "tasks/list and contexts/list work here" in message
+        assert "refused to anonymous callers" in message
 
     @pytest.mark.parametrize(
         "url", ["http://0.0.0.0:3861", "https://agent.example.com", "http://[::]:3861"]
@@ -113,11 +117,26 @@ class TestAuthPostureLine:
         message = record["message"]
         assert "SECURITY" in message
         assert "no per-caller identity" in message
-        assert "tasks/list" in message and "contexts/list" in message
+        assert "tasks/list and contexts/list calls are refused" in message
+        assert "AUTH__ALLOW_ANONYMOUS_LIST=true would return" in message
+        assert "knows a task or context id" in message
         assert "AUTH__ENABLED=true" in message
         assert "owner identity" in message
         assert "own namespace" not in message
         assert "mTLS" not in message
+
+    def test_public_bind_with_opt_in_says_lists_are_shared(
+        self, auth_off, monkeypatch, loguru_records
+    ):
+        monkeypatch.setattr(app_settings.auth, "allow_anonymous_list", True)
+        app = BinduApplication(manifest=_manifest(), url="http://0.0.0.0:3861")
+
+        app._log_auth_posture()
+
+        message = _posture_records(loguru_records)[0]["message"]
+        assert "AUTH__ALLOW_ANONYMOUS_LIST=true is set" in message
+        assert "return every caller's rows" in message
+        assert "are refused" not in message
 
     def test_malformed_url_logs_loud_warning(self, auth_off, loguru_records):
         """urlparse raises on 'http://[::1'; that must not break startup."""
