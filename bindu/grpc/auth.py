@@ -25,9 +25,13 @@ from typing import Any, Callable
 
 import grpc
 
+from bindu.grpc.registry import LogThrottle
 from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.grpc.auth")
+
+# Unauthenticated calls can arrive in a loop: one line per method per 10 s.
+_THROTTLED = LogThrottle(logger)
 
 AUTHORIZATION_METADATA_KEY = "authorization"
 BEARER_PREFIX = "Bearer "
@@ -184,6 +188,9 @@ class BearerTokenInterceptor(grpc.ServerInterceptor):
         metadata = getattr(handler_call_details, "invocation_metadata", ())
         if self._authorized(metadata):
             return handler
-        method = getattr(handler_call_details, "method", "?")
-        logger.warning(f"Rejected unauthenticated gRPC call to {method}")
+        method = str(getattr(handler_call_details, "method", "?"))
+        _THROTTLED.warning(
+            f"unauthenticated:{method}",
+            f"Rejected unauthenticated gRPC call to {method}",
+        )
         return _denying_handler(handler)

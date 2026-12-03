@@ -35,8 +35,12 @@ from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
 from bindu.grpc.registry import AgentRegistry
 from bindu.grpc.server import start_grpc_server
 from bindu.grpc.service import (
+    CALLBACK_METADATA_KEY,
     CORE_LEVEL_KEY_ENV,
+    InvalidCallbackAddressError,
+    describe_registration_failure,
     normalize_callback_address,
+    parse_callback_address,
     MAX_CONFIG_DEPTH,
     BinduServiceImpl,
     InvalidSdkConfigError,
@@ -97,6 +101,17 @@ def _register(
     ) as core:
         response = service.RegisterAgent(_register_request(**kwargs), context)
     return response, context, core
+
+
+@pytest.fixture(autouse=True)
+def _reset_log_throttles() -> Iterator[None]:
+    """Each test sees its own first log line (throttles are module-wide)."""
+    import bindu.grpc.auth as auth_module
+    import bindu.grpc.service as service_module
+
+    service_module._THROTTLED.reset()
+    auth_module._THROTTLED.reset()
+    yield
 
 
 @pytest.fixture
@@ -1142,6 +1157,128 @@ class TestAgentLifecycleRealCore:
             assert len(registry) == 1
             assert _a2a_reply(http_port) == ["from-B"]
             assert not real_servers[0].thread.is_alive(), "old server still running"
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def _ctx(self, callback_port: int | None) -> MagicMock:
+        context = MagicMock()
+        context.invocation_metadata.return_value = (
+            [(CALLBACK_METADATA_KEY, f"127.0.0.1:{callback_port}")]
+            if callback_port is not None
+            else []
+        )
+        return context
+
+    def test_replaced_sdk_cannot_take_down_its_replacement(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """Old process exits after being replaced: the new agent keeps serving.
+
+        Agent registered from A, registered again from B (replacing A). A
+        then shuts down: its UnregisterAgent (with its callback as metadata)
+        is refused, its heartbeat is not counted, and the agent still
+        answers through B. B's own heartbeat is acknowledged.
+        """
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            first = self._register(service, port_a, http_port)
+            assert first.success, first.error
+            assert self._register(service, port_b, http_port).success
+            assert _a2a_reply(http_port) == ["from-B"]
+
+            un = service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                self._ctx(port_a),
+            )
+            assert un.success is False
+            assert "replaced" in un.error
+            assert registry.get(first.agent_id) is not None
+            assert _listening(http_port)
+
+            hb_ctx = self._ctx(port_a)
+            hb = service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id), hb_ctx
+            )
+            assert hb.acknowledged is False
+            hb_ctx.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+
+            hb_b = service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id),
+                self._ctx(port_b),
+            )
+            assert hb_b.acknowledged is True
+            assert _a2a_reply(http_port) == ["from-B"]
+
+            # B's own unregister (its callback) still works.
+            un_b = service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                self._ctx(port_b),
+            )
+            assert un_b.success is True
+            assert not _listening(http_port)
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_requests_without_callback_metadata_behave_as_before(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """Older SDKs send no metadata: heartbeat counted, unregister works."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        try:
+            first = self._register(service, port_a, http_port)
+            assert service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id),
+                self._ctx(None),
+            ).acknowledged
+            assert service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                self._ctx(None),
+            ).success
+            assert not _listening(http_port)
+        finally:
+            handler_a.stop(grace=None)
+
+    def test_invalid_new_config_keeps_the_running_agent(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """A re-registration with a bad field fails and the old agent keeps serving."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            first = self._register(service, port_a, http_port)
+            assert first.success
+            config = {
+                "author": "dev@example.com",
+                "name": "lifecycle-agent",
+                "deployment": {"url": f"http://127.0.0.1:{http_port}", "expose": True},
+                "telemetry": False,
+                "debug_level": 9,
+            }
+            bad = service.RegisterAgent(
+                agent_handler_pb2.RegisterAgentRequest(
+                    config_json=json.dumps(config),
+                    grpc_callback_address=f"127.0.0.1:{port_b}",
+                ),
+                MagicMock(),
+            )
+            assert bad.success is False
+            assert "debug_level" in bad.error
+            entry = registry.get(first.agent_id)
+            assert entry is not None
+            assert entry.grpc_callback_address == f"127.0.0.1:{port_a}"
+            assert _a2a_reply(http_port) == ["from-A"]
         finally:
             handler_a.stop(grace=None)
             handler_b.stop(grace=None)
@@ -2193,8 +2330,8 @@ class TestLoopbackCallback:
             ("DNS:///localhost.:9", "127.0.0.1:9"),
             ("dns://8.8.8.8/localhost:10", "127.0.0.1:10"),
             ("agent.localhost:11", "127.0.0.1:11"),
-            ("localhost", "127.0.0.1"),
-            ("dns:localhost", "127.0.0.1"),
+            ("localhost", "localhost"),  # no port: not a valid callback
+            ("dns:localhost", "dns:localhost"),
             ("127.0.0.1:50052", "127.0.0.1:50052"),
             ("[::1]:50052", "[::1]:50052"),
             ("10.0.0.5:50052", "10.0.0.5:50052"),
@@ -2229,6 +2366,7 @@ class TestLoopbackCallback:
             "dns:///localhost:{port}",
             "dns:localhost:{port}",
             "dns:///localhost.:{port}",
+            " localhost:{port} ",
         ],
     )
     def test_ipv6_listener_on_callback_port_gets_nothing(self, spelling: str) -> None:
@@ -2254,6 +2392,207 @@ class TestLoopbackCallback:
         finally:
             trap.close()
         assert connections == 0
+
+
+class TestCallbackForm:
+    """A callback must be a plain host:port; odd spellings are refused."""
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "dns:///local%68ost:{port}",
+            "local%68ost:{port}",
+            "local host:{port}",
+            "localhost:{port}\x00",
+            "local\nhost:{port}",
+            "unix:/tmp/sock",
+            "ipv4:127.0.0.1:{port}",
+            "localhost",
+            "localhost:0",
+            "localhost:70000",
+            "http://localhost:{port}",
+            "",
+        ],
+    )
+    def test_malformed_callback_is_invalid_argument(
+        self, workdir: Path, address: str
+    ) -> None:
+        """RegisterAgent refuses it with INVALID_ARGUMENT before anything else."""
+        callback = address.format(port=50052)
+        with pytest.raises(InvalidCallbackAddressError):
+            parse_callback_address(callback)
+        resp, ctx, core = _register(
+            BinduServiceImpl(AgentRegistry()), name="agent", callback=callback
+        )
+        assert resp.success is False
+        ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+        core.assert_not_called()
+
+    def test_trailing_space_is_trimmed_then_localhost_rule_applies(self) -> None:
+        """Surrounding white space is trimmed; inner white space is refused."""
+        assert parse_callback_address(" localhost:50052 ") == "127.0.0.1:50052"
+        assert parse_callback_address("localhost:50052\t\n") == "127.0.0.1:50052"
+        assert parse_callback_address("[::1]:7") == "[::1]:7"
+
+    @pytest.mark.parametrize(
+        "spelling,accepted",
+        [("dns:///local%68ost:{port}", False), ("localhost:{port} \t", True)],
+    )
+    def test_reported_spellings_never_reach_ipv6(
+        self, workdir: Path, spelling: str, accepted: bool
+    ) -> None:
+        """Percent-encoding is refused; trailing white space is trimmed and the
+        address is dialed as 127.0.0.1. Either way nothing reaches [::1]."""
+        trap = _ipv6_loopback_listener()
+        if trap is None:
+            pytest.skip("no IPv6 loopback")
+        port = trap.getsockname()[1]
+        try:
+            with patch("bindu.grpc.service.GrpcAgentClient") as client:
+                resp, ctx, _ = _register(
+                    BinduServiceImpl(AgentRegistry()),
+                    name="agent",
+                    callback=spelling.format(port=port),
+                )
+            if accepted:
+                assert resp.success is True
+                assert (
+                    client.call_args.kwargs["callback_address"] == f"127.0.0.1:{port}"
+                )
+                channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+                with pytest.raises(grpc.FutureTimeoutError):
+                    grpc.channel_ready_future(channel).result(timeout=1)
+                channel.close()
+            else:
+                client.assert_not_called()
+                assert resp.success is False
+                ctx.set_code.assert_called_once_with(grpc.StatusCode.INVALID_ARGUMENT)
+            time.sleep(0.3)
+            connections = 0
+            while True:
+                try:
+                    conn, _ = trap.accept()
+                except OSError:
+                    break
+                connections += 1
+                conn.close()
+        finally:
+            trap.close()
+        assert connections == 0
+
+
+class TestLogThrottle:
+    """A flood of refusals writes one line per kind per interval."""
+
+    def test_refusal_flood_is_throttled(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """200 refused registrations -> one line, then a counted summary."""
+        import bindu.grpc.service as service_module
+
+        service = BinduServiceImpl(AgentRegistry())
+        for _ in range(200):
+            _register(service, name="../bad")
+        refused = [line for line in log_lines if "RegisterAgent refused" in line]
+        assert len(refused) == 1
+
+        # Next window: the summary carries the count of what was suppressed.
+        service_module._THROTTLED._windows["refused:INVALID_ARGUMENT"][0] -= 60
+        _register(service, name="../bad")
+        refused = [line for line in log_lines if "RegisterAgent refused" in line]
+        assert len(refused) == 2
+        assert "+199 more like this" in refused[1]
+
+    def test_unauthenticated_flood_is_throttled(
+        self, token_server: Any, log_lines: list[str]
+    ) -> None:
+        """50 unauthenticated calls -> one log line."""
+        _server, port, _registry = token_server
+        channel, stub = _stub(port)
+        for _ in range(50):
+            with pytest.raises(grpc.RpcError):
+                stub.Heartbeat(agent_handler_pb2.HeartbeatRequest(agent_id="x"))
+        channel.close()
+        rejected = [line for line in log_lines if "Rejected unauthenticated" in line]
+        assert len(rejected) == 1
+
+
+class TestX402FailureWording:
+    """Facilitator wording only for connection/HTTP failures."""
+
+    def _raise_from_x402(self, exc: BaseException) -> BaseException:
+        """Raise ``exc`` from a frame whose file lives under an x402 folder."""
+        code = compile("raise exc", f"{os.sep}pkg{os.sep}x402{os.sep}mod.py", "exec")
+        try:
+            exec(code, {"exc": exc})
+        except BaseException as raised:  # noqa: BLE001
+            return raised
+        raise AssertionError("not raised")
+
+    def test_connection_error_names_the_facilitator(self) -> None:
+        """httpx connection errors -> facilitator message."""
+        import httpx
+
+        exc = self._raise_from_x402(httpx.ConnectError("[Errno 61] Connection refused"))
+        text = describe_registration_failure(exc)
+        assert "facilitator" in text and "X402__FACILITATOR_URL" in text
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "could not convert string to float: 'abc'",
+            "Unsupported network format: nope-net (expected eip155:CHAIN_ID)",
+            "pay_to_address is required for at least one execution_cost entry",
+        ],
+    )
+    def test_config_mistakes_are_reported_as_config(self, message: str) -> None:
+        """ValueErrors inside x402 code -> 'execution_cost is invalid'."""
+        text = describe_registration_failure(self._raise_from_x402(ValueError(message)))
+        assert text == f"execution_cost is invalid: {message}"
+        assert "facilitator" not in text
+
+    @pytest.mark.parametrize(
+        "cost,needle",
+        [
+            ({"amount": "abc", "pay_to_address": "0x" + "1" * 40}, "abc"),
+            (
+                {
+                    "amount": "0.01",
+                    "network": "nope-net",
+                    "pay_to_address": "0x" + "1" * 40,
+                },
+                "nope-net",
+            ),
+            ({"amount": "0.01"}, "pay_to_address"),
+        ],
+        ids=["amount", "network", "pay_to"],
+    )
+    def test_real_core_config_mistakes(
+        self,
+        workdir: Path,
+        real_core_settings: None,
+        real_servers: list[Any],
+        cost: dict[str, Any],
+        needle: str,
+    ) -> None:
+        """Real _bindufy_core: each execution_cost mistake is named as such."""
+        config = {
+            "author": "dev@example.com",
+            "name": "paid-agent",
+            "deployment": {"url": f"http://127.0.0.1:{_free_port()}", "expose": True},
+            "telemetry": False,
+            "execution_cost": cost,
+        }
+        response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=json.dumps(config), grpc_callback_address="127.0.0.1:1"
+            ),
+            MagicMock(),
+        )
+        assert response.success is False
+        assert "execution_cost is invalid" in response.error
+        assert needle in response.error
+        assert "facilitator" not in response.error
 
 
 class TestRegistrationErrorLogging:

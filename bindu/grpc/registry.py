@@ -11,6 +11,7 @@ for handling concurrent RegisterAgent/Heartbeat/UnregisterAgent calls.
 from __future__ import annotations
 
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,43 @@ def safe_repr(value: object, limit: int = MAX_LOGGED_VALUE_LENGTH) -> str:
     """
     text = repr(value)
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+class LogThrottle:
+    """Write at most one warning per key per interval; count the rest.
+
+    A caller can trigger refusals in a loop; without this, every refused
+    call writes its own log line. Keys are coarse (a status code, an RPC
+    method), so the table stays small.
+    """
+
+    def __init__(self, log: Any, interval: float = 10.0) -> None:
+        """Throttle warnings written to ``log``, one per key per ``interval``."""
+        self._log = log
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._windows: dict[str, list[float]] = {}
+
+    def warning(self, key: str, message: str) -> None:
+        """Log ``message`` unless ``key`` was logged within the interval."""
+        now = time.monotonic()
+        with self._lock:
+            window = self._windows.get(key)
+            if window is not None and now - window[0] < self._interval:
+                window[1] += 1
+                return
+            suppressed = int(window[1]) if window is not None else 0
+            self._windows[key] = [now, 0]
+        if suppressed:
+            message += (
+                f" (+{suppressed} more like this in the last {self._interval:g}s)"
+            )
+        self._log.warning(message)
+
+    def reset(self) -> None:
+        """Forget all windows (for tests)."""
+        with self._lock:
+            self._windows.clear()
 
 
 class RegistrationConflictError(Exception):

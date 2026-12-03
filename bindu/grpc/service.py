@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -33,6 +34,7 @@ from bindu.grpc.client import GrpcAgentClient
 from bindu.grpc.generated import agent_handler_pb2, agent_handler_pb2_grpc
 from bindu.grpc.registry import (
     AgentRegistry,
+    LogThrottle,
     RegistrationConflictError,
     name_key,
     safe_repr,
@@ -41,6 +43,10 @@ from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.grpc.service")
+
+#: Refusals and unknown-agent heartbeats can be triggered in a loop; log at
+#: most one line per kind every 10 s, with a count of the rest.
+_THROTTLED = LogThrottle(logger)
 
 #: Longest agent name accepted over gRPC (characters).
 MAX_AGENT_NAME_LENGTH = 128
@@ -387,21 +393,38 @@ def _failed_in_x402_setup(exc: BaseException) -> bool:
     )
 
 
+def _is_connection_failure(exc: BaseException) -> bool:
+    """Return True if ``exc`` (or what caused it) is a network/HTTP failure."""
+    import httpx
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (httpx.HTTPError, ConnectionError, TimeoutError)):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def describe_registration_failure(exc: BaseException) -> str:
     """Short, actionable text for a registration that raised ``exc``.
 
-    A failure inside x402 payment setup (for example an unreachable
-    facilitator for a paid agent) is named as such, with the facilitator URL
-    the core is configured with; anything else is the exception text.
+    Inside x402 payment setup, a connection or HTTP failure is reported as
+    a facilitator problem (with the facilitator URL the core uses); any
+    other error there is a mistake in ``execution_cost`` and is reported as
+    such. Anything else is the exception text.
     """
     detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
     if _failed_in_x402_setup(exc):
-        return (
-            "x402 payment setup failed while contacting the payment facilitator "
-            f"at {app_settings.x402.facilitator_url} ({detail}). Check "
-            "X402__FACILITATOR_URL on the core and that the core can reach it, "
-            "or register without execution_cost."
-        )
+        if _is_connection_failure(exc):
+            return (
+                "x402 payment setup failed while contacting the payment "
+                f"facilitator at {app_settings.x402.facilitator_url} ({detail}). "
+                "Check X402__FACILITATOR_URL on the core and that the core can "
+                "reach it, or register without execution_cost."
+            )
+        return f"execution_cost is invalid: {exc}"
     return str(exc)
 
 
@@ -411,34 +434,81 @@ def _is_localhost_name(host: str) -> bool:
     return name == "localhost" or name.endswith(".localhost")
 
 
-def normalize_callback_address(address: str) -> str:
-    """Dial a callback that names ``localhost`` as ``127.0.0.1``, same port.
+#: Metadata key under which new SDKs send the callback address they
+#: registered with, on Heartbeat and UnregisterAgent.
+CALLBACK_METADATA_KEY = "bindu-callback-address"
 
-    SDK handler servers listen on IPv4 (0.0.0.0). The name ``localhost`` can
-    resolve to ``::1`` first, which may belong to a different process, so the
-    core dials the IPv4 loopback address instead. Accepted spellings: a
-    ``dns:`` / ``dns:///`` / ``dns://<authority>/`` scheme, a trailing dot,
-    any case, ``*.localhost``, with or without a port. Anything else
-    (other hosts, IPv6 literals, ``ipv4:``/``unix:`` targets) is returned
-    unchanged.
+_CALLBACK_RE = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):([0-9]{1,5})$")
+
+
+class InvalidCallbackAddressError(ValueError):
+    """The callback address is not a plain ``host:port``."""
+
+
+def parse_callback_address(address: str) -> str:
+    """Validate an SDK callback address and return the address to dial.
+
+    Accepted: ``host:port`` (an IPv6 host in brackets) after trimming
+    surrounding white space, optionally behind a ``dns:``, ``dns:///`` or
+    ``dns://<authority>/`` scheme, which is removed. Refused: anything with
+    ``%``, inner white space or control characters, other schemes, or no
+    numeric port in 1-65535. A host that names localhost (any case,
+    trailing dot, ``*.localhost``) becomes ``127.0.0.1``: SDK handler servers
+    listen on IPv4, while ``localhost`` can resolve to ``::1`` first, which
+    may belong to a different process.
+
+    Raises:
+        InvalidCallbackAddressError: The address does not have that form.
     """
-    rest = address
+    rest = address.strip() if isinstance(address, str) else ""
+    if not rest or "%" in rest or any(ch.isspace() for ch in rest):
+        raise InvalidCallbackAddressError(
+            "Callback address must be host:port (no '%' or white space)"
+        )
+    if _has_control_chars(rest):
+        raise InvalidCallbackAddressError(
+            "Callback address must not contain control characters"
+        )
     if rest.lower().startswith("dns:"):
         rest = rest[len("dns:") :]
-        if rest.startswith("//"):  # dns://[authority]/host[:port]
+        if rest.startswith("//"):  # dns://[authority]/host:port
             rest = rest[2:]
             rest = rest.split("/", 1)[1] if "/" in rest else ""
-    if rest.startswith("["):
+    match = _CALLBACK_RE.match(rest)
+    if match is None or not 0 < int(match.group(2)) < 65536:
+        raise InvalidCallbackAddressError(
+            f"Callback address must be host:port, got {safe_repr(address, 80)}"
+        )
+    host, port = match.group(1), match.group(2)
+    if _is_localhost_name(host):
+        host = LOOPBACK_HOST
+    return f"{host}:{port}"
+
+
+def normalize_callback_address(address: str) -> str:
+    """Like parse_callback_address, but return ``address`` unchanged if invalid.
+
+    Used to compare a callback sent as metadata with the registered one.
+    """
+    try:
+        return parse_callback_address(address)
+    except InvalidCallbackAddressError:
         return address
-    if ":" in rest:
-        host, _, port = rest.rpartition(":")
-        if not port.isdigit():
-            return address
-    else:
-        host, port = rest, ""
-    if not _is_localhost_name(host):
-        return address
-    return f"{LOOPBACK_HOST}:{port}" if port else LOOPBACK_HOST
+
+
+def _metadata_callback(context: grpc.ServicerContext) -> str | None:
+    """Return the callback address an SDK sent as metadata, if any."""
+    try:
+        metadata = context.invocation_metadata() or ()
+    except Exception:  # pragma: no cover - defensive
+        return None
+    for item in metadata:
+        key, value = getattr(item, "key", None), getattr(item, "value", None)
+        if key is None and isinstance(item, tuple) and len(item) == 2:
+            key, value = item
+        if isinstance(key, str) and key.lower() == CALLBACK_METADATA_KEY:
+            return normalize_callback_address(str(value))
+    return None
 
 
 def _validate_author(author: Any) -> None:
@@ -636,13 +706,17 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         except InvalidSdkConfigError as e:
             return self._reject(context, grpc.StatusCode.INVALID_ARGUMENT, str(e))
         if dropped:
-            logger.warning(
-                "RegisterAgent ignored unknown config keys: " + _key_list(dropped)
+            _THROTTLED.warning(
+                "unknown-config-keys",
+                "RegisterAgent ignored unknown config keys: " + _key_list(dropped),
             )
 
+        try:
+            callback = parse_callback_address(request.grpc_callback_address)
+        except InvalidCallbackAddressError as e:
+            return self._reject(context, grpc.StatusCode.INVALID_ARGUMENT, str(e))
         agent_name = config.get("name")
         author = config.get("author")
-        callback = normalize_callback_address(request.grpc_callback_address)
         logger.info(
             f"RegisterAgent received for {safe_repr(agent_name)} with callback at "
             f"{safe_repr(callback)}"
@@ -672,18 +746,28 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except RegistrationConflictError as e:
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
 
-            # 3b. Same agent again (same author, or a stale entry): retire the
-            #     previous registration first, so its HTTP server frees the
-            #     port before the new one starts. If the new start then fails,
-            #     the agent stays unregistered rather than half-registered.
-            for old in self.registry.matching(agent_id, agent_name):
-                logger.info(
-                    f"Replacing agent {safe_repr(old.agent_id)} (callback "
-                    f"{safe_repr(old.grpc_callback_address)} -> {safe_repr(callback)}): "
-                    "stopping its previous registration"
-                )
-                self.registry.unregister(old.agent_id)
-                self._retire(old)
+            # 3b. Same agent again (same author, or a stale entry): the
+            #     previous registration is retired only once the new config
+            #     has passed every check (validation, keys, manifest, app)
+            #     and right before the new HTTP server starts, so its port is
+            #     free. A bad new config never stops the running agent; a
+            #     new server that then fails to start leaves the agent
+            #     unregistered rather than half-registered.
+            retired = False
+
+            def retire_previous() -> None:
+                nonlocal retired
+                if retired:
+                    return
+                retired = True
+                for old in self.registry.matching(agent_id, agent_name):
+                    logger.info(
+                        f"Replacing agent {safe_repr(old.agent_id)} (callback "
+                        f"{safe_repr(old.grpc_callback_address)} -> "
+                        f"{safe_repr(callback)}): stopping its previous registration"
+                    )
+                    self.registry.unregister(old.agent_id)
+                    self._retire(old)
 
             created_key_dir = not key_dir.exists()
             servers: list[Any] = []
@@ -718,7 +802,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     # it is never set as attributes on the manifest.
                     extra_metadata_as_attributes=False,
                     on_server_started=servers.append,
+                    before_server_start=retire_previous,
                 )
+                retire_previous()  # no-op if _bindufy_core already did it
 
                 # 8. Register in our registry
                 self.registry.register(
@@ -801,8 +887,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         message: str,
     ) -> agent_handler_pb2.RegisterAgentResponse:
         """Fail RegisterAgent with a gRPC status (callers see an RpcError)."""
-        logger.warning(
-            f"RegisterAgent refused ({code.name}): {safe_repr(message, 400)}"
+        _THROTTLED.warning(
+            f"refused:{code.name}",
+            f"RegisterAgent refused ({code.name}): {safe_repr(message, 400)}",
         )
         context.set_code(code)
         context.set_details(message)
@@ -815,6 +902,12 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
     ) -> agent_handler_pb2.HeartbeatResponse:
         """Process a heartbeat from a registered SDK agent.
 
+        If the SDK sends the callback address it registered with (metadata
+        ``bindu-callback-address``) and the agent is now registered from a
+        different callback, the heartbeat is not counted and the call fails
+        with FAILED_PRECONDITION. Without that metadata (older SDKs) nothing
+        changes.
+
         Args:
             request: HeartbeatRequest with agent_id and timestamp.
             context: gRPC servicer context.
@@ -822,10 +915,32 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         Returns:
             HeartbeatResponse with acknowledgment.
         """
+        claimed = _metadata_callback(context)
+        entry = self.registry.get(request.agent_id)
+        if (
+            entry is not None
+            and claimed is not None
+            and claimed != entry.grpc_callback_address
+        ):
+            # A process this agent was replaced by a newer registration of.
+            # Do not count it, and tell it so it can stop (new SDKs exit).
+            message = (
+                f"Agent {request.agent_id} is now registered from another "
+                "callback: this process was replaced by a newer registration"
+            )
+            _THROTTLED.warning(
+                "heartbeat-replaced", f"Heartbeat refused: {safe_repr(message, 300)}"
+            )
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details(message)
+            return agent_handler_pb2.HeartbeatResponse(
+                acknowledged=False, server_timestamp=int(time.time() * 1000)
+            )
         updated = self.registry.update_heartbeat(request.agent_id)
         if not updated:
-            logger.warning(
-                f"Heartbeat from unknown agent: {safe_repr(request.agent_id)}"
+            _THROTTLED.warning(
+                "heartbeat-unknown",
+                f"Heartbeat from unknown agent: {safe_repr(request.agent_id)}",
             )
         return agent_handler_pb2.HeartbeatResponse(
             acknowledged=updated,
@@ -842,7 +957,11 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         There is no per-agent ownership check: like every RPC on this port,
         unregistering is an administrator action (see the class docstring).
         The agent's HTTP server is stopped too, so the same agent can be
-        registered again on its port. SDKs call this on shutdown.
+        registered again on its port. SDKs call this on shutdown. If the SDK
+        sends the callback address it registered with (metadata
+        ``bindu-callback-address``) and the agent is now registered from a
+        different callback, nothing is unregistered: success=false with the
+        reason. Requests without that metadata behave as before.
 
         Args:
             request: UnregisterAgentRequest with agent_id.
@@ -851,9 +970,27 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         Returns:
             UnregisterAgentResponse with success status.
         """
+        entry = self.registry.get(request.agent_id)
+        claimed = _metadata_callback(context)
+        if (
+            entry is not None
+            and claimed is not None
+            and claimed != entry.grpc_callback_address
+        ):
+            # An SDK that was replaced by a newer registration of the same
+            # agent is shutting down: it must not take the new one down.
+            message = (
+                f"Not unregistered: agent {request.agent_id} is registered from "
+                "another callback (this process was replaced by a newer "
+                "registration)"
+            )
+            logger.info(safe_repr(message, 300))
+            return agent_handler_pb2.UnregisterAgentResponse(
+                success=False, error=message
+            )
+
         # Remove the entry, then close its gRPC client and stop its HTTP
         # server (bounded), so the agent's port is free for a new start.
-        entry = self.registry.get(request.agent_id)
         removed = self.registry.unregister(request.agent_id)
         if entry is not None:
             self._retire(entry)

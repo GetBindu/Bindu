@@ -498,6 +498,7 @@ def _bindufy_core(
     run_server_in_background: bool = False,
     extra_metadata_as_attributes: bool = True,
     on_server_started: Callable[[BackgroundServer], None] | None = None,
+    before_server_start: Callable[[], None] | None = None,
 ) -> AgentManifest:
     """Core bindufy logic shared by both Python and gRPC registration paths.
 
@@ -530,6 +531,11 @@ def _bindufy_core(
         on_server_started: With run_server_in_background, called with the
             BackgroundServer handle once the server is serving, so the
             caller can stop it later.
+        before_server_start: With run_server_in_background, called after
+            everything else succeeded (config validated, keys loaded,
+            manifest and application built) and right before the server
+            starts. The gRPC path retires a previous registration of the
+            same agent here, so a bad new config never stops a running agent.
 
     Returns:
         AgentManifest: The manifest for the bindufied agent.
@@ -815,6 +821,8 @@ def _bindufy_core(
             # gRPC path: start uvicorn in a background thread and wait until
             # it is actually serving, so a failed start fails the
             # registration instead of being reported as success.
+            if before_server_start is not None:
+                before_server_start()
             handle = _start_background_server(
                 bindu_app,
                 host=host,
