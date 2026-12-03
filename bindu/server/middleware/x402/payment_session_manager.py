@@ -53,8 +53,10 @@ EVICTION_GRACE = timedelta(seconds=60)
 MAX_LIVE_SESSIONS = 10_000
 # Total bytes of captured payment tokens held in memory.
 MAX_STORED_TOKEN_BYTES = 16 * 1024 * 1024
-# Bytes of captured payment tokens one client key's sessions may hold.
-# Covers MAX_SESSIONS_PER_CLIENT tokens of the largest accepted payload.
+# Bytes of captured payment tokens one client key's sessions may hold. The
+# capture endpoint stores at most 4 KiB per token (MAX_PAYMENT_PAYLOAD_BYTES,
+# checked after re-serialisation), so this covers MAX_SESSIONS_PER_CLIENT
+# (20 x 4 KiB = 80 KiB) with room to spare.
 MAX_STORED_TOKEN_BYTES_PER_CLIENT = 128 * 1024
 
 _NON_TOKEN_CHARS = re.compile(r"[^A-Za-z0-9_-]")
@@ -113,8 +115,7 @@ class PaymentSession:
     poll_token_hash: bytes = b""
     # Captured payment as UTF-8 JSON; parsed again only when used.
     payment_token: Optional[bytes] = None
-    status: str = "pending"  # pending, completed, expired, failed
-    error: Optional[str] = None
+    status: str = "pending"  # pending, completed, expired
     opened: bool = False
     token_retrieved_at: Optional[datetime] = None
 
@@ -386,31 +387,8 @@ class PaymentSessionManager:
         self._stored_bytes += len(payment_token) - previous
         session.payment_token = payment_token
         session.status = "completed"
-        # A session that failed earlier and then succeeded is no longer in error.
-        session.error = None
 
         logger.info("Payment session completed: {}", redact_session_id(session_id))
-        return True
-
-    def fail_session(self, session_id: str, error: str) -> bool:
-        """Mark session as failed.
-
-        The caller logs the reason; this records it on the session only.
-
-        Args:
-            session_id: Session ID
-            error: Error message
-
-        Returns:
-            True if session was marked as failed, False if not found
-        """
-        session = self.get_session(session_id)
-
-        if session is None:
-            return False
-
-        session.status = "failed"
-        session.error = error
         return True
 
     async def wait_for_completion(
@@ -423,7 +401,7 @@ class PaymentSessionManager:
             timeout_seconds: Maximum time to wait in seconds (default: 300)
 
         Returns:
-            PaymentSession if completed, None if timeout or error
+            PaymentSession once completed, None on timeout or if it is gone
         """
         start_time = datetime.now(timezone.utc)
         timeout = timedelta(seconds=timeout_seconds)
@@ -441,12 +419,6 @@ class PaymentSessionManager:
             if session.is_completed():
                 logger.info(
                     "Session completed during wait: {}", redact_session_id(session_id)
-                )
-                return session
-
-            if session.status == "failed":
-                logger.warning(
-                    "Session failed during wait: {}", redact_session_id(session_id)
                 )
                 return session
 

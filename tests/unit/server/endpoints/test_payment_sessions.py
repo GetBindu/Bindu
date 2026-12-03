@@ -19,6 +19,7 @@ from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
+from eth_account import Account
 from loguru import logger as loguru_logger
 from pydantic import BaseModel
 from starlette.applications import Starlette
@@ -27,9 +28,13 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 from x402 import PaymentPayload, PaymentRequirements
 from x402.http.types import PaywallConfig
+from x402.mechanisms.evm.eip712 import hash_eip3009_authorization
+from x402.mechanisms.evm.types import ExactEIP3009Payload
+from x402.mechanisms.evm.utils import get_evm_chain_id
 
 from bindu.server.endpoints import payment_sessions
 from bindu.server.endpoints.payment_sessions import (
+    ALREADY_USED_MESSAGE,
     EXPIRED_LINK_MESSAGE,
     INVALID_PAYMENT_MESSAGE,
     MAX_LOGGED_ERROR_CHARS,
@@ -74,13 +79,36 @@ REQUIREMENT = PaymentRequirements(
 )
 
 
+# Throwaway payer key, created per test run; it never holds funds.
+PAYER = Account.create()
+
+
+def _sign(
+    payload: PaymentPayload,
+    requirement: PaymentRequirements = REQUIREMENT,
+    account=PAYER,
+) -> PaymentPayload:
+    """Sign the payload's EIP-3009 authorization as the x402 client does."""
+    extra = requirement.extra or {}
+    digest = hash_eip3009_authorization(
+        ExactEIP3009Payload.from_dict(payload.payload).authorization,
+        get_evm_chain_id(str(requirement.network)),
+        requirement.asset,
+        extra["name"],
+        extra["version"],
+    )
+    signature = account.unsafe_sign_hash(digest).signature.hex().removeprefix("0x")
+    return payload.model_copy(
+        update={"payload": {**payload.payload, "signature": "0x" + signature}}
+    )
+
+
 def _valid_payload(requirement: PaymentRequirements = REQUIREMENT) -> PaymentPayload:
-    return PaymentPayload(
+    unsigned = PaymentPayload(
         x402_version=2,
         payload={
-            "signature": "0x" + "00" * 65,
             "authorization": {
-                "from": "0x000000000000000000000000000000000000beef",
+                "from": PAYER.address,
                 "to": requirement.pay_to,
                 "value": requirement.amount,
                 "validAfter": "0",
@@ -90,6 +118,7 @@ def _valid_payload(requirement: PaymentRequirements = REQUIREMENT) -> PaymentPay
         },
         accepted=requirement,
     )
+    return _sign(unsigned, requirement)
 
 
 def _valid_json(requirement: PaymentRequirements = REQUIREMENT) -> str:
@@ -378,7 +407,6 @@ class TestStatusApi:
 
         session = fake_app._payment_session_manager.get_session(sid)
         assert session.status == "pending"
-        assert session.error is None
 
         resp = _status(client, sid, poll)
         assert resp.status_code == 200
@@ -649,7 +677,6 @@ class TestMethodHandling:
         assert resp.status_code == 402
         session = fake_app._payment_session_manager.get_session(sid)
         assert session.status == "pending"
-        assert session.error is None
         assert session.payment_payload is None
 
 
@@ -891,12 +918,11 @@ class TestRequirementMatching:
 
         session = fake_app._payment_session_manager.get_session(sid)
         assert session.status == "pending"
-        assert session.error is None
         assert session.payment_token is None
         assert fake_app._payment_session_manager._stored_bytes == 0
         assert [r["message"] for r in log_records] == [
             f"Payment capture rejected for session {redact_session_id(sid)}: "
-            "payload does not match the payment requirements"
+            "payload is not a valid payment for this agent"
         ]
         assert _status(client, sid, poll).json() == {
             "session_id": sid,
@@ -1041,11 +1067,19 @@ class TestAuthorizationCheck:
 
     @staticmethod
     def _with_authorization(**changes) -> PaymentPayload:
+        """A payload with changed authorization fields, re-signed if possible.
+
+        Re-signing means only the field check can refuse it.
+        """
         payload = _valid_payload()
         authorization = {**payload.payload["authorization"], **changes}
-        return payload.model_copy(
+        changed = payload.model_copy(
             update={"payload": {**payload.payload, "authorization": authorization}}
         )
+        try:
+            return _sign(changed)
+        except Exception:
+            return changed
 
     @pytest.mark.parametrize(
         "changes",
@@ -1082,7 +1116,7 @@ class TestAuthorizationCheck:
 
     def test_recipient_compared_case_insensitively(self, client):
         sid = _new_session(client)
-        payload = self._with_authorization(to=REQUIREMENT.pay_to.upper())
+        payload = self._with_authorization(to="0x" + REQUIREMENT.pay_to[2:].upper())
         assert _capture(client, sid, _b64(payload), "header").status_code == 200
 
     def test_real_payer_completes_after_junk(self, client):
@@ -1111,12 +1145,27 @@ class TestPaymentFormats:
         assert "Payment Successful" in resp.text
         assert _status(client, sid, poll).json()["status"] == "completed"
 
-    def test_library_header_encoding(self, client):
-        from x402.http.utils import encode_payment_signature_header
+    def test_header_built_by_the_x402_client(self, client):
+        """A payment signed and encoded end to end by the x402 client library."""
+        import asyncio
 
-        sid = _new_session(client)
-        header = encode_payment_signature_header(_valid_payload())
+        from x402 import PaymentRequired, x402Client
+        from x402.http.utils import encode_payment_signature_header
+        from x402.mechanisms.evm.exact.client import ExactEvmScheme
+        from x402.mechanisms.evm.signers import EthAccountSigner
+
+        x402_client = x402Client()
+        x402_client.register(
+            REQUIREMENT.network, ExactEvmScheme(EthAccountSigner(Account.create()))
+        )
+        payload = asyncio.run(
+            x402_client.create_payment_payload(PaymentRequired(accepts=[REQUIREMENT]))
+        )
+        sid, poll = _start(client)
+        header = encode_payment_signature_header(payload)
         assert _capture(client, sid, header, "signature").status_code == 200
+        token = base64.b64decode(_status(client, sid, poll).json()["payment_token"])
+        assert PaymentPayload.model_validate_json(token) == payload
 
     @pytest.mark.parametrize("via", ["header", "signature", "query"])
     def test_raw_json_still_accepted(self, client, via):
@@ -1139,7 +1188,6 @@ class TestPaymentFormats:
         assert len(log_records) == 1
         session = fake_app._payment_session_manager.get_session(sid)
         assert session.status == "pending"
-        assert session.error is None
         assert session.opened is False  # a failed capture changes nothing
 
 
@@ -1196,3 +1244,255 @@ class TestPerClientTokenBytes:
             < psm.MAX_STORED_TOKEN_BYTES_PER_CLIENT
             < psm.MAX_STORED_TOKEN_BYTES
         )
+
+
+def _with_literal(field: str, literal: str) -> str:
+    """Valid payload JSON with one authorization field replaced by raw JSON text."""
+    data = json.loads(_valid_json())
+    data["payload"]["authorization"][field] = "__LITERAL__"
+    return json.dumps(data).replace('"__LITERAL__"', literal)
+
+
+_REJECTED_UINT_FORMS = [
+    '"1e999"',
+    '"Infinity"',
+    '"NaN"',
+    '"10000.9"',
+    '"1000.0"',
+    '"1_0_0_0"',
+    '"' + "9" * 79 + '"',
+    '"' + str(10**400) + '"',
+    '" 1000"',
+    '"+1000"',
+    '"-1"',
+    '"１０００"',  # full-width digits
+    '"0x3e8"',
+    '""',
+    "1e999",
+    "Infinity",
+    "-Infinity",
+    "NaN",
+    str(10**400),
+    "true",
+    "null",
+    "[]",
+    "{}",
+]
+
+
+class TestAuthorizationFieldFormats:
+    """Only decimal-digit strings, as the x402 client sends them, are accepted."""
+
+    @pytest.mark.parametrize("field", ["value", "validAfter", "validBefore"])
+    @pytest.mark.parametrize("literal", _REJECTED_UINT_FORMS)
+    @pytest.mark.parametrize("encoding", ["raw", "base64"])
+    def test_rejected_without_server_error(
+        self, client, fake_app, field, literal, encoding
+    ):
+        raw = _with_literal(field, literal)
+        sent = raw if encoding == "raw" else base64.b64encode(raw.encode()).decode()
+        sid = _new_session(client)
+        # Raw JSON goes in the query: some forms are not valid header text.
+        resp = _capture(client, sid, sent, "query" if encoding == "raw" else "header")
+        assert resp.status_code == 400
+        assert INVALID_PAYMENT_MESSAGE in resp.text
+        _assert_page_headers(resp)
+        assert fake_app._payment_session_manager.get_session(sid).status == "pending"
+
+    @pytest.mark.parametrize(
+        ("field", "literal"), [("value", "1000"), ("validBefore", "9999999999")]
+    )
+    def test_plain_json_numbers_rejected_even_when_signed(self, client, field, literal):
+        # The signature covers the same numbers; only the format is wrong.
+        sid = _new_session(client)
+        resp = _capture(client, sid, _with_literal(field, literal), "header")
+        assert resp.status_code == 400
+
+    def test_validity_window_must_be_open(self, client):
+        now = int(time.time())
+        for changes in (
+            {"validAfter": str(now + 3600)},
+            {"validBefore": str(now + 3)},
+            {"validBefore": str(now - 1)},
+        ):
+            payload = TestAuthorizationCheck._with_authorization(**changes)
+            sid = _new_session(client)
+            assert _capture(client, sid, _b64(payload), "header").status_code == 400
+
+    def test_current_window_accepted(self, client):
+        now = int(time.time())
+        payload = TestAuthorizationCheck._with_authorization(
+            validAfter=str(now - 600), validBefore=str(now + 60)
+        )
+        sid = _new_session(client)
+        assert _capture(client, sid, _b64(payload), "header").status_code == 200
+
+
+class TestSignatureCheck:
+    """The authorization must be signed by its ``from`` address."""
+
+    @staticmethod
+    def _with_signature(signature) -> PaymentPayload:
+        payload = _valid_payload()
+        return payload.model_copy(
+            update={"payload": {**payload.payload, "signature": signature}}
+        )
+
+    @pytest.mark.parametrize(
+        "signature",
+        [
+            "0x" + "00" * 65,
+            "0x" + "11" * 65,
+            "0x" + "00" * 64,
+            "0x",
+            "0xzz",
+            "not hex",
+            None,
+            1234,
+        ],
+    )
+    def test_invalid_signature_refused(self, client, fake_app, signature):
+        sid, poll = _start(client)
+        resp = _capture(client, sid, _b64(self._with_signature(signature)), "header")
+        assert resp.status_code == 400
+        _assert_page_headers(resp)
+        assert _status(client, sid, poll).json() == {
+            "session_id": sid,
+            "status": "pending",
+        }
+
+    def test_signature_by_another_key_refused(self, client):
+        payload = _sign(_valid_payload(), account=Account.create())
+        sid = _new_session(client)
+        assert _capture(client, sid, _b64(payload), "header").status_code == 400
+
+    def test_signature_over_other_values_refused(self, client):
+        signed_for_less = TestAuthorizationCheck._with_authorization(value="999")
+        tampered = _valid_payload().model_copy(
+            update={
+                "payload": {
+                    **_valid_payload().payload,
+                    "signature": signed_for_less.payload["signature"],
+                }
+            }
+        )
+        sid = _new_session(client)
+        assert _capture(client, sid, _b64(tampered), "header").status_code == 400
+
+    def test_smart_wallet_signature_refused(self, client):
+        # ERC-6492 wrapping (deployment data + magic suffix) needs a chain to
+        # check, so the capture page refuses it.
+        valid = _valid_payload().payload["signature"]
+        wrapped = valid + "00" * 64 + "6492" * 16
+        sid = _new_session(client)
+        resp = _capture(client, sid, _b64(self._with_signature(wrapped)), "header")
+        assert resp.status_code == 400
+
+    @pytest.mark.parametrize("nonce", ["0x1234", "ab" * 32, "0x" + "zz" * 32, 5])
+    def test_malformed_nonce_refused(self, client, nonce):
+        payload = TestAuthorizationCheck._with_authorization(nonce=nonce)
+        sid = _new_session(client)
+        assert _capture(client, sid, _b64(payload), "header").status_code == 400
+
+    def test_requirement_without_domain_refuses_without_error(self, client, fake_app):
+        bare = REQUIREMENT.model_copy(update={"extra": {}})
+        fake_app._payment_requirements = [bare]
+        payload = _valid_payload().model_copy(update={"accepted": bare})
+        sid = _new_session(client)
+        assert _capture(client, sid, _b64(payload), "header").status_code == 400
+
+
+class TestAlreadyUsedLink:
+    """Once a session holds a payment, a different one is not reported as paid."""
+
+    def test_different_payment_gets_already_used_page(self, client, fake_app):
+        sid, poll = _start(client)
+        assert _capture(
+            client, sid, _b64(_valid_payload()), "signature"
+        ).status_code == (200)
+        other = _sign(
+            _valid_payload().model_copy(
+                update={
+                    "payload": {
+                        "authorization": {
+                            **_valid_payload().payload["authorization"],
+                            "from": (second := Account.create()).address,
+                        }
+                    }
+                }
+            ),
+            account=second,
+        )
+        resp = _capture(client, sid, _b64(other), "signature")
+        assert resp.status_code == 409
+        assert ALREADY_USED_MESSAGE in resp.text
+        assert "Payment Successful" not in resp.text
+        _assert_page_headers(resp)
+        token = base64.b64decode(_status(client, sid, poll).json()["payment_token"])
+        assert PaymentPayload.model_validate_json(token) == _valid_payload()
+
+    @pytest.mark.parametrize("encoding", ["raw", "base64"])
+    def test_same_payment_again_is_success(self, client, encoding):
+        sid = _new_session(client)
+        sent = _valid_json() if encoding == "raw" else _b64(_valid_payload())
+        assert _capture(client, sid, sent, "header").status_code == 200
+        again = _capture(client, sid, sent, "header")
+        assert again.status_code == 200
+        assert "Payment Successful" in again.text
+
+    def test_unreadable_payment_after_completion_is_refused(self, client):
+        sid = _new_session(client)
+        _capture(client, sid, _valid_json())
+        assert _capture(client, sid, MARKUP_VERSION_PAYLOAD).status_code == 400
+
+    def test_page_without_payment_still_shows_success(self, client):
+        sid = _new_session(client)
+        _capture(client, sid, _valid_json())
+        assert client.get(f"/payment-capture?session_id={sid}").status_code == 200
+
+
+class TestStoredSizeBound:
+    def test_payload_that_grows_when_reserialised_is_refused(self, client, fake_app):
+        # Short float literals re-serialise much longer ("9e15" becomes
+        # "9000000000000000.0"); the stored form is bounded too.
+        data = json.loads(_valid_json())
+        data["payload"]["pad"] = "__PAD__"
+        raw = json.dumps(data, separators=(",", ":"))
+        room = MAX_PAYMENT_PAYLOAD_BYTES - len(raw) - 2
+        pad = "[" + ",".join(["9e15"] * (room // 5)) + "]"
+        raw = raw.replace('"__PAD__"', pad)
+        assert len(raw.encode()) <= MAX_PAYMENT_PAYLOAD_BYTES
+        sid = _new_session(client)
+        resp = _capture(client, sid, raw, "header")
+        assert resp.status_code == 413
+        _assert_page_headers(resp)
+        manager = fake_app._payment_session_manager
+        assert manager.get_session(sid).status == "pending"
+        assert manager._stored_bytes == 0
+
+
+class TestNoServerErrors:
+    @pytest.mark.parametrize(
+        "sent",
+        [
+            "{",
+            "[]",
+            "null",
+            '{"x402Version":2}',
+            '{"x402Version":2,"payload":null,"accepted":null}',
+            '{"x402Version":1e999}',
+            '{"x402Version":NaN}',
+            "\x00",
+            "e30",
+            "====",
+            "été",
+        ],
+    )
+    @pytest.mark.parametrize("via", ["query", "header", "signature"])
+    def test_odd_input_never_gives_5xx(self, client, sent, via):
+        sid = _new_session(client)
+        try:
+            resp = _capture(client, sid, sent, via)
+        except Exception:  # the HTTP client refuses some header values
+            pytest.skip("value not sendable in a header")
+        assert resp.status_code < 500

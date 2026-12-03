@@ -37,7 +37,11 @@ from x402 import PaymentPayload, PaymentRequired, PaymentRequirements
 from x402.http.constants import PAYMENT_SIGNATURE_HEADER, X_PAYMENT_HEADER
 from x402.http.paywall import create_paywall, evm_paywall
 from x402.http.utils import safe_base64_decode
+from x402.mechanisms.evm.eip712 import hash_eip3009_authorization
+from x402.mechanisms.evm.erc6492 import is_eoa_signature, parse_erc6492_signature
 from x402.mechanisms.evm.types import ExactEIP3009Payload
+from x402.mechanisms.evm.utils import get_evm_chain_id, hex_to_bytes
+from x402.mechanisms.evm.verify import verify_eoa_signature
 from x402.schemas.helpers import parse_payment_payload
 from x402.schemas.payments import ResourceInfo
 from x402.server import x402ResourceServer
@@ -71,10 +75,24 @@ EXPIRED_LINK_MESSAGE = (
 # token alike.
 _SESSION_NOT_FOUND = {"error": "Session not found or expired"}
 
-# Shown to the browser and stored in session.error when a payment payload
-# cannot be parsed. Parser error text quotes the submitted values, so only
-# the error type and locations are logged.
+# Shown to the browser when a payment cannot be read or is not valid for
+# this agent. Parser error text quotes the submitted values, so only the
+# error type and locations are logged.
 INVALID_PAYMENT_MESSAGE = "Invalid payment payload."
+
+# Shown when a session already holds a payment and a different one arrives.
+ALREADY_USED_MESSAGE = (
+    "This payment link has already been used. Your payment was not recorded. "
+    "Please request a new payment link."
+)
+
+# The x402 client sends uint256 fields of the authorization as decimal-digit
+# strings; anything else is refused.
+_UINT256_STRING = re.compile(r"[0-9]{1,78}")
+# EIP-3009 nonce: 32 bytes as 0x-prefixed hex, as the x402 client creates it.
+_NONCE = re.compile(r"0x[0-9a-fA-F]{64}")
+# Like the facilitator, require some time left before validBefore.
+_VALID_BEFORE_MARGIN_SECONDS = 6
 
 # A v2 exact-EVM payment payload is about 0.9 KB (1.2 KB base64); an SVM one
 # carrying a maximum-size Solana transaction about 2.1 KB (2.8 KB base64).
@@ -196,10 +214,6 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
     if session is None:
         return _html_response(_get_error_html, EXPIRED_LINK_MESSAGE, status_code=404)
 
-    # Check if payment already completed
-    if session.is_completed():
-        return _html_response(_get_success_html, session_id, status_code=200)
-
     # Only GET may change session state; HEAD (auto-routed here by
     # Starlette) may not.
     payment_token = ""
@@ -237,25 +251,42 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
                 _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
             )
 
-        # Only a payment for this agent's price may complete the session.
+        token = parsed.model_dump_json(by_alias=True).encode("utf-8")
+
+        if session.is_completed():
+            # The same payment again (a retry) gets the success page; a
+            # different one was not recorded and must not be told otherwise.
+            if token == session.payment_token:
+                return _html_response(_get_success_html, session_id, status_code=200)
+            return _html_response(
+                _get_error_html, ALREADY_USED_MESSAGE, status_code=409
+            )
+
+        # Only a payment signed for this agent's price may complete the
+        # session.
         requirement = _REQUIREMENT_MATCHER.find_matching_requirements(
             app._payment_requirements or [], parsed
         )
-        if requirement is None or not _authorization_matches(parsed, requirement):
+        if requirement is None or not _authorization_valid(parsed, requirement):
             logger.warning(
                 "Payment capture rejected for session {}: "
-                "payload does not match the payment requirements",
+                "payload is not a valid payment for this agent",
                 redact_session_id(session_id),
             )
             return _html_response(
                 _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
             )
 
+        # Re-serialising can grow a payload (number formatting), so bound
+        # what is stored as well as what was received.
+        if len(token) > MAX_PAYMENT_PAYLOAD_BYTES:
+            return _html_response(
+                _get_error_html, "Payment payload too large.", status_code=413
+            )
+
         # Store the payment (NOT consumed yet!) as its JSON form only.
         try:
-            app._payment_session_manager.complete_session(
-                session_id, parsed.model_dump_json(by_alias=True).encode("utf-8")
-            )
+            app._payment_session_manager.complete_session(session_id, token)
         except TokenStorageFull:
             logger.warning("Payment token storage full; capture refused")
             return _html_response(
@@ -265,6 +296,9 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
             )
 
         logger.info("Payment captured for session: {}", redact_session_id(session_id))
+        return _html_response(_get_success_html, session_id, status_code=200)
+
+    if session.is_completed():
         return _html_response(_get_success_html, session_id, status_code=200)
 
     # No payment yet - show paywall. The page was opened: the session is no
@@ -335,9 +369,6 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
         "status": session.status,
     }
 
-    if session.error:
-        response_data["error"] = session.error
-
     # Include payment token if completed (but don't consume it!)
     if session.is_completed() and session.payment_token is not None:
         # Return the payment payload as base64-encoded JSON
@@ -363,24 +394,73 @@ def _decode_payment(value: str) -> bytes:
     return safe_base64_decode(value).encode("utf-8")
 
 
-def _authorization_matches(
+def _uint256(value: object) -> int | None:
+    """Return a uint256 sent as a decimal-digit string, or None."""
+    if not isinstance(value, str) or not _UINT256_STRING.fullmatch(value):
+        return None
+    number = int(value)
+    return number if number < 2**256 else None
+
+
+def _authorization_valid(
     payload: PaymentPayload, requirement: PaymentRequirements
 ) -> bool:
-    """Check the signed EIP-3009 authorization against the requirement.
+    """Check the signed EIP-3009 authorization offline.
 
     The ``accepted`` block only restates the price; the authorization is
-    what settles. It must pay the requirement's recipient exactly the
-    required amount (as the facilitator demands) and still be valid. The
-    signature itself is checked by the facilitator when the token is used.
+    what settles. As the facilitator would, require that it pays the
+    requirement's recipient exactly the required amount, that its validity
+    window is open, and that its EIP-712 signature recovers to its ``from``
+    address. Only plain (EOA) signatures can be checked without a chain;
+    smart-contract wallet signatures are refused here.
+
+    Never raises: anything malformed is simply not valid.
     """
     try:
-        authorization = ExactEIP3009Payload.from_dict(payload.payload).authorization
-        return (
-            authorization.to.lower() == requirement.pay_to.lower()
-            and int(authorization.value) == int(requirement.amount)
-            and int(authorization.valid_before) > time.time()
+        inner = payload.payload
+        authorization = inner.get("authorization")
+        if not isinstance(authorization, dict):
+            return False
+        value, valid_after, valid_before = (
+            _uint256(authorization.get(key))
+            for key in ("value", "validAfter", "validBefore")
         )
-    except (TypeError, ValueError, AttributeError):
+        payer, to = authorization.get("from"), authorization.get("to")
+        signature, nonce = inner.get("signature"), authorization.get("nonce")
+        if (
+            value is None
+            or valid_after is None
+            or valid_before is None
+            or not isinstance(payer, str)
+            or not isinstance(to, str)
+            or not isinstance(signature, str)
+            or not isinstance(nonce, str)
+            or not _NONCE.fullmatch(nonce)
+        ):
+            return False
+
+        now = int(time.time())
+        if (
+            to.lower() != requirement.pay_to.lower()
+            or value != int(requirement.amount)
+            or valid_after > now
+            or valid_before < now + _VALID_BEFORE_MARGIN_SECONDS
+        ):
+            return False
+
+        extra = requirement.extra or {}
+        digest = hash_eip3009_authorization(
+            ExactEIP3009Payload.from_dict(inner).authorization,
+            get_evm_chain_id(str(requirement.network)),
+            requirement.asset,
+            extra["name"],
+            extra["version"],
+        )
+        signature_data = parse_erc6492_signature(hex_to_bytes(signature))
+        if not is_eoa_signature(signature_data):
+            return False
+        return verify_eoa_signature(digest, signature_data.inner_signature, payer)
+    except Exception:  # malformed input of any kind is refused, never a 500
         return False
 
 
