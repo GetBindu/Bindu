@@ -915,3 +915,89 @@ class TestValidation:
 
         with pytest.raises(TypeError):
             await storage.submit_task(sample_context_id, message)
+
+
+class TestTaskContinuationOwnership:
+    """submit_task on an existing task_id requires owning it."""
+
+    @staticmethod
+    def _msg(task_id, context_id, text="hi"):
+        from bindu.common.protocol.types import TextPart
+
+        return Message(
+            message_id=uuid4(),
+            task_id=task_id,
+            context_id=context_id,
+            kind="message",
+            role="user",
+            parts=[TextPart(kind="text", text=text)],
+        )
+
+    @pytest.mark.asyncio
+    async def test_continuation_returns_copy(self, storage):
+        """D-S12: mutating the continued task must not change stored state."""
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        await storage.update_task(tid, state="input-required")
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        task["history"].clear()
+        task["status"]["state"] = "completed"
+        task["artifacts"] = ["tampered"]
+
+        stored = await storage.load_task(tid)
+        assert stored["status"]["state"] == "submitted"
+        assert len(stored["history"]) == 2
+        assert "artifacts" not in stored or stored["artifacts"] != ["tampered"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "owner,caller,same_ctx",
+        [
+            ("did:a", "did:b", True),
+            ("did:a", "did:b", False),
+            ("did:a", "did:a", False),
+            (None, "did:a", True),
+            ("did:a", None, True),
+        ],
+    )
+    async def test_continuation_refused(self, storage, owner, caller, same_ctx):
+        from bindu.server.storage.base import OwnershipError
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        await storage.update_task(tid, state="input-required")
+
+        with pytest.raises(OwnershipError) as exc:
+            await storage.submit_task(
+                ctx if same_ctx else uuid4(), self._msg(tid, ctx), caller_did=caller
+            )
+        assert str(tid) not in str(exc.value)
+
+        stored = await storage.load_task(tid)
+        assert stored["status"]["state"] == "input-required"
+        assert len(stored["history"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_foreign_terminal_task_refused_as_ownership(self, storage):
+        """Ownership is checked before the terminal-state ValueError, so a
+        foreign task's state is not revealed."""
+        from bindu.server.storage.base import OwnershipError
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did="did:a")
+        await storage.update_task(tid, state="completed")
+
+        with pytest.raises(OwnershipError):
+            await storage.submit_task(uuid4(), self._msg(tid, ctx), caller_did="did:b")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "did:a"])
+    async def test_same_owner_continuation_allowed(self, storage, owner):
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        await storage.update_task(tid, state="input-required")
+
+        task = await storage.submit_task(ctx, self._msg(tid, ctx), caller_did=owner)
+        assert task["status"]["state"] == "submitted"
+        assert len(task["history"]) == 2

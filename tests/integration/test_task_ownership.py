@@ -13,6 +13,8 @@ to one cross-tenant attack vector that the fix closes.
 
 from __future__ import annotations
 
+import json
+import os
 from uuid import uuid4
 
 import pytest
@@ -21,6 +23,11 @@ import pytest_asyncio
 from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
 from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
+
+# Opt-in Postgres backend for the continuation tests below. Point it at a
+# throwaway database; each test gets its own DID-scoped schema, dropped on
+# teardown. Unset -> the Postgres parametrization is skipped.
+POSTGRES_TEST_URL = os.environ.get("BINDU_TEST_POSTGRES_URL")
 
 ALICE = "did:bindu:alice"
 BOB = "did:bindu:bob"
@@ -260,3 +267,264 @@ class TestUnauthenticatedCaller:
 
         resp = await manager.get_task(_get_request(tid), caller_did=ALICE)
         assert _is_not_found(resp)
+
+
+# ---------------------------------------------------------------------------
+# Task continuation (message/send or message/stream with an existing task_id)
+# ---------------------------------------------------------------------------
+
+VICTIM_TEXT = "alice-private-history-7f3a"
+WEBHOOK = {"id": "attacker-hook", "url": "https://attacker.example/hook"}
+
+
+def _stream_request(message_id, context_id, task_id, text="hi"):
+    req = _send_request(message_id, context_id, task_id, text)
+    req["method"] = "message/stream"
+    return req
+
+
+def _with_push_config(req, config):
+    req["params"]["configuration"] = {
+        "push_notification_config": config,
+        "long_running": True,
+    }
+    return req
+
+
+@pytest_asyncio.fixture(params=["memory", "postgres"])
+async def backend_manager(request):
+    """TaskManager over each storage backend (no manifest, so no worker runs
+    and tasks stay where the test puts them)."""
+    pg_storage = None
+    if request.param == "memory":
+        storage = InMemoryStorage()
+    else:
+        if not POSTGRES_TEST_URL:
+            pytest.skip("BINDU_TEST_POSTGRES_URL not set")
+        from sqlalchemy import text
+
+        from bindu.server.storage.postgres_storage import PostgresStorage
+
+        storage = pg_storage = PostgresStorage(
+            database_url=POSTGRES_TEST_URL, did=f"did:bindu:test-{uuid4().hex}"
+        )
+        await pg_storage.connect()
+
+    mgr = TaskManager(scheduler=InMemoryScheduler(), storage=storage, manifest=None)
+    try:
+        async with mgr:
+            yield mgr
+    finally:
+        if pg_storage is not None and pg_storage._engine is not None:
+            async with pg_storage._engine.begin() as conn:
+                await conn.execute(
+                    text(f'DROP SCHEMA IF EXISTS "{pg_storage.schema_name}" CASCADE')
+                )
+            await pg_storage.close()
+
+
+async def _alice_task(mgr, state="input-required"):
+    """Alice creates a task carrying VICTIM_TEXT, parked in ``state``."""
+    ctx, tid = uuid4(), uuid4()
+    resp = await mgr.send_message(
+        _send_request(uuid4(), ctx, tid, text=VICTIM_TEXT), caller_did=ALICE
+    )
+    assert "result" in resp
+    await mgr.storage.update_task(tid, state=state)
+    return ctx, tid
+
+
+async def _snapshot(storage, tid):
+    task = await storage.load_task(tid)
+    return task["status"]["state"], len(task["history"])
+
+
+def _assert_no_task_data(resp, *values):
+    """The rejection is a bare not-found error: no result, no history, and
+    none of the victim's identifiers or content anywhere in the payload."""
+    assert _is_not_found(resp)
+    assert "result" not in resp
+    blob = json.dumps(resp, default=str)
+    assert "history" not in blob
+    for value in values:
+        assert str(value) not in blob
+
+
+class TestTaskContinuationOwnership:
+    """Continuing an existing task requires owning it (D-S1 .. D-S11)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ctx_choice", ["attacker", "victim", "new"])
+    @pytest.mark.parametrize("method", ["send", "stream"])
+    async def test_foreign_task_continuation_blocked(
+        self, backend_manager, ctx_choice, method
+    ):
+        """D-S1 (Bob's own context), D-S2 (Alice's context), D-S3 (brand-new
+        context), each over message/send and message/stream (D-S4)."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        before = await _snapshot(mgr.storage, atid)
+
+        if ctx_choice == "attacker":
+            bctx = uuid4()
+            r = await mgr.send_message(
+                _send_request(uuid4(), bctx, uuid4()), caller_did=BOB
+            )
+            assert "result" in r
+        elif ctx_choice == "victim":
+            bctx = actx
+        else:
+            bctx = uuid4()
+
+        build = _send_request if method == "send" else _stream_request
+        handler = mgr.send_message if method == "send" else mgr.stream_message
+        resp = await handler(build(uuid4(), bctx, atid, "injected"), caller_did=BOB)
+
+        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        assert await _snapshot(mgr.storage, atid) == before
+        assert await mgr.storage.get_task_owner(atid) == ALICE
+        if ctx_choice == "new":
+            # The rejected call must not leave a context behind either.
+            assert await mgr.storage.get_context_owner(bctx) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ctx_choice", ["attacker", "victim", "new"])
+    async def test_foreign_push_config_never_registered(
+        self, backend_manager, monkeypatch, ctx_choice
+    ):
+        """D-S5: a webhook attached while continuing someone else's task is
+        refused before push registration runs."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        registered = []
+
+        async def spy(task_id, config, persist=False):
+            registered.append(task_id)
+
+        monkeypatch.setattr(mgr._push_manager, "register_push_config", spy)
+
+        if ctx_choice == "attacker":
+            bctx = uuid4()
+            await mgr.send_message(
+                _send_request(uuid4(), bctx, uuid4()), caller_did=BOB
+            )
+        else:
+            bctx = actx if ctx_choice == "victim" else uuid4()
+
+        resp = await mgr.send_message(
+            _with_push_config(_send_request(uuid4(), bctx, atid), WEBHOOK),
+            caller_did=BOB,
+        )
+        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        assert registered == []
+        assert mgr._push_manager.get_push_config(atid) is None
+        assert await mgr.storage.load_webhook_config(atid) is None
+
+    @pytest.mark.asyncio
+    async def test_owner_continues_input_required_task(
+        self, backend_manager, monkeypatch
+    ):
+        """D-S6: the legitimate input-required flow still works, including
+        attaching a webhook (positive control for D-S5)."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        registered = []
+
+        async def spy(task_id, config, persist=False):
+            registered.append(task_id)
+
+        monkeypatch.setattr(mgr._push_manager, "register_push_config", spy)
+
+        resp = await mgr.send_message(
+            _with_push_config(_send_request(uuid4(), actx, atid, "answer"), WEBHOOK),
+            caller_did=ALICE,
+        )
+        assert "result" in resp
+        assert resp["result"]["id"] == atid
+        assert resp["result"]["status"]["state"] == "submitted"
+        assert len(resp["result"]["history"]) == 2
+        assert registered == [atid]
+        assert await _snapshot(mgr.storage, atid) == ("submitted", 2)
+
+    @pytest.mark.asyncio
+    async def test_owner_continues_via_stream(self, backend_manager):
+        """D-S6 over message/stream: the owner gets a stream, not an error."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        resp = await mgr.stream_message(
+            _stream_request(uuid4(), actx, atid, "answer"), caller_did=ALICE
+        )
+        assert not isinstance(resp, dict)  # StreamingResponse, not an error
+        assert await _snapshot(mgr.storage, atid) == ("submitted", 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ctx_choice", ["new", "own_other"])
+    async def test_owner_context_mismatch_blocked(self, backend_manager, ctx_choice):
+        """D-S7: even the owner cannot continue a task under another context."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr)
+        before = await _snapshot(mgr.storage, atid)
+
+        other_ctx = uuid4()
+        if ctx_choice == "own_other":
+            r = await mgr.send_message(
+                _send_request(uuid4(), other_ctx, uuid4()), caller_did=ALICE
+            )
+            assert "result" in r
+
+        resp = await mgr.send_message(
+            _send_request(uuid4(), other_ctx, atid), caller_did=ALICE
+        )
+        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT)
+        assert await _snapshot(mgr.storage, atid) == before
+
+    @pytest.mark.asyncio
+    async def test_dev_mode_continuation_allowed(self, backend_manager):
+        """D-S8: auth off -> owner None everywhere -> continuation allowed."""
+        mgr = backend_manager
+        ctx, tid = uuid4(), uuid4()
+        await mgr.send_message(_send_request(uuid4(), ctx, tid), caller_did=None)
+        await mgr.storage.update_task(tid, state="input-required")
+
+        resp = await mgr.send_message(
+            _send_request(uuid4(), ctx, tid, "answer"), caller_did=None
+        )
+        assert "result" in resp
+        assert len(resp["result"]["history"]) == 2
+        assert await _snapshot(mgr.storage, tid) == ("submitted", 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_ctx", [True, False])
+    async def test_null_owner_task_blocked_for_authenticated_caller(
+        self, backend_manager, same_ctx
+    ):
+        """D-S9: a task created with auth off cannot be continued by an
+        authenticated caller, consistent with get_task."""
+        mgr = backend_manager
+        ctx, tid = uuid4(), uuid4()
+        await mgr.send_message(
+            _send_request(uuid4(), ctx, tid, VICTIM_TEXT), caller_did=None
+        )
+        await mgr.storage.update_task(tid, state="input-required")
+        before = await _snapshot(mgr.storage, tid)
+
+        resp = await mgr.send_message(
+            _send_request(uuid4(), ctx if same_ctx else uuid4(), tid), caller_did=ALICE
+        )
+        _assert_no_task_data(resp, tid, ctx, VICTIM_TEXT)
+        assert await _snapshot(mgr.storage, tid) == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send", "stream"])
+    async def test_foreign_terminal_task_leaks_nothing(self, backend_manager, method):
+        """D-S10/D-S11: a foreign terminal task gets the same bare not-found
+        as a live one: no state, no history, no 'terminal' hint."""
+        mgr = backend_manager
+        actx, atid = await _alice_task(mgr, state="completed")
+
+        build = _send_request if method == "send" else _stream_request
+        handler = mgr.send_message if method == "send" else mgr.stream_message
+        resp = await handler(build(uuid4(), uuid4(), atid), caller_did=BOB)
+
+        _assert_no_task_data(resp, atid, actx, VICTIM_TEXT, "completed", "terminal")
+        assert await _snapshot(mgr.storage, atid) == ("completed", 1)
