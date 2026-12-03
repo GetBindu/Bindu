@@ -44,10 +44,10 @@ export interface RegisterRetryOptions {
  * this retries that (and only that) with exponential backoff and jitter
  * (by default 4 attempts over about 3.5 s) before giving up.
  *
- * @param coreAddress - Bindu core gRPC address (e.g., "localhost:3774").
+ * @param coreAddress - Bindu core gRPC address (e.g., "127.0.0.1:3774").
  * @param configJson - Agent config as JSON string.
  * @param skills - Proto-compatible skill definitions.
- * @param callbackAddress - This SDK's AgentHandler address (e.g., "localhost:50052").
+ * @param callbackAddress - This SDK's AgentHandler address (e.g., "127.0.0.1:50052").
  * @param token - Bearer token sent as `authorization` metadata (see auth.ts).
  * @param retry - Retry policy for RESOURCE_EXHAUSTED.
  * @returns Registration result with agent_id, DID, and URL.

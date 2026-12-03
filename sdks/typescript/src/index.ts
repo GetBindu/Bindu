@@ -21,7 +21,14 @@ import * as fs from "fs";
 import * as path from "path";
 import * as yaml from "yaml" ;
 import { resolveCoreToken } from "./auth";
-import { CorePortInUseError, STOP_SIGNALS, launchCore } from "./core-launcher";
+import {
+  CorePortInUseError,
+  LOOPBACK_HOST,
+  STOP_SIGNALS,
+  addressPort,
+  launchCore,
+  normalizeCoreAddress,
+} from "./core-launcher";
 import { registerAgent, sendHeartbeat, unregisterAgent } from "./client";
 import { startAgentHandlerServer } from "./server";
 import type {
@@ -127,7 +134,9 @@ export async function bindufy(
   config: BinduConfig,
   handler: MessageHandler
 ): Promise<RegistrationResult> {
-  const coreAddress = config.coreAddress || "localhost:3774";
+  // 127.0.0.1, not "localhost": the core binds IPv4 loopback, and
+  // "localhost" may resolve to ::1, which can belong to another process.
+  const coreAddress = normalizeCoreAddress(config.coreAddress);
   const callbackPort = config.callbackPort || 0; // 0 = auto-assign
 
   // Determine the caller's directory for skill resolution
@@ -138,7 +147,7 @@ export async function bindufy(
   console.log("");
 
   // Step 1: Launch Bindu Python core (if not already running)
-  const grpcPort = parseInt(coreAddress.split(":")[1] || "3774");
+  const grpcPort = addressPort(coreAddress);
   const httpPort = config.deployment?.url
     ? parseInt(new URL(config.deployment.url).port || "3773")
     : 3773;
@@ -217,7 +226,9 @@ export async function bindufy(
   }
 
   // Step 5: Register with Bindu core
-  const callbackAddress = `localhost:${boundPort}`;
+  // The handler server binds 0.0.0.0 (IPv4); give the core the IPv4
+  // loopback address, which always reaches it.
+  const callbackAddress = `${LOOPBACK_HOST}:${boundPort}`;
   console.log(`  Registering with Bindu core at ${coreAddress}...`);
 
   const result = await registerAgent(

@@ -90,7 +90,10 @@ export interface BinduConfig {
   /** Execution cost for x402 payments. */
   execution_cost?: ExecutionCost | ExecutionCost[];
 
-  /** Bindu core gRPC address (default: "localhost:3774"). */
+  /**
+   * Bindu core gRPC address (default: "127.0.0.1:3774"). A host of
+   * "localhost" is dialed as 127.0.0.1.
+   */
   coreAddress?: string;
 
   /** Port for this SDK's AgentHandler server (default: auto-assigned). */

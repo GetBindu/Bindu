@@ -18,6 +18,8 @@ const {
   isPortOpen,
   launchCore,
   CorePortInUseError,
+  normalizeCoreAddress,
+  addressPort,
 } = require("../dist/core-launcher");
 const { registerAgent, sendHeartbeat, unregisterAgent } = require("../dist/client");
 
@@ -415,6 +417,102 @@ test("registerAgent does not retry other errors", async () => {
     await assert.rejects(registerAgent(core.address, "{}", [], "localhost:1", "wrong"));
     assert.equal(core.seen.length, 1);
   } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("the core address defaults to 127.0.0.1 and never dials 'localhost'", () => {
+  assert.equal(normalizeCoreAddress(undefined), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress(""), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("localhost:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("LocalHost:4000"), "127.0.0.1:4000");
+  assert.equal(normalizeCoreAddress("127.0.0.1:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("10.0.0.5:3774"), "10.0.0.5:3774");
+  assert.equal(normalizeCoreAddress("[::1]:3774"), "[::1]:3774");
+  assert.equal(addressPort("[::1]:3999"), 3999);
+  assert.equal(addressPort("127.0.0.1:4000"), 4000);
+});
+
+/** A raw TCP listener on [::1]:port that counts connections, or null. */
+async function ipv6Trap(port) {
+  const trap = { connections: 0, sockets: [] };
+  const server = net.createServer((sock) => {
+    trap.connections += 1;
+    trap.sockets.push(sock);
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen({ host: "::1", port, ipv6Only: true }, resolve);
+    });
+  } catch {
+    return null;
+  }
+  trap.close = () => {
+    trap.sockets.forEach((sock) => sock.destroy());
+    return new Promise((r) => server.close(r));
+  };
+  return trap;
+}
+
+test("isPortOpen probes 127.0.0.1, not whatever listens on [::1]", async (t) => {
+  const port = await freePort();
+  const trap = await ipv6Trap(port);
+  if (!trap) return t.skip("no IPv6 loopback");
+  try {
+    assert.equal(await isPortOpen(port), false);
+    assert.equal(trap.connections, 0);
+  } finally {
+    await trap.close();
+  }
+});
+
+test("bindufy('localhost:<port>') dials 127.0.0.1; a [::1] listener gets nothing", async (t) => {
+  const token = resolveCoreToken({});
+  const core = await startFakeCore(token);
+  const trap = await ipv6Trap(core.port);
+  if (!trap) {
+    core.server.forceShutdown();
+    return t.skip("no IPv6 loopback");
+  }
+  const script = `
+    require(${DIST}).bindufy({
+      author: "dev@example.com",
+      name: "loopback-agent",
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "localhost:${core.port}",
+    }, async () => "ok").then(() => console.log("READY"));
+  `;
+  const child = spawn(process.execPath, ["-e", script], {
+    env: { ...process.env, [CORE_TOKEN_ENV]: token },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (d) => (output += d));
+  child.stderr.on("data", (d) => (output += d));
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no READY:\n${output}`)), 15000);
+      child.stdout.on("data", () => {
+        if (output.includes("READY")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      child.once("exit", (code) => reject(new Error(`exited ${code}:\n${output}`)));
+    });
+    await new Promise((resolve) => {
+      child.once("exit", resolve);
+      child.kill("SIGTERM");
+    });
+    assert.equal(trap.connections, 0, "the [::1] listener was contacted");
+    const register = core.seen.find((s) => s.method.endsWith("/RegisterAgent"));
+    assert.ok(register, "the 127.0.0.1 core received the registration");
+    assert.equal(register.authorization, `Bearer ${token}`);
+    assert.match(register.request.grpc_callback_address, /^127\.0\.0\.1:\d+$/);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await trap.close();
     core.server.forceShutdown();
   }
 });

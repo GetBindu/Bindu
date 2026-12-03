@@ -15,6 +15,37 @@ import * as os from "os";
 import { CORE_TOKEN_ENV } from "./auth";
 
 /**
+ * The address the SDK uses for the core: IPv4 loopback, never the name
+ * `localhost`. The core binds 127.0.0.1, while `localhost` can resolve to
+ * `::1` first, which may belong to a different process. Dialing and probing
+ * 127.0.0.1 always reaches the core this SDK means.
+ */
+export const LOOPBACK_HOST = "127.0.0.1";
+
+/** Default core address. */
+export const DEFAULT_CORE_ADDRESS = `${LOOPBACK_HOST}:3774`;
+
+/**
+ * Return the address to dial for a configured core address.
+ *
+ * Unset → `127.0.0.1:3774`. A host of `localhost` (any case) becomes
+ * `127.0.0.1`, keeping the port. Other hosts are left alone.
+ */
+export function normalizeCoreAddress(address?: string): string {
+  if (!address) return DEFAULT_CORE_ADDRESS;
+  const match = address.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
+  if (!match) return address;
+  const host = match[1].toLowerCase() === "localhost" ? LOOPBACK_HOST : match[1];
+  return `${host}:${match[2]}`;
+}
+
+/** Port of a `host:port` address (3774 if none can be read). */
+export function addressPort(address: string): number {
+  const match = address.match(/:(\d+)$/);
+  return match ? parseInt(match[1], 10) : 3774;
+}
+
+/**
  * Signals that stop the SDK (and so its core). SIGHUP arrives when the
  * terminal closes, SIGQUIT on Ctrl+\. Windows has no SIGQUIT.
  */
@@ -31,7 +62,7 @@ export function signalExitCode(signal: NodeJS.Signals): number {
 /** Return true if something already accepts TCP connections on the port. */
 export function isPortOpen(
   port: number,
-  host: string = "localhost",
+  host: string = LOOPBACK_HOST,
   timeoutMs: number = 1000
 ): Promise<boolean> {
   return new Promise((resolve) => {
@@ -56,7 +87,7 @@ export function isPortOpen(
  */
 function waitForPort(
   port: number,
-  host: string = "localhost",
+  host: string = LOOPBACK_HOST,
   timeoutMs: number = 30000,
   stopped: () => boolean = () => false
 ): Promise<void> {
@@ -278,7 +309,7 @@ export async function launchCore(
   // Wait for the gRPC server to be ready, or for the child to die first.
   console.log(`Waiting for Bindu core gRPC on port ${grpcPort}...`);
   await Promise.race([
-    waitForPort(grpcPort, "localhost", 30000, () => exited),
+    waitForPort(grpcPort, LOOPBACK_HOST, 30000, () => exited),
     exitedEarly,
   ]);
   if (exited) {
