@@ -44,7 +44,12 @@ from bindu.common.protocol.types import (
 )
 
 from ...utils.logging import get_logger
-from ...utils.notifications import NotificationDeliveryError, NotificationService
+from ...utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    InvalidPushConfigError,
+    NotificationDeliveryError,
+    NotificationService,
+)
 
 if TYPE_CHECKING:
     from bindu.server.storage.base import Storage
@@ -55,6 +60,7 @@ logger = get_logger("pebbling.server.notifications.push_manager")
 JSONRPC_VERSION = "2.0"
 JSONRPC_INTERNAL_ERROR_CODE = -32001
 JSONRPC_PUSH_NOT_SUPPORTED_CODE = -32005
+JSONRPC_INVALID_PARAMS_CODE = -32602
 
 PUSH_NOT_SUPPORTED_MESSAGE = (
     "Push notifications are not supported by this server configuration. Please use polling to check task status. "
@@ -120,8 +126,13 @@ class PushNotificationManager:
         if not capabilities:
             return False
         if isinstance(capabilities, dict):
-            return bool(capabilities.get("push_notifications"))
-        return bool(getattr(capabilities, "push_notifications", False))
+            value = capabilities.get("push_notifications")
+        else:
+            value = getattr(capabilities, "push_notifications", False)
+        # Config loaded from env or files can carry "false" as a string.
+        if isinstance(value, str):
+            return value.strip().lower() in {"true", "1", "yes", "on"}
+        return bool(value)
 
     def get_global_webhook_config(self) -> PushNotificationConfig | None:
         """Get the global webhook configuration from the manifest.
@@ -183,18 +194,43 @@ class PushNotificationManager:
             sanitized["authentication"] = authentication
         return cast(PushNotificationConfig, sanitized)
 
+    async def validate_push_config(self, config: PushNotificationConfig) -> None:
+        """Check that *config* is an accepted webhook, without storing it.
+
+        Resolves the hostname off the event loop with a timeout.
+
+        Raises:
+            InvalidPushConfigError: If the config is not an accepted webhook.
+        """
+        await self.notification_service.resolve_config(
+            self._sanitize_push_config(config)
+        )
+
     async def register_push_config(
         self, task_id: uuid.UUID, config: PushNotificationConfig, persist: bool = False
     ) -> None:
         """Register a push notification configuration for a task.
 
+        Does nothing (beyond a warning) when the agent has push notifications
+        turned off: the config is neither resolved nor stored.
+
         Args:
             task_id: The task to register the config for
             config: The push notification configuration
             persist: If True, save to storage for long-running tasks
+
+        Raises:
+            InvalidPushConfigError: If the config is not an accepted webhook.
         """
+        if not self.is_push_supported():
+            logger.warning(
+                "Ignoring push notification config: push notifications are "
+                "disabled for this agent",
+                task_id=str(task_id),
+            )
+            return
         config_copy = self._sanitize_push_config(config)
-        self.notification_service.validate_config(config_copy)
+        await self.notification_service.resolve_config(config_copy)
         self._push_notification_configs[task_id] = config_copy
         self._notification_sequences.setdefault(task_id, 0)
 
@@ -502,11 +538,17 @@ class PushNotificationManager:
             await self.register_push_config(
                 task_id, push_config, persist=is_long_running
             )
-        except ValueError as exc:
+        except InvalidPushConfigError as exc:
+            logger.warning(
+                "Rejected push notification config",
+                task_id=str(task_id),
+                reason=str(exc),
+            )
             return self._jsonrpc_error(
                 SetTaskPushNotificationResponse,
                 request["id"],
-                f"Invalid push notification configuration: {exc}",
+                INVALID_PUSH_CONFIG_MESSAGE,
+                code=JSONRPC_INVALID_PARAMS_CODE,
             )
 
         logger.debug(

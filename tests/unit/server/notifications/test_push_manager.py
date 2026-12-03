@@ -1,12 +1,28 @@
 """Minimal tests for push notification manager."""
 
 from typing import cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 import pytest
 
 from bindu.common.protocol.types import PushNotificationConfig
 from bindu.server.notifications.push_manager import PushNotificationManager
+from bindu.utils.notifications import INVALID_PUSH_CONFIG_MESSAGE
+
+
+def _push_enabled_manager(**kwargs):
+    """A manager whose manifest turns push notifications on."""
+    manifest = Mock()
+    manifest.capabilities = {"push_notifications": True}
+    return PushNotificationManager(manifest=manifest, **kwargs)
+
+
+def _public_dns(address="93.184.216.34"):
+    """Patch the resolver so no test performs a real DNS lookup."""
+    return patch(
+        "socket.getaddrinfo",
+        return_value=[(2, 1, 6, "", (address, 0))],
+    )
 
 
 class TestPushNotificationManager:
@@ -244,14 +260,15 @@ class TestPushNotificationManager:
     @pytest.mark.asyncio
     async def test_register_push_config_in_memory(self):
         """Test registering push config in memory only."""
-        manager = PushNotificationManager()
+        manager = _push_enabled_manager()
         task_id = uuid4()
         config = cast(
             PushNotificationConfig,
             {"id": task_id, "url": "https://example.com/webhook"},
         )
 
-        await manager.register_push_config(task_id, config, persist=False)
+        with _public_dns():
+            await manager.register_push_config(task_id, config, persist=False)
 
         assert task_id in manager._push_notification_configs
         assert task_id in manager._notification_sequences
@@ -260,14 +277,15 @@ class TestPushNotificationManager:
     async def test_register_push_config_with_storage(self):
         """Test registering push config with storage persistence."""
         mock_storage = AsyncMock()
-        manager = PushNotificationManager(storage=mock_storage)
+        manager = _push_enabled_manager(storage=mock_storage)
         task_id = uuid4()
         config = cast(
             PushNotificationConfig,
             {"id": task_id, "url": "https://example.com/webhook"},
         )
 
-        await manager.register_push_config(task_id, config, persist=True)
+        with _public_dns():
+            await manager.register_push_config(task_id, config, persist=True)
 
         assert task_id in manager._push_notification_configs
         mock_storage.save_webhook_config.assert_called_once()
@@ -275,14 +293,15 @@ class TestPushNotificationManager:
     @pytest.mark.asyncio
     async def test_remove_push_config_in_memory(self):
         """Test removing push config from memory."""
-        manager = PushNotificationManager()
+        manager = _push_enabled_manager()
         task_id = uuid4()
         config = cast(
             PushNotificationConfig,
             {"id": task_id, "url": "https://example.com/webhook"},
         )
 
-        await manager.register_push_config(task_id, config, persist=False)
+        with _public_dns():
+            await manager.register_push_config(task_id, config, persist=False)
         removed = await manager.remove_push_config(task_id, delete_from_storage=False)
 
         assert removed is not None
@@ -293,14 +312,15 @@ class TestPushNotificationManager:
     async def test_remove_push_config_from_storage(self):
         """Test removing push config from storage."""
         mock_storage = AsyncMock()
-        manager = PushNotificationManager(storage=mock_storage)
+        manager = _push_enabled_manager(storage=mock_storage)
         task_id = uuid4()
         config = cast(
             PushNotificationConfig,
             {"id": task_id, "url": "https://example.com/webhook"},
         )
 
-        await manager.register_push_config(task_id, config, persist=True)
+        with _public_dns():
+            await manager.register_push_config(task_id, config, persist=True)
         await manager.remove_push_config(task_id, delete_from_storage=True)
 
         mock_storage.delete_webhook_config.assert_called_once_with(task_id)
@@ -418,3 +438,128 @@ class TestPushNotificationManager:
         error = Exception("Generic error")
 
         manager._log_notification_error("artifact", task_id, context_id, error)
+
+
+class TestPushConfigGuards:
+    """Capability and validation checks around push config registration."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("false", False),
+            ("False", False),
+            ("0", False),
+            ("", False),
+            ("true", True),
+            (" TRUE ", True),
+            (False, False),
+            (True, True),
+        ],
+    )
+    def test_is_push_supported_parses_string_values(self, value, expected):
+        """A capability of "false" (a non-empty string) means off, not on."""
+        manifest = Mock()
+        manifest.capabilities = {"push_notifications": value}
+        manager = PushNotificationManager(manifest=manifest)
+
+        assert manager.is_push_supported() is expected
+
+    @pytest.mark.asyncio
+    async def test_register_does_nothing_when_push_disabled(self):
+        """With push off, register neither resolves nor stores the config."""
+        mock_storage = AsyncMock()
+        manager = PushNotificationManager(storage=mock_storage)
+        task_id = uuid4()
+        config = cast(
+            PushNotificationConfig, {"id": task_id, "url": "http://hooks.example/h"}
+        )
+
+        with (
+            patch("socket.getaddrinfo") as mock_getaddrinfo,
+            patch("bindu.server.notifications.push_manager.logger") as mock_logger,
+        ):
+            await manager.register_push_config(task_id, config, persist=True)
+
+        mock_getaddrinfo.assert_not_called()
+        assert manager.get_push_config(task_id) is None
+        mock_storage.save_webhook_config.assert_not_called()
+        mock_logger.warning.assert_called_once()
+
+    @staticmethod
+    def _set_request(task_id, push_config):
+        return {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "tasks/pushNotificationConfig/set",
+            "params": {"id": task_id, "push_notification_config": push_config},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("push_config", "resolved"),
+        [
+            ({"url": "http://hooks.example/h"}, "169.254.169.254"),
+            ({"url": "http://hooks.example:0/h"}, "93.184.216.34"),
+            ({"url": "http://hooks.example:70000/h"}, "93.184.216.34"),
+            (
+                {"url": "http://hooks.example/h", "token": "a\r\nX-Injected: 1"},
+                "93.184.216.34",
+            ),
+            (
+                {"url": "http://hooks.example/h", "token": "caf\u00e9\u2603"},
+                "93.184.216.34",
+            ),
+        ],
+    )
+    async def test_set_rejects_with_generic_invalid_params(self, push_config, resolved):
+        """Bad configs get -32602 and a message that echoes no resolver detail."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+        config = {"id": uuid4(), **push_config}
+
+        async def task_loader(_task_id):
+            return {"id": task_id}
+
+        with _public_dns(resolved):
+            response = await manager.set_task_push_notification(
+                self._set_request(task_id, config), task_loader
+            )
+
+        assert response["error"]["code"] == -32602
+        assert response["error"]["message"] == INVALID_PUSH_CONFIG_MESSAGE
+        assert resolved not in str(response)
+        assert manager.get_push_config(task_id) is None
+
+    @pytest.mark.asyncio
+    async def test_set_with_push_disabled_errors_once(self):
+        """Push off: set returns the not-supported error and never registers."""
+        manager = PushNotificationManager()
+        task_id = uuid4()
+        with patch.object(manager, "register_push_config", AsyncMock()) as spy:
+            response = await manager.set_task_push_notification(
+                self._set_request(task_id, {"id": uuid4(), "url": "http://h.example/"}),
+                AsyncMock(return_value={"id": task_id}),
+            )
+
+        assert response["error"]["code"] == -32005
+        spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_set_accepts_valid_config(self):
+        """A valid config is stored and echoed back."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+
+        async def task_loader(_task_id):
+            return {"id": task_id}
+
+        with _public_dns():
+            response = await manager.set_task_push_notification(
+                self._set_request(
+                    task_id, {"id": uuid4(), "url": "https://hooks.example/h"}
+                ),
+                task_loader,
+            )
+
+        assert "error" not in response
+        assert manager.get_push_config(task_id) is not None
