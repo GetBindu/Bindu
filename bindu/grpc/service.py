@@ -15,9 +15,11 @@ ensuring DRY — there is exactly one place that handles agent setup.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
+import traceback
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
@@ -376,6 +378,33 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
 LOOPBACK_HOST = "127.0.0.1"
 
 
+def _failed_in_x402_setup(exc: BaseException) -> bool:
+    """Return True if the exception was raised inside x402 payment code."""
+    marker = f"{os.sep}x402{os.sep}"
+    return any(
+        marker in frame.f_code.co_filename
+        for frame, _ in traceback.walk_tb(exc.__traceback__)
+    )
+
+
+def describe_registration_failure(exc: BaseException) -> str:
+    """Short, actionable text for a registration that raised ``exc``.
+
+    A failure inside x402 payment setup (for example an unreachable
+    facilitator for a paid agent) is named as such, with the facilitator URL
+    the core is configured with; anything else is the exception text.
+    """
+    detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    if _failed_in_x402_setup(exc):
+        return (
+            "x402 payment setup failed while contacting the payment facilitator "
+            f"at {app_settings.x402.facilitator_url} ({detail}). Check "
+            "X402__FACILITATOR_URL on the core and that the core can reach it, "
+            "or register without execution_cost."
+        )
+    return str(exc)
+
+
 def _is_localhost_name(host: str) -> bool:
     """Return True for ``localhost``, ``localhost.``, ``x.localhost``, any case."""
     name = host.lower().rstrip(".")
@@ -721,11 +750,11 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except Exception as e:
                 self._stop_servers(servers)
                 self._remove_new_key_dir(key_dir, created_key_dir)
-                error_msg = f"Registration failed: {e}"
+                error_msg = f"Registration failed: {describe_registration_failure(e)}"
                 # The message may echo caller-supplied text (braces, line
                 # breaks): log it as a bounded repr through a "{}" argument,
                 # never as the format string; the traceback goes to debug.
-                logger.error("Registration failed: {}", safe_repr(str(e), 300))
+                logger.error("RegisterAgent failed: {}", safe_repr(error_msg, 400))
                 logger.opt(exception=True).debug("Registration failure traceback")
                 return agent_handler_pb2.RegisterAgentResponse(
                     success=False, error=error_msg

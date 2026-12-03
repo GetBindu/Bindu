@@ -1202,6 +1202,56 @@ def _app_with_startup(behaviour: str) -> Any:
     return Starlette(lifespan=lifespan)
 
 
+class TestPaidRegistrationFailure:
+    """A paid agent whose facilitator is unreachable gets a clear error."""
+
+    def test_unreachable_facilitator_is_named(
+        self,
+        workdir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        real_core_settings: None,
+        real_servers: list[Any],
+    ) -> None:
+        """Real _bindufy_core, facilitator on a closed loopback port."""
+        facilitator = f"http://127.0.0.1:{_free_port()}"
+        monkeypatch.setattr(app_settings.x402, "facilitator_url", facilitator)
+        config = {
+            "author": "dev@example.com",
+            "name": "paid-agent",
+            "deployment": {"url": f"http://127.0.0.1:{_free_port()}", "expose": True},
+            "telemetry": False,
+            "execution_cost": {"amount": "0.01", "pay_to_address": "0x" + "1" * 40},
+        }
+        registry = AgentRegistry()
+        response = BinduServiceImpl(registry).RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=json.dumps(config), grpc_callback_address="127.0.0.1:1"
+            ),
+            MagicMock(),
+        )
+        assert response.success is False
+        assert "x402 payment setup failed" in response.error
+        assert facilitator in response.error
+        assert "X402__FACILITATOR_URL" in response.error
+        assert "ConnectError" in response.error
+        assert len(registry) == 0
+        assert real_servers == []
+        assert not (workdir / ".bindu" / "agents" / "paid-agent").exists()
+
+    def test_other_failures_keep_their_message(self, workdir: Path) -> None:
+        """Failures outside x402 code are reported unchanged."""
+        with patch(
+            "bindu.penguin.bindufy._bindufy_core",
+            side_effect=ValueError("Missing required config field(s): deployment.url"),
+        ):
+            response = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+                _register_request(name="ok"), MagicMock()
+            )
+        assert response.error == (
+            "Registration failed: Missing required config field(s): deployment.url"
+        )
+
+
 class TestAgentHttpStartup:
     """RegisterAgent answers only after the agent's HTTP server is serving."""
 
