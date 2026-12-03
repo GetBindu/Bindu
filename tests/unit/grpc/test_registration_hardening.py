@@ -823,12 +823,7 @@ def real_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Any]]:
     monkeypatch.setattr(bindufy_module, "_start_background_server", spy)
     yield started
     for server in started:
-        server.should_exit = True
-    deadline = time.monotonic() + 5
-    while any(_listening(s.config.port) for s in started):
-        if time.monotonic() > deadline:
-            break
-        time.sleep(0.05)
+        server.stop(timeout=5)
 
 
 def _listening(port: int) -> bool:
@@ -1005,6 +1000,189 @@ class TestCoreLevelConfigRealCore:
         assert (workdir / ".bindu" / "agents" / "ts-agent").is_dir()
 
 
+def _start_handler(label: str) -> tuple[grpc.Server, int]:
+    """A real in-process SDK AgentHandler answering ``from-<label>``."""
+    from concurrent import futures
+
+    class Handler(agent_handler_pb2_grpc.AgentHandlerServicer):
+        def HandleMessages(self, request: Any, context: Any) -> Any:
+            return agent_handler_pb2.HandleResponse(content=f"from-{label}")
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    agent_handler_pb2_grpc.add_AgentHandlerServicer_to_server(Handler(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    return server, port
+
+
+def _a2a_reply(http_port: int) -> list[str]:
+    """Send one A2A message to the agent and return its artifact texts."""
+    import uuid
+
+    import httpx
+
+    task_id, context_id = str(uuid.uuid4()), str(uuid.uuid4())
+    url = f"http://127.0.0.1:{http_port}/"
+    body = {
+        "jsonrpc": "2.0",
+        "method": "message/send",
+        "id": str(uuid.uuid4()),
+        "params": {
+            "message": {
+                "role": "user",
+                "kind": "message",
+                "parts": [{"kind": "text", "text": "hello"}],
+                "messageId": str(uuid.uuid4()),
+                "contextId": context_id,
+                "taskId": task_id,
+            },
+            "configuration": {"acceptedOutputModes": ["text/plain"]},
+        },
+    }
+    assert httpx.post(url, json=body, timeout=10).status_code == 200
+    result: dict[str, Any] = {}
+    for _ in range(100):
+        result = (
+            httpx.post(
+                url,
+                json={
+                    "jsonrpc": "2.0",
+                    "method": "tasks/get",
+                    "id": str(uuid.uuid4()),
+                    "params": {"taskId": task_id},
+                },
+                timeout=10,
+            )
+            .json()
+            .get("result", {})
+        )
+        if result.get("status", {}).get("state") in ("completed", "failed"):
+            break
+        time.sleep(0.1)
+    return [
+        part.get("text")
+        for artifact in result.get("artifacts", [])
+        for part in artifact.get("parts", [])
+        if part.get("kind") == "text"
+    ]
+
+
+class TestAgentLifecycleRealCore:
+    """Real _bindufy_core, real uvicorn, real SDK handler servers.
+
+    A long-running core must let the same agent come back: after an
+    unregister, and after an SDK restart on a new callback port.
+    """
+
+    def _register(
+        self, service: BinduServiceImpl, callback_port: int, http_port: int
+    ) -> Any:
+        config = {
+            "author": "dev@example.com",
+            "name": "lifecycle-agent",
+            "deployment": {"url": f"http://127.0.0.1:{http_port}", "expose": True},
+            "telemetry": False,
+        }
+        return service.RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=json.dumps(config),
+                grpc_callback_address=f"127.0.0.1:{callback_port}",
+            ),
+            MagicMock(),
+        )
+
+    def test_unregister_then_register_again(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """Unregister stops the listener; registering again reaches the new SDK."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            first = self._register(service, port_a, http_port)
+            assert first.success is True, first.error
+            assert _a2a_reply(http_port) == ["from-A"]
+
+            un = service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                MagicMock(),
+            )
+            assert un.success is True
+            assert not _listening(http_port), "unregister left the HTTP server up"
+            assert len(registry) == 0
+
+            second = self._register(service, port_b, http_port)
+            assert second.success is True, second.error
+            assert second.agent_id == first.agent_id
+            assert _a2a_reply(http_port) == ["from-B"]
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_restart_from_new_callback_without_unregister(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """Same author re-registers from a new port: old server stops, new one serves."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            assert self._register(service, port_a, http_port).success
+            assert _a2a_reply(http_port) == ["from-A"]
+
+            again = self._register(service, port_b, http_port)
+            assert again.success is True, again.error
+            entry = registry.get(again.agent_id)
+            assert entry is not None
+            assert entry.grpc_callback_address == f"127.0.0.1:{port_b}"
+            assert len(registry) == 1
+            assert _a2a_reply(http_port) == ["from-B"]
+            assert not real_servers[0].thread.is_alive(), "old server still running"
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_failed_replacement_leaves_agent_unregistered(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """A replacement that cannot start: agent unregistered, keys kept."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        try:
+            assert self._register(service, port_a, http_port).success
+            key_dir = workdir / ".bindu" / "agents" / "lifecycle-agent"
+            keys_before = {
+                p.relative_to(key_dir): p.read_bytes()
+                for p in key_dir.rglob("*")
+                if p.is_file()
+            }
+            assert keys_before
+
+            with patch(
+                "bindu.server.BinduApplication",
+                side_effect=lambda **kwargs: _app_with_startup("raise"),
+            ):
+                failed = self._register(service, port_a, http_port)
+            assert failed.success is False
+            assert "failed to start" in failed.error
+            assert len(registry) == 0
+            assert not _listening(http_port)
+            keys_after = {
+                p.relative_to(key_dir): p.read_bytes()
+                for p in key_dir.rglob("*")
+                if p.is_file()
+            }
+            assert keys_after == keys_before
+        finally:
+            handler_a.stop(grace=None)
+
+
 def _app_with_startup(behaviour: str) -> Any:
     """A tiny ASGI app whose lifespan startup succeeds, raises, or hangs."""
     from contextlib import asynccontextmanager
@@ -1038,12 +1216,13 @@ class TestAgentHttpStartup:
     def test_successful_start_returns_a_serving_server(self) -> None:
         """Returns only once the port accepts connections."""
         port = _free_port()
-        server = self._start(_app_with_startup("ok"), port)
+        handle = self._start(_app_with_startup("ok"), port)
         try:
-            assert server.started
+            assert handle.server.started
             assert _listening(port)
         finally:
-            server.should_exit = True
+            assert handle.stop(timeout=5)
+        assert not _listening(port)
 
     def test_startup_error_raises(self) -> None:
         """An application whose startup raises -> RuntimeError, nothing listens."""
@@ -1457,7 +1636,7 @@ class TestCollisions:
         assert entry.grpc_callback_address == "127.0.0.1:50053"
         assert len(registry) == 1
         assert any(
-            "callback moved from '127.0.0.1:50052' to '127.0.0.1:50053'" in line
+            "callback '127.0.0.1:50052' -> '127.0.0.1:50053'" in line
             for line in log_lines
         )
 
@@ -1871,6 +2050,35 @@ class TestCallerValuesInLogs:
         assert safe_repr("a\nb") == "'a\\nb'"
         assert len(safe_repr("x" * 1000)) == 123
 
+    def test_version_with_line_break_is_logged_escaped(
+        self,
+        workdir: Path,
+        log_lines: list[str],
+        real_core_settings: None,
+        real_servers: list[Any],
+    ) -> None:
+        """Real _bindufy_core: a CR/LF in version never starts a log line."""
+        response, _, _ = _register_config(
+            BinduServiceImpl(AgentRegistry()), {"author": "a@example.com", "name": "v"}
+        )  # warm-up with the fake core (keeps imports out of the timing)
+        assert response.success
+        config = {
+            "author": "dev@example.com",
+            "name": "version-agent",
+            "version": "1.0" + FAKE,
+            "deployment": {"url": f"http://127.0.0.1:{_free_port()}", "expose": True},
+            "telemetry": False,
+        }
+        real = BinduServiceImpl(AgentRegistry()).RegisterAgent(
+            agent_handler_pb2.RegisterAgentRequest(
+                config_json=json.dumps(config), grpc_callback_address="127.0.0.1:1"
+            ),
+            MagicMock(),
+        )
+        assert real.success is True, real.error
+        assert any("Creating agent manifest" in line for line in log_lines)
+        self._assert_no_forged_line(log_lines)
+
 
 class TestAuthorAndExecutionCost:
     """Values that reach the DID or x402 log lines must be single-line."""
@@ -1928,11 +2136,20 @@ class TestLoopbackCallback:
         [
             ("localhost:50052", "127.0.0.1:50052"),
             ("LocalHost:1", "127.0.0.1:1"),
+            ("localhost.:2", "127.0.0.1:2"),
+            ("LOCALHOST.:3", "127.0.0.1:3"),
             ("dns:///localhost:7", "127.0.0.1:7"),
+            ("dns:localhost:8", "127.0.0.1:8"),
+            ("DNS:///localhost.:9", "127.0.0.1:9"),
+            ("dns://8.8.8.8/localhost:10", "127.0.0.1:10"),
+            ("agent.localhost:11", "127.0.0.1:11"),
+            ("localhost", "127.0.0.1"),
+            ("dns:localhost", "127.0.0.1"),
             ("127.0.0.1:50052", "127.0.0.1:50052"),
             ("[::1]:50052", "[::1]:50052"),
             ("10.0.0.5:50052", "10.0.0.5:50052"),
-            ("localhost", "localhost"),
+            ("notlocalhost:1", "notlocalhost:1"),
+            ("ipv4:127.0.0.1:1", "ipv4:127.0.0.1:1"),
             ("localhost:abc", "localhost:abc"),
         ],
     )
@@ -1953,15 +2170,26 @@ class TestLoopbackCallback:
         assert entry is not None
         assert entry.grpc_callback_address == "127.0.0.1:5005"
 
-    def test_ipv6_listener_on_callback_port_gets_nothing(self) -> None:
-        """A process on [::1]:<port> is never contacted for a localhost callback."""
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "localhost:{port}",
+            "localhost.:{port}",
+            "LOCALHOST:{port}",
+            "dns:///localhost:{port}",
+            "dns:localhost:{port}",
+            "dns:///localhost.:{port}",
+        ],
+    )
+    def test_ipv6_listener_on_callback_port_gets_nothing(self, spelling: str) -> None:
+        """A process on [::1]:<port> is never contacted, however localhost is spelled."""
         trap = _ipv6_loopback_listener()
         if trap is None:
             pytest.skip("no IPv6 loopback")
         port = trap.getsockname()[1]
         connections = 0
         try:
-            target = normalize_callback_address(f"localhost:{port}")
+            target = normalize_callback_address(spelling.format(port=port))
             channel = grpc.insecure_channel(target)
             with pytest.raises(grpc.FutureTimeoutError):
                 grpc.channel_ready_future(channel).result(timeout=1)

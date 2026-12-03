@@ -14,7 +14,7 @@ import threading
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from bindu.utils.logging import get_logger
 
@@ -68,6 +68,8 @@ class RegisteredAgent:
         manifest: The AgentManifest created during registration.
         name: Agent name (also its key folder under ``.bindu/agents``).
         author: Agent author from the registration config.
+        server: Handle of the agent's HTTP server (BackgroundServer), when
+            the core started one; stopped on unregister or replacement.
         registered_at: UTC timestamp when the agent was registered.
         last_heartbeat: UTC timestamp of the last heartbeat received.
     """
@@ -77,6 +79,7 @@ class RegisteredAgent:
     manifest: AgentManifest
     name: str | None = None
     author: str | None = None
+    server: Any = None
     registered_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_heartbeat: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -172,6 +175,7 @@ class AgentRegistry:
         manifest: AgentManifest,
         name: str | None = None,
         author: str | None = None,
+        server: Any = None,
     ) -> RegisteredAgent:
         """Register a remote agent, replacing earlier entries for it.
 
@@ -185,6 +189,7 @@ class AgentRegistry:
             manifest: AgentManifest created during registration.
             name: Agent name; checked for collisions with live agents.
             author: Agent author; must match a live entry it replaces.
+            server: Handle of the agent's HTTP server, if any.
 
         Returns:
             The RegisteredAgent entry.
@@ -199,6 +204,7 @@ class AgentRegistry:
             manifest=manifest,
             name=name,
             author=author,
+            server=server,
         )
         replaced: list[RegisteredAgent] = []
         with self._lock:
@@ -234,6 +240,21 @@ class AgentRegistry:
             f"{safe_repr(grpc_callback_address)}"
         )
         return entry
+
+    def matching(self, agent_id: str, name: str | None) -> list[RegisteredAgent]:
+        """Return entries that share this agent_id or (case-folded) name."""
+        wanted = name_key(name) if name is not None else None
+        with self._lock:
+            return [
+                e
+                for e in self._agents.values()
+                if e.agent_id == agent_id
+                or (
+                    wanted is not None
+                    and e.name is not None
+                    and name_key(e.name) == wanted
+                )
+            ]
 
     def get(self, agent_id: str) -> RegisteredAgent | None:
         """Look up a registered agent by ID.

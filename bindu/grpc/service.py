@@ -376,19 +376,40 @@ def resolve_agent_key_dir(agent_name: Any) -> Path:
 LOOPBACK_HOST = "127.0.0.1"
 
 
-def normalize_callback_address(address: str) -> str:
-    """Dial a ``localhost`` callback as ``127.0.0.1``, keeping the port.
+def _is_localhost_name(host: str) -> bool:
+    """Return True for ``localhost``, ``localhost.``, ``x.localhost``, any case."""
+    name = host.lower().rstrip(".")
+    return name == "localhost" or name.endswith(".localhost")
 
-    SDK handler servers listen on IPv4 (0.0.0.0). ``localhost`` can resolve
-    to ``::1`` first, which may belong to a different process, so the core
-    dials the IPv4 loopback address the SDK actually listens on. Other
-    addresses are returned unchanged. A ``dns:///`` prefix is accepted.
+
+def normalize_callback_address(address: str) -> str:
+    """Dial a callback that names ``localhost`` as ``127.0.0.1``, same port.
+
+    SDK handler servers listen on IPv4 (0.0.0.0). The name ``localhost`` can
+    resolve to ``::1`` first, which may belong to a different process, so the
+    core dials the IPv4 loopback address instead. Accepted spellings: a
+    ``dns:`` / ``dns:///`` / ``dns://<authority>/`` scheme, a trailing dot,
+    any case, ``*.localhost``, with or without a port. Anything else
+    (other hosts, IPv6 literals, ``ipv4:``/``unix:`` targets) is returned
+    unchanged.
     """
-    prefix = "dns:///" if address.startswith("dns:///") else ""
-    host, sep, port = address[len(prefix) :].rpartition(":")
-    if sep and port.isdigit() and host.lower() == "localhost":
-        return f"{LOOPBACK_HOST}:{port}"
-    return address
+    rest = address
+    if rest.lower().startswith("dns:"):
+        rest = rest[len("dns:") :]
+        if rest.startswith("//"):  # dns://[authority]/host[:port]
+            rest = rest[2:]
+            rest = rest.split("/", 1)[1] if "/" in rest else ""
+    if rest.startswith("["):
+        return address
+    if ":" in rest:
+        host, _, port = rest.rpartition(":")
+        if not port.isdigit():
+            return address
+    else:
+        host, port = rest, ""
+    if not _is_localhost_name(host):
+        return address
+    return f"{LOOPBACK_HOST}:{port}" if port else LOOPBACK_HOST
 
 
 def _validate_author(author: Any) -> None:
@@ -622,7 +643,21 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except RegistrationConflictError as e:
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
 
+            # 3b. Same agent again (same author, or a stale entry): retire the
+            #     previous registration first, so its HTTP server frees the
+            #     port before the new one starts. If the new start then fails,
+            #     the agent stays unregistered rather than half-registered.
+            for old in self.registry.matching(agent_id, agent_name):
+                logger.info(
+                    f"Replacing agent {safe_repr(old.agent_id)} (callback "
+                    f"{safe_repr(old.grpc_callback_address)} -> {safe_repr(callback)}): "
+                    "stopping its previous registration"
+                )
+                self.registry.unregister(old.agent_id)
+                self._retire(old)
+
             created_key_dir = not key_dir.exists()
+            servers: list[Any] = []
             try:
                 # 4. Convert proto skills to inline dicts
                 skills = _proto_skills_to_dicts(list(request.skills))
@@ -653,6 +688,7 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     # Registrant metadata stays data (agent card extra_data);
                     # it is never set as attributes on the manifest.
                     extra_metadata_as_attributes=False,
+                    on_server_started=servers.append,
                 )
 
                 # 8. Register in our registry
@@ -662,6 +698,7 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     manifest=manifest,
                     name=agent_name,
                     author=author,
+                    server=servers[0] if servers else None,
                 )
 
                 logger.info(
@@ -678,9 +715,11 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 )
 
             except RegistrationConflictError as e:
+                self._stop_servers(servers)
                 self._remove_new_key_dir(key_dir, created_key_dir)
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
             except Exception as e:
+                self._stop_servers(servers)
                 self._remove_new_key_dir(key_dir, created_key_dir)
                 error_msg = f"Registration failed: {e}"
                 # The message may echo caller-supplied text (braces, line
@@ -691,6 +730,26 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                 return agent_handler_pb2.RegisterAgentResponse(
                     success=False, error=error_msg
                 )
+
+    @staticmethod
+    def _stop_servers(servers: list[Any]) -> None:
+        """Stop HTTP servers a failed registration had already started."""
+        for server in servers:
+            server.stop()
+
+    @staticmethod
+    def _retire(entry: Any) -> None:
+        """Release what a registry entry holds: its gRPC client and HTTP server.
+
+        The entry must already be out of the registry. Stopping the server
+        is bounded (see BackgroundServer.stop) and frees the agent's port.
+        """
+        run = getattr(entry.manifest, "run", None)
+        close_fn = getattr(run, "close", None)
+        if callable(close_fn):
+            close_fn()
+        if entry.server is not None:
+            entry.server.stop()
 
     @staticmethod
     def _remove_new_key_dir(key_dir: Path, created: bool) -> None:
@@ -753,8 +812,8 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
 
         There is no per-agent ownership check: like every RPC on this port,
         unregistering is an administrator action (see the class docstring).
-        SDKs call it on shutdown so a restart is not held up by their old
-        entry.
+        The agent's HTTP server is stopped too, so the same agent can be
+        registered again on its port. SDKs call this on shutdown.
 
         Args:
             request: UnregisterAgentRequest with agent_id.
@@ -763,13 +822,12 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         Returns:
             UnregisterAgentResponse with success status.
         """
-        # Close the GrpcAgentClient connection if it exists
+        # Remove the entry, then close its gRPC client and stop its HTTP
+        # server (bounded), so the agent's port is free for a new start.
         entry = self.registry.get(request.agent_id)
-        if entry and hasattr(entry.manifest.run, "close"):
-            close_fn = getattr(entry.manifest.run, "close")
-            close_fn()
-
         removed = self.registry.unregister(request.agent_id)
+        if entry is not None:
+            self._retire(entry)
         if removed:
             logger.info(
                 f"Agent {safe_repr(request.agent_id)} unregistered successfully"
