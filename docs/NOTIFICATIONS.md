@@ -199,19 +199,30 @@ IPv6 link-local addresses (`fe80::/10`) are skipped rather than rejected, becaus
 
 A rejected config gets JSON-RPC error `-32602` with a generic message: the resolver's output and the resolved address stay in your logs. On `message/send`, the check runs before the task is stored, so a rejected webhook leaves no task behind.
 
-**Webhook work has its own small thread pool.** Lookups and deliveries don't use the event loop's default executor, so a slow DNS server can't hold up the rest of the agent. Each agent process runs at most **4 webhook lookups and 4 deliveries at once**. A lookup that times out keeps its slot until the resolver actually gives up. When every slot is taken:
+**How DNS lookups are shared.** Webhook lookups run on their own threads, not on the event loop's default executor, so a slow DNS server can't hold up the rest of the agent. An IP-literal URL (`http://127.0.0.1:3787/...`) skips the lookup entirely. For names, each agent process allows:
 
-- New registrations are refused at once with JSON-RPC error `-32603` and a "retry later" message, instead of waiting in a queue.
-- An event that can't get a delivery slot is dropped and logged.
+- **16 lookups at once in total, and 4 at once per destination domain** (the last two labels of the hostname, so `a.slow.example` and `b.slow.example` share one allowance) **and per authenticated caller.** A lookup waits up to 2 seconds for a free slot before it is refused.
+- **A 5 second limit per lookup.** The caller gets its error and its slot back at 5 seconds. The OS resolver can't be interrupted, though, so its thread keeps running in the background until the resolver gives up (often 20–30 seconds).
+- **At most 2 of those background threads per domain or caller.** Past that, new lookups for that domain or caller are refused at once, so one slow domain or caller can't take the slots everyone else needs.
+- **At most 48 resolver threads per process.** If that limit is ever reached, new lookups for names are refused at once until a stuck thread returns. IP-literal URLs keep working.
 
-**What Bindu does on every delivery.** Each event is sent like this:
+A refused lookup at registration gets JSON-RPC error `-32603` with a "retry later" message. Nothing is stored.
+
+**How events are delivered.** Your agent's task execution never waits for a webhook. When a task changes state or produces an artifact, the event goes into that task's queue and the worker moves on. A background sender then delivers each task's events **in the order they were produced**, one at a time per task:
+
+- **Slots are shared fairly.** At most 16 deliveries run at once across all task webhooks, and at most **2 of them per destination host**. An event waits in its queue until its host has a free slot, so a slow or stalled receiver only delays its own events.
+- **The operator's global webhook has 2 reserved slots** that task webhooks can't use.
+- **Final events are retried.** If a terminal status (`completed`, `failed`, …) or a complete artifact can't be delivered for a temporary reason (no answer, a 5xx, a 429, a DNS failure, or a full lookup allowance), it is retried twice, after 0.5 and 2 seconds. A `4xx` or a refused address isn't retried.
+- **Intermediate events may be dropped.** Intermediate events (`working`, streamed artifact chunks) get one attempt. A destination host can have at most 256 events queued. Past that, new intermediate events for that host are dropped, and the log gets one warning line naming the host and how many were dropped. Final events are still queued, up to a limit of 4,096 queued events per process.
+- **Shutdown doesn't hang.** When the server stops, events still queued are cancelled with the event loop. If you embed Bindu, call `PushNotificationManager.aclose()` first: it lets queued events go out for up to 5 seconds, then cancels the rest and logs how many weren't delivered. Delivery and lookup threads are daemon threads, so even one stuck in the OS resolver can't keep the process from exiting.
+
+**Each delivery attempt** works like this:
 
 1. The hostname is resolved again (5 second limit), and every address is checked against the same rules.
 2. Bindu connects straight to the address it just checked, for that one POST, so a DNS answer that changes between the check and the connection can't redirect it.
 3. Redirects are never followed. A `302` is logged as a failed delivery.
-4. Each event gets **one attempt**. There are no retries.
-5. Each socket operation times out after 5 seconds, and the whole delivery (lookup, connect, TLS, request and response) is cut off after 10 seconds of wall-clock time. A receiver that trickles one byte at a time is disconnected at the 10 second mark.
-6. If the response isn't a `2xx`, Bindu reads at most 4 KB of its body for the log.
+4. Each socket operation times out after 5 seconds, and the whole attempt (lookup, connect, TLS, request and response) is cut off after 10 seconds of wall-clock time. A receiver that trickles one byte at a time is disconnected at the 10 second mark.
+5. If the response isn't a `2xx`, Bindu reads at most 4 KB of its body for the log.
 
 **What Bindu allows on purpose.** Loopback (`127.0.0.0/8`, `::1`) and private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are allowed. The operator inbox receives webhooks at `http://127.0.0.1:3787`, and many single-tenant deployments run their receiver on a private network. The A2A v1.0 spec suggests rejecting these ranges. Bindu doesn't, because doing so would break the inbox.
 
