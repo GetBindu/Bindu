@@ -374,15 +374,24 @@ async def _running_manager(backend):
 WORKER_BACKENDS = ["memory", "postgres"]
 
 
-@pytest.fixture(autouse=True)
-def _no_dns(monkeypatch):
-    """Fail any name lookup other than localhost or an IP literal, so these
-    tests never depend on (or leak to) a real resolver."""
+def _database_host(url: str | None) -> str | None:
+    """Host named in the test database URL, if any."""
+    if not url:
+        return None
+    from sqlalchemy.engine import make_url
+
+    return make_url(url).host
+
+
+def _install_dns_guard(monkeypatch, database_url: str | None) -> None:
+    """Fail any name lookup other than localhost, an IP literal or the host
+    of ``database_url``."""
     real_getaddrinfo = socket.getaddrinfo
+    allowed = {None, "localhost", _database_host(database_url)}
 
     def guarded(host, *args, **kwargs):
         name = host.decode() if isinstance(host, bytes) else host
-        if name not in (None, "localhost"):
+        if name not in allowed:
             try:
                 ipaddress.ip_address(name)
             except ValueError:
@@ -392,10 +401,47 @@ def _no_dns(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", guarded)
 
 
+@pytest.fixture(autouse=True)
+def _no_dns(monkeypatch):
+    """Keep these tests off the real resolver, except for the configured
+    test database host."""
+    _install_dns_guard(monkeypatch, POSTGRES_TEST_URL)
+
+
 def test_dns_guard_blocks_name_lookups():
     with pytest.raises(AssertionError, match="unexpected DNS lookup"):
         socket.getaddrinfo("hooks.example", 443)
-    assert socket.getaddrinfo("127.0.0.1", 443)
+
+
+@pytest.mark.parametrize(
+    "url,host",
+    [
+        (
+            "postgresql+asyncpg://u:p@db.internal:5432/x",
+            "db.internal",
+        ),  # pragma: allowlist secret
+        ("postgresql+asyncpg://u@127.0.0.1:3841/x", "127.0.0.1"),
+        (None, None),
+    ],
+)
+def test_database_host_parsed_from_url(url, host):
+    assert _database_host(url) == host
+
+
+def test_dns_guard_allows_only_the_configured_database_host(monkeypatch):
+    """With a hostname in the test database URL, that one name resolves and
+    every other name is still refused."""
+    calls = []
+    with monkeypatch.context() as inner:
+        inner.setattr(
+            socket, "getaddrinfo", lambda host, *a, **kw: calls.append(host) or []
+        )
+        _install_dns_guard(inner, "postgresql+asyncpg://u@db.internal:5432/x")
+        socket.getaddrinfo("db.internal", 5432)
+        socket.getaddrinfo(b"db.internal", 5432)
+        with pytest.raises(AssertionError, match="unexpected DNS lookup"):
+            socket.getaddrinfo("hooks.example", 443)
+    assert calls == ["db.internal", b"db.internal"]
 
 
 async def _wait_for_state(storage, task_id, state):
