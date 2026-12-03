@@ -81,6 +81,17 @@ class LogThrottle:
             self._windows.clear()
 
 
+#: Collision refusals can be triggered in a loop: one line per 10 s.
+_THROTTLED = LogThrottle(logger)
+
+
+#: How long the core remembers that a callback was replaced, so a replaced
+#: process gets "replaced" (and stops) instead of "unknown agent" (and
+#: registers again) even after its replacement has unregistered.
+REPLACED_MEMORY = timedelta(minutes=10)
+MAX_REPLACED_ENTRIES = 1024
+
+
 class RegistrationConflictError(Exception):
     """A live agent with a different author already holds this name or id."""
 
@@ -133,6 +144,8 @@ class AgentRegistry:
     def __init__(self) -> None:  # noqa: D107
         self._agents: dict[str, RegisteredAgent] = {}
         self._lock = threading.Lock()
+        # (agent_id, callback) -> when a newer registration replaced it.
+        self._replaced: dict[tuple[str, str], datetime] = {}
 
     def _is_live(self, entry: RegisteredAgent, now: datetime) -> bool:
         return now - entry.last_heartbeat < LIVE_HEARTBEAT_WINDOW
@@ -187,6 +200,31 @@ class AgentRegistry:
         if conflict is not None:
             self._refuse(agent_id, grpc_callback_address, name, conflict)
 
+    def was_replaced(self, agent_id: str, grpc_callback_address: str) -> bool:
+        """Return True if a newer registration replaced this callback recently.
+
+        "Recently" means within REPLACED_MEMORY.
+        """
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            when = self._replaced.get((agent_id, grpc_callback_address))
+            if when is None:
+                return False
+            if now - when > REPLACED_MEMORY:
+                self._replaced.pop((agent_id, grpc_callback_address), None)
+                return False
+            return True
+
+    def _remember_replaced_locked(self, agent_id: str, callback: str) -> None:
+        now = datetime.now(timezone.utc)
+        for key, when in list(self._replaced.items()):
+            if now - when > REPLACED_MEMORY:
+                self._replaced.pop(key, None)
+        while len(self._replaced) >= MAX_REPLACED_ENTRIES:
+            oldest = min(self._replaced, key=self._replaced.__getitem__)
+            self._replaced.pop(oldest, None)
+        self._replaced[(agent_id, callback)] = now
+
     @staticmethod
     def _refuse(
         agent_id: str,
@@ -194,12 +232,13 @@ class AgentRegistry:
         name: str | None,
         conflict: RegisteredAgent,
     ) -> NoReturn:
-        logger.warning(
+        _THROTTLED.warning(
+            "conflict",
             f"Refused registration of agent {safe_repr(name)} (id={safe_repr(agent_id)}, "
             f"callback={safe_repr(grpc_callback_address)}): agent "
             f"{safe_repr(conflict.name)} (id={safe_repr(conflict.agent_id)}, "
             f"callback={safe_repr(conflict.grpc_callback_address)}) "
-            "is live with a different author"
+            "is live with a different author",
         )
         raise RegistrationConflictError(
             f"Agent name or id is already registered by a live agent "
@@ -257,6 +296,12 @@ class AgentRegistry:
                     )
                     if old.agent_id == agent_id or same_name:
                         replaced.append(self._agents.pop(old.agent_id))
+                        if old.grpc_callback_address != grpc_callback_address:
+                            self._remember_replaced_locked(
+                                old.agent_id, old.grpc_callback_address
+                            )
+                # Registering from a callback clears an old "replaced" mark.
+                self._replaced.pop((agent_id, grpc_callback_address), None)
                 self._agents[agent_id] = entry
         if conflict is not None:
             self._refuse(agent_id, grpc_callback_address, name, conflict)

@@ -428,10 +428,23 @@ def describe_registration_failure(exc: BaseException) -> str:
     return str(exc)
 
 
+#: Host names that mean "this machine" (some resolve to ::1 by definition).
+_LOCAL_HOST_NAMES = frozenset(
+    {
+        "localhost",
+        "localhost6",
+        "ip6-localhost",
+        "ip6-loopback",
+        "localhost.localdomain",
+        "localhost6.localdomain6",
+    }
+)
+
+
 def _is_localhost_name(host: str) -> bool:
-    """Return True for ``localhost``, ``localhost.``, ``x.localhost``, any case."""
+    """Return True for localhost names, ``x.localhost``, a trailing dot, any case."""
     name = host.lower().rstrip(".")
-    return name == "localhost" or name.endswith(".localhost")
+    return name in _LOCAL_HOST_NAMES or name.endswith(".localhost")
 
 
 #: Metadata key under which new SDKs send the callback address they
@@ -536,11 +549,11 @@ def _expected_agent_id(config: dict) -> str:
     Uses the same rule as ``_bindufy_core`` (explicit ``id``, else sha256 of
     ``author:name``) so ownership is checked before any key is touched.
     """
-    from bindu.penguin.bindufy import _generate_agent_id
+    from bindu.penguin.bindufy import _deterministic_agent_id
 
     if "id" in config:
         return str(UUID(str(config["id"])))
-    return str(_generate_agent_id(config))
+    return str(_deterministic_agent_id(config))
 
 
 def _proto_skills_to_dicts(
@@ -717,7 +730,7 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             return self._reject(context, grpc.StatusCode.INVALID_ARGUMENT, str(e))
         agent_name = config.get("name")
         author = config.get("author")
-        logger.info(
+        logger.debug(
             f"RegisterAgent received for {safe_repr(agent_name)} with callback at "
             f"{safe_repr(callback)}"
         )
@@ -746,28 +759,24 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             except RegistrationConflictError as e:
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
 
-            # 3b. Same agent again (same author, or a stale entry): the
-            #     previous registration is retired only once the new config
-            #     has passed every check (validation, keys, manifest, app)
-            #     and right before the new HTTP server starts, so its port is
-            #     free. A bad new config never stops the running agent; a
-            #     new server that then fails to start leaves the agent
-            #     unregistered rather than half-registered.
-            retired = False
+            # 3b. Same agent again (same author, or a stale entry). The
+            #     previous entries stay registered until registry.register()
+            #     swaps them out, so their process never sees "unknown
+            #     agent" in between. Their HTTP servers are stopped only
+            #     after the new config has passed every check (validation,
+            #     keys, manifest, app): right before the new server starts
+            #     if it needs the same port, otherwise after it is serving.
+            previous = self.registry.matching(agent_id, agent_name)
+            stopped_early = False
 
-            def retire_previous() -> None:
-                nonlocal retired
-                if retired:
-                    return
-                retired = True
-                for old in self.registry.matching(agent_id, agent_name):
-                    logger.info(
-                        f"Replacing agent {safe_repr(old.agent_id)} (callback "
-                        f"{safe_repr(old.grpc_callback_address)} -> "
-                        f"{safe_repr(callback)}): stopping its previous registration"
-                    )
-                    self.registry.unregister(old.agent_id)
-                    self._retire(old)
+            def before_server_start(host: str, port: int) -> None:
+                nonlocal stopped_early
+                if any(
+                    old.server is not None and old.server.port == port
+                    for old in previous
+                ):
+                    stopped_early = True
+                    self._release_all(previous, callback)
 
             created_key_dir = not key_dir.exists()
             servers: list[Any] = []
@@ -802,9 +811,8 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     # it is never set as attributes on the manifest.
                     extra_metadata_as_attributes=False,
                     on_server_started=servers.append,
-                    before_server_start=retire_previous,
+                    before_server_start=before_server_start,
                 )
-                retire_previous()  # no-op if _bindufy_core already did it
 
                 # 8. Register in our registry
                 self.registry.register(
@@ -815,6 +823,8 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     author=author,
                     server=servers[0] if servers else None,
                 )
+                if not stopped_early:
+                    self._release_all(previous, callback)
 
                 logger.info(
                     f"Agent {safe_repr(agent_name)} registered successfully: "
@@ -831,10 +841,12 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
 
             except RegistrationConflictError as e:
                 self._stop_servers(servers)
+                self._drop_stopped(previous, stopped_early)
                 self._remove_new_key_dir(key_dir, created_key_dir)
                 return self._reject(context, grpc.StatusCode.ALREADY_EXISTS, str(e))
             except Exception as e:
                 self._stop_servers(servers)
+                self._drop_stopped(previous, stopped_early)
                 self._remove_new_key_dir(key_dir, created_key_dir)
                 error_msg = f"Registration failed: {describe_registration_failure(e)}"
                 # The message may echo caller-supplied text (braces, line
@@ -846,6 +858,28 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
                     success=False, error=error_msg
                 )
 
+    def _release_all(self, entries: list[Any], new_callback: str) -> None:
+        """Stop the HTTP servers and gRPC clients of replaced entries."""
+        for old in entries:
+            logger.info(
+                f"Replacing agent {safe_repr(old.agent_id)} (callback "
+                f"{safe_repr(old.grpc_callback_address)} -> "
+                f"{safe_repr(new_callback)}): stopping its previous registration"
+            )
+            self._retire(old)
+
+    def _drop_stopped(self, entries: list[Any], stopped: bool) -> None:
+        """After a failed replacement: unregister entries whose server we stopped.
+
+        If the old servers were stopped to free the port, the agent is left
+        unregistered rather than half-registered. If they were never touched
+        (the new server needed another port), they keep serving.
+        """
+        if not stopped:
+            return
+        for old in entries:
+            self.registry.unregister(old.agent_id)
+
     @staticmethod
     def _stop_servers(servers: list[Any]) -> None:
         """Stop HTTP servers a failed registration had already started."""
@@ -856,8 +890,8 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
     def _retire(entry: Any) -> None:
         """Release what a registry entry holds: its gRPC client and HTTP server.
 
-        The entry must already be out of the registry. Stopping the server
-        is bounded (see BackgroundServer.stop) and frees the agent's port.
+        Stopping the server is bounded (see BackgroundServer.stop) and frees
+        the agent's port.
         """
         run = getattr(entry.manifest, "run", None)
         close_fn = getattr(run, "close", None)
@@ -917,10 +951,9 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         """
         claimed = _metadata_callback(context)
         entry = self.registry.get(request.agent_id)
-        if (
-            entry is not None
-            and claimed is not None
-            and claimed != entry.grpc_callback_address
+        if claimed is not None and (
+            (entry is not None and claimed != entry.grpc_callback_address)
+            or (entry is None and self.registry.was_replaced(request.agent_id, claimed))
         ):
             # A process this agent was replaced by a newer registration of.
             # Do not count it, and tell it so it can stop (new SDKs exit).
@@ -970,12 +1003,22 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         Returns:
             UnregisterAgentResponse with success status.
         """
+        # Same per-id lock as RegisterAgent: an unregister never interleaves
+        # with a registration of the same agent.
+        with self._register_locks.hold(f"id:{request.agent_id}"):
+            return self._unregister_locked(request, context)
+
+    def _unregister_locked(
+        self,
+        request: agent_handler_pb2.UnregisterAgentRequest,
+        context: grpc.ServicerContext,
+    ) -> agent_handler_pb2.UnregisterAgentResponse:
+        """Run the body of UnregisterAgent; the caller holds the per-id lock."""
         entry = self.registry.get(request.agent_id)
         claimed = _metadata_callback(context)
-        if (
-            entry is not None
-            and claimed is not None
-            and claimed != entry.grpc_callback_address
+        if claimed is not None and (
+            (entry is not None and claimed != entry.grpc_callback_address)
+            or (entry is None and self.registry.was_replaced(request.agent_id, claimed))
         ):
             # An SDK that was replaced by a newer registration of the same
             # agent is shutting down: it must not take the new one down.

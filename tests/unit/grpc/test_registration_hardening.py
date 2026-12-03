@@ -1283,6 +1283,166 @@ class TestAgentLifecycleRealCore:
             handler_a.stop(grace=None)
             handler_b.stop(grace=None)
 
+    def test_old_heartbeat_during_replacement_is_acknowledged(
+        self,
+        workdir: Path,
+        real_core_settings: None,
+        real_servers: list[Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """While the new registration starts, the old entry is still there.
+
+        A heartbeat from the old process in that window is acknowledged (not
+        "unknown agent", which would make it register again); after the swap
+        it gets FAILED_PRECONDITION.
+        """
+        import importlib
+
+        bindufy_module = importlib.import_module("bindu.penguin.bindufy")
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        seen: dict[str, Any] = {}
+        real_start = bindufy_module._start_background_server
+        try:
+            first = self._register(service, port_a, http_port)
+            assert first.success
+
+            def in_window(*args: Any, **kwargs: Any) -> Any:
+                ctx = self._ctx(port_a)
+                reply = service.Heartbeat(
+                    agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id), ctx
+                )
+                seen["ack"] = reply.acknowledged
+                seen["code"] = ctx.set_code.called
+                return real_start(*args, **kwargs)
+
+            monkeypatch.setattr(bindufy_module, "_start_background_server", in_window)
+            assert self._register(service, port_b, http_port).success
+            assert seen == {"ack": True, "code": False}
+
+            after = self._ctx(port_a)
+            service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id), after
+            )
+            after.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_replaced_process_stays_replaced_after_successor_unregisters(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """X1 replaced by X2, X2 unregisters: X1 is told "replaced", not "unknown"."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        http_port = _free_port()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            first = self._register(service, port_a, http_port)
+            assert self._register(service, port_b, http_port).success
+            assert service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                self._ctx(port_b),
+            ).success
+            assert len(registry) == 0
+
+            hb_ctx = self._ctx(port_a)
+            hb = service.Heartbeat(
+                agent_handler_pb2.HeartbeatRequest(agent_id=first.agent_id), hb_ctx
+            )
+            assert hb.acknowledged is False
+            hb_ctx.set_code.assert_called_once_with(grpc.StatusCode.FAILED_PRECONDITION)
+            un = service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id=first.agent_id),
+                self._ctx(port_a),
+            )
+            assert un.success is False and "replaced" in un.error
+
+            # A genuinely new start of the agent (new callback) still works.
+            handler_c, port_c = _start_handler("C")
+            try:
+                again = self._register(service, port_c, http_port)
+                assert again.success is True
+                assert _a2a_reply(http_port) == ["from-C"]
+            finally:
+                handler_c.stop(grace=None)
+        finally:
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_move_to_a_busy_port_keeps_the_old_agent(
+        self, workdir: Path, real_core_settings: None, real_servers: list[Any]
+    ) -> None:
+        """New port held by another process: fails, old agent keeps serving."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        old_port = _free_port()
+        busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        handler_a, port_a = _start_handler("A")
+        handler_b, port_b = _start_handler("B")
+        try:
+            first = self._register(service, port_a, old_port)
+            assert first.success
+            moved = self._register(service, port_b, busy.getsockname()[1])
+            assert moved.success is False
+            assert "failed to start" in moved.error
+            entry = registry.get(first.agent_id)
+            assert entry is not None
+            assert entry.grpc_callback_address == f"127.0.0.1:{port_a}"
+            assert _a2a_reply(old_port) == ["from-A"]
+        finally:
+            busy.close()
+            handler_a.stop(grace=None)
+            handler_b.stop(grace=None)
+
+    def test_unregister_waits_for_a_registration_of_the_same_agent(
+        self, workdir: Path
+    ) -> None:
+        """UnregisterAgent takes the same per-id lock as RegisterAgent."""
+        registry = AgentRegistry()
+        service = BinduServiceImpl(registry)
+        first, _, _ = _register(service, name="agent")
+        inside, release = threading.Event(), threading.Event()
+
+        def slow_core(**kwargs: Any) -> Any:
+            inside.set()
+            assert release.wait(10)
+            return _fake_bindufy_core(**kwargs)
+
+        done: dict[str, float] = {}
+        with patch("bindu.penguin.bindufy._bindufy_core", side_effect=slow_core):
+            reg = threading.Thread(
+                target=service.RegisterAgent,
+                args=(_register_request(name="agent"), MagicMock()),
+            )
+            reg.start()
+            assert inside.wait(5)
+            un = threading.Thread(
+                target=lambda: (
+                    service.UnregisterAgent(
+                        agent_handler_pb2.UnregisterAgentRequest(
+                            agent_id=first.agent_id
+                        ),
+                        MagicMock(),
+                    ),
+                    done.setdefault("un", time.monotonic()),
+                )
+            )
+            un.start()
+            time.sleep(0.3)
+            assert "un" not in done, "unregister did not wait for the registration"
+            released = time.monotonic()
+            release.set()
+            reg.join(5)
+            un.join(5)
+        assert done["un"] >= released
+
     def test_failed_replacement_leaves_agent_unregistered(
         self, workdir: Path, real_core_settings: None, real_servers: list[Any]
     ) -> None:
@@ -2330,6 +2490,9 @@ class TestLoopbackCallback:
             ("DNS:///localhost.:9", "127.0.0.1:9"),
             ("dns://8.8.8.8/localhost:10", "127.0.0.1:10"),
             ("agent.localhost:11", "127.0.0.1:11"),
+            ("localhost6:12", "127.0.0.1:12"),
+            ("ip6-localhost:13", "127.0.0.1:13"),
+            ("localhost.localdomain:14", "127.0.0.1:14"),
             ("localhost", "localhost"),  # no port: not a valid callback
             ("dns:localhost", "dns:localhost"),
             ("127.0.0.1:50052", "127.0.0.1:50052"),
@@ -2515,6 +2678,31 @@ class TestLogThrottle:
         channel.close()
         rejected = [line for line in log_lines if "Rejected unauthenticated" in line]
         assert len(rejected) == 1
+
+
+class TestConflictLogVolume:
+    """Conflict refusals are throttled too."""
+
+    def test_already_exists_flood_is_throttled(
+        self, workdir: Path, log_lines: list[str]
+    ) -> None:
+        """50 ALREADY_EXISTS refusals -> a handful of lines, not 150."""
+        import bindu.grpc.registry as registry_module
+
+        registry_module._THROTTLED.reset()
+        service = BinduServiceImpl(AgentRegistry())
+        assert _register(service, name="taken")[0].success
+        before = len(log_lines)
+        for _ in range(50):
+            resp, _, _ = _register(
+                service,
+                name="taken",
+                author="other@example.com",
+                callback="127.0.0.1:2",
+            )
+            assert resp.success is False
+        written = [line for line in log_lines[before:] if "| DEBUG" not in line]
+        assert len(written) <= 3, written
 
 
 class TestX402FailureWording:

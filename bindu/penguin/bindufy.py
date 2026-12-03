@@ -56,15 +56,8 @@ DEFAULT_NETWORK = "base-sepolia"
 DEFAULT_PROTOCOL_VERSION = "1.0.0"
 
 
-def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
-    """Generate deterministic agent ID from author + name.
-
-    Args:
-        validated_config: Validated configuration dictionary
-
-    Returns:
-        UUID: Deterministic agent ID
-    """
+def _deterministic_agent_id(validated_config: Dict[str, Any]) -> UUID:
+    """Return the deterministic agent ID for author + name (no logging)."""
     import hashlib
 
     author = validated_config.get("author", "")
@@ -74,7 +67,19 @@ def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
     deterministic_string = f"{author}:{agent_name}"
     agent_id_hex = hashlib.sha256(deterministic_string.encode()).hexdigest()[:32]
     # Convert to UUID for type compatibility
-    agent_id = UUID(agent_id_hex)
+    return UUID(agent_id_hex)
+
+
+def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
+    """Generate deterministic agent ID from author + name.
+
+    Args:
+        validated_config: Validated configuration dictionary
+
+    Returns:
+        UUID: Deterministic agent ID
+    """
+    agent_id = _deterministic_agent_id(validated_config)
     logger.info(f"Generated deterministic agent_id from author+name: {agent_id}")
     return agent_id
 
@@ -498,7 +503,7 @@ def _bindufy_core(
     run_server_in_background: bool = False,
     extra_metadata_as_attributes: bool = True,
     on_server_started: Callable[[BackgroundServer], None] | None = None,
-    before_server_start: Callable[[], None] | None = None,
+    before_server_start: Callable[[str, int], None] | None = None,
 ) -> AgentManifest:
     """Core bindufy logic shared by both Python and gRPC registration paths.
 
@@ -534,8 +539,9 @@ def _bindufy_core(
         before_server_start: With run_server_in_background, called after
             everything else succeeded (config validated, keys loaded,
             manifest and application built) and right before the server
-            starts. The gRPC path retires a previous registration of the
-            same agent here, so a bad new config never stops a running agent.
+            starts, with the host and port it will bind. The gRPC path stops
+            a previous registration of the same agent on that port here, so
+            a bad new config never stops a running agent.
 
     Returns:
         AgentManifest: The manifest for the bindufied agent.
@@ -822,7 +828,7 @@ def _bindufy_core(
             # it is actually serving, so a failed start fails the
             # registration instead of being reported as success.
             if before_server_start is not None:
-                before_server_start()
+                before_server_start(host, port)
             handle = _start_background_server(
                 bindu_app,
                 host=host,
