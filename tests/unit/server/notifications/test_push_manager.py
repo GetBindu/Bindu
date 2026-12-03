@@ -7,7 +7,12 @@ import pytest
 
 from bindu.common.protocol.types import PushNotificationConfig
 from bindu.server.notifications.push_manager import PushNotificationManager
-from bindu.utils.notifications import INVALID_PUSH_CONFIG_MESSAGE
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
+    InvalidPushConfigError,
+    WebhookBusyError,
+)
 
 
 def _push_enabled_manager(**kwargs):
@@ -563,3 +568,80 @@ class TestPushConfigGuards:
 
         assert "error" not in response
         assert manager.get_push_config(task_id) is not None
+
+    @pytest.mark.asyncio
+    async def test_checked_config_registers_without_second_lookup(self):
+        """validate_push_config's result is stored without resolving again."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+        raw = cast(
+            PushNotificationConfig, {"id": task_id, "url": "http://hooks.example/h"}
+        )
+
+        with _public_dns() as mock_getaddrinfo:
+            checked = await manager.validate_push_config(raw)
+            await manager.register_push_config(task_id, checked)
+
+        assert mock_getaddrinfo.call_count == 1
+        stored = manager.get_push_config(task_id)
+        assert stored == {"id": task_id, "url": "http://hooks.example/h"}
+        assert type(stored) is dict  # the marker type is never stored
+
+    @pytest.mark.asyncio
+    async def test_plain_config_is_always_resolved_at_registration(self):
+        """A plain dict (as parsed from a request) is still checked."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+        raw = cast(
+            PushNotificationConfig, {"id": task_id, "url": "http://hooks.example/h"}
+        )
+
+        with _public_dns("169.254.169.254"):
+            with pytest.raises(InvalidPushConfigError):
+                await manager.register_push_config(task_id, raw)
+        assert manager.get_push_config(task_id) is None
+
+    @pytest.mark.asyncio
+    async def test_set_with_full_webhook_pool_returns_busy(self):
+        """A full pool answers set with a retryable error instead of queueing."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+        manager.notification_service.resolve_config = AsyncMock(
+            side_effect=WebhookBusyError("All webhook lookup slots are in use.")
+        )
+
+        response = await manager.set_task_push_notification(
+            self._set_request(task_id, {"id": uuid4(), "url": "http://h.example/"}),
+            AsyncMock(return_value={"id": task_id}),
+        )
+
+        assert response["error"]["code"] == -32603
+        assert response["error"]["message"] == WEBHOOK_BUSY_MESSAGE
+        assert manager.get_push_config(task_id) is None
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            InvalidPushConfigError("hostname could not be resolved: NXDOMAIN"),
+            WebhookBusyError("All webhook lookup slots are in use."),
+        ],
+    )
+    def test_expected_send_failures_log_one_line_without_token(self, exc):
+        """Send-time config and capacity failures: one warning, no traceback."""
+        manager = _push_enabled_manager()
+        token = "tok-should-not-appear"
+
+        def failing_send():
+            config = {"url": "http://h.example/", "token": token}  # noqa: F841
+            raise exc
+
+        with patch("bindu.server.notifications.push_manager.logger") as mock_logger:
+            try:
+                failing_send()
+            except type(exc) as caught:
+                manager._log_notification_error("push", uuid4(), uuid4(), caught)
+
+        mock_logger.warning.assert_called_once()
+        mock_logger.opt.assert_not_called()
+        mock_logger.error.assert_not_called()
+        assert token not in repr(mock_logger.mock_calls)

@@ -46,9 +46,12 @@ from bindu.common.protocol.types import (
 from ...utils.logging import get_logger
 from ...utils.notifications import (
     INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
     InvalidPushConfigError,
     NotificationDeliveryError,
     NotificationService,
+    WebhookBusyError,
+    is_checked_push_config,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +64,7 @@ JSONRPC_VERSION = "2.0"
 JSONRPC_INTERNAL_ERROR_CODE = -32001
 JSONRPC_PUSH_NOT_SUPPORTED_CODE = -32005
 JSONRPC_INVALID_PARAMS_CODE = -32602
+JSONRPC_SERVER_BUSY_CODE = -32603
 
 PUSH_NOT_SUPPORTED_MESSAGE = (
     "Push notifications are not supported by this server configuration. Please use polling to check task status. "
@@ -194,15 +198,20 @@ class PushNotificationManager:
             sanitized["authentication"] = authentication
         return cast(PushNotificationConfig, sanitized)
 
-    async def validate_push_config(self, config: PushNotificationConfig) -> None:
+    async def validate_push_config(
+        self, config: PushNotificationConfig
+    ) -> PushNotificationConfig:
         """Check that *config* is an accepted webhook, without storing it.
 
-        Resolves the hostname off the event loop with a timeout.
+        Resolves the hostname on the webhook pool with a timeout. Pass the
+        returned config to ``register_push_config`` to skip a second lookup;
+        each send still resolves and checks again.
 
         Raises:
             InvalidPushConfigError: If the config is not an accepted webhook.
+            WebhookBusyError: If the webhook pool has no free lookup slot.
         """
-        await self.notification_service.resolve_config(
+        return await self.notification_service.check_push_config(
             self._sanitize_push_config(config)
         )
 
@@ -221,6 +230,7 @@ class PushNotificationManager:
 
         Raises:
             InvalidPushConfigError: If the config is not an accepted webhook.
+            WebhookBusyError: If the webhook pool has no free lookup slot.
         """
         if not self.is_push_supported():
             logger.warning(
@@ -229,8 +239,10 @@ class PushNotificationManager:
                 task_id=str(task_id),
             )
             return
+        already_checked = is_checked_push_config(config)
         config_copy = self._sanitize_push_config(config)
-        await self.notification_service.resolve_config(config_copy)
+        if not already_checked:
+            await self.notification_service.resolve_config(config_copy)
         self._push_notification_configs[task_id] = config_copy
         self._notification_sequences.setdefault(task_id, 0)
 
@@ -296,7 +308,18 @@ class PushNotificationManager:
             exc: The exception that occurred
             **extra_context: Additional context to log
         """
-        if isinstance(exc, NotificationDeliveryError):
+        if isinstance(exc, (InvalidPushConfigError, WebhookBusyError)):
+            # Expected at send time (DNS failure, a config stored before the
+            # current checks, a full webhook pool): one line, no traceback,
+            # so local values such as the token never reach the log.
+            logger.warning(
+                f"{error_type.capitalize()} notification not sent",
+                task_id=str(task_id),
+                context_id=str(context_id),
+                reason=str(exc),
+                **extra_context,
+            )
+        elif isinstance(exc, NotificationDeliveryError):
             # HTTP-level delivery failure — the peer is reachable but
             # returned 4xx/5xx. WARNING is fine here; the status code
             # itself is the diagnostic signal and a traceback would
@@ -537,6 +560,13 @@ class PushNotificationManager:
         try:
             await self.register_push_config(
                 task_id, push_config, persist=is_long_running
+            )
+        except WebhookBusyError:
+            return self._jsonrpc_error(
+                SetTaskPushNotificationResponse,
+                request["id"],
+                WEBHOOK_BUSY_MESSAGE,
+                code=JSONRPC_SERVER_BUSY_CODE,
             )
         except InvalidPushConfigError as exc:
             logger.warning(
