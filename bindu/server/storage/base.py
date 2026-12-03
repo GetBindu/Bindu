@@ -73,7 +73,17 @@ class Storage(ABC, Generic[ContextT]):
         message: Message,
         caller_did: str | None = None,
     ) -> Task:
-        """Create and store a new task.
+        """Create a new task, or continue an existing non-terminal one.
+
+        When ``message["task_id"]`` names an existing task, the message is
+        appended to its history and the task is reset to 'submitted'. That
+        continuation requires the caller to own the task (stored
+        ``owner_did == caller_did``) and ``context_id`` to equal the task's
+        stored context; otherwise ``OwnershipError`` is raised before any
+        write and before the terminal-state check. With auth disabled every
+        owner is ``None``, so ``None == None`` and dev-mode continuation is
+        allowed; a ``None``-owned task continued by an authenticated caller
+        is refused, consistent with ``get_task``.
 
         Args:
             context_id: Context to associate the task with
@@ -84,13 +94,14 @@ class Storage(ABC, Generic[ContextT]):
                 disabled.
 
         Returns:
-            Newly created task in 'submitted' state
+            The new or continued task in 'submitted' state
 
         Raises:
             OwnershipError: If ``context_id`` refers to an existing context
-                whose ``owner_did`` does not match ``caller_did``. Callers
-                must translate this to a ``ContextNotFoundError`` JSON-RPC
-                response to avoid leaking the context's existence.
+                whose ``owner_did`` does not match ``caller_did``, or the task
+                exists and its ``owner_did`` or ``context_id`` does not match.
+                Callers must translate this to a not-found JSON-RPC response
+                to avoid leaking the resource's existence.
             ValueError: If the existing task is in a terminal state (immutable).
         """
 

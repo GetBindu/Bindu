@@ -158,6 +158,8 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         Raises:
             TypeError: If IDs are invalid types
             ValueError: If attempting to continue a terminal task
+            OwnershipError: If the context belongs to another caller, or the
+                task exists and belongs to another caller or another context
         """
         context_id = validate_uuid_type(context_id, "context_id")
 
@@ -217,6 +219,20 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         existing_task = self.tasks.get(task_id)
 
         if existing_task:
+            # Continuing a task requires owning it, and the supplied context
+            # must be the task's own. Checked before the terminal-state check
+            # so a foreign task_id gets the same OwnershipError whatever its
+            # state, and nothing about it (history, state) reaches the caller.
+            # Dev mode (auth off) stores and passes owner None everywhere, so
+            # None == None and continuation stays allowed there; a None-owned
+            # task continued by an authenticated caller is refused, matching
+            # get_task.
+            if (
+                self._task_owners.get(task_id) != caller_did
+                or existing_task["context_id"] != context_id
+            ):
+                raise OwnershipError("Task is not available to this caller.")
+
             # Task exists - check if it's mutable
             current_state = existing_task["status"]["state"]
 
@@ -241,7 +257,9 @@ class InMemoryStorage(Storage[dict[str, Any]]):
                 state="submitted", timestamp=datetime.now(timezone.utc).isoformat()
             )
 
-            return existing_task
+            # Hand back a copy, as load_task does, so the caller cannot
+            # mutate stored state through the returned object.
+            return _fast_deepcopy(existing_task)
 
         # Task doesn't exist - create new task
         task_status = TaskStatus(

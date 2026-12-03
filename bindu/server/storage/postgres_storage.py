@@ -362,6 +362,8 @@ class PostgresStorage(Storage[dict[str, Any]]):
         Raises:
             TypeError: If IDs are invalid types
             ValueError: If attempting to continue a terminal task
+            OwnershipError: If the context belongs to another caller, or the
+                task exists and belongs to another caller or another context
         """
         context_id = validate_uuid_type(context_id, "context_id")
         task_id = normalize_uuid(message.get("task_id"), "task_id")
@@ -380,6 +382,22 @@ class PostgresStorage(Storage[dict[str, Any]]):
                     existing = result.first()
 
                     if existing:
+                        # Continuing a task requires owning it, and the
+                        # supplied context must be the task's own. Checked
+                        # before the terminal-state check so a foreign task_id
+                        # gets the same OwnershipError whatever its state.
+                        # Dev mode (auth off) stores owner NULL and passes
+                        # caller None, so None == None and continuation stays
+                        # allowed; a NULL-owned task continued by an
+                        # authenticated caller is refused, matching get_task.
+                        if (
+                            existing.owner_did != caller_did
+                            or existing.context_id != context_id
+                        ):
+                            raise OwnershipError(
+                                "Task is not available to this caller."
+                            )
+
                         # Task exists - check if mutable
                         current_state = existing.state
 
