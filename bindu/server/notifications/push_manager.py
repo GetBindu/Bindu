@@ -49,6 +49,7 @@ from ...utils.notifications import (
     WEBHOOK_BUSY_MESSAGE,
     InvalidPushConfigError,
     NotificationDeliveryError,
+    NotificationDispatcher,
     NotificationService,
     WebhookBusyError,
     is_checked_push_config,
@@ -96,6 +97,60 @@ class PushNotificationManager:
     _notification_sequences: dict[uuid.UUID, int] = field(
         default_factory=dict, init=False
     )
+    _dispatcher: NotificationDispatcher = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Create the background dispatcher that delivers queued events."""
+        self._dispatcher = NotificationDispatcher(
+            self.notification_service, on_error=self._on_delivery_error
+        )
+
+    async def aclose(self, timeout: float = 5.0) -> int:
+        """Deliver queued events for up to *timeout* seconds, then cancel the rest.
+
+        Returns:
+            The number of events that were not delivered.
+        """
+        return await self._dispatcher.aclose(timeout)
+
+    def _on_delivery_error(self, context: dict[str, Any], exc: BaseException) -> None:
+        self._log_notification_error(
+            context.get("kind", "push"),
+            context["task_id"],
+            context["context_id"],
+            cast(Exception, exc),
+            **context.get("extra", {}),
+        )
+
+    def _enqueue(
+        self,
+        task_id: uuid.UUID,
+        context_id: uuid.UUID,
+        event: dict[str, Any],
+        *,
+        final: bool,
+        kind: str,
+        extra: dict[str, Any],
+    ) -> None:
+        """Queue *event* for background delivery; never waits on the network."""
+        task_config = self._push_notification_configs.get(task_id)
+        config = task_config or self.get_global_webhook_config()
+        if config is None:
+            return
+        self._dispatcher.enqueue(
+            task_id,
+            config,
+            event,
+            final=final,
+            # The operator's global webhook has its own reserved slots.
+            reserved=task_config is None,
+            context={
+                "kind": kind,
+                "task_id": task_id,
+                "context_id": context_id,
+                "extra": extra,
+            },
+        )
 
     async def initialize(self) -> None:
         """Initialize the push notification manager.
@@ -199,20 +254,21 @@ class PushNotificationManager:
         return cast(PushNotificationConfig, sanitized)
 
     async def validate_push_config(
-        self, config: PushNotificationConfig
+        self, config: PushNotificationConfig, caller: str | None = None
     ) -> PushNotificationConfig:
         """Check that *config* is an accepted webhook, without storing it.
 
-        Resolves the hostname on the webhook pool with a timeout. Pass the
+        Resolves the hostname with a timeout; the lookup counts against the
+        destination domain's share and, when given, *caller*'s share. Pass the
         returned config to ``register_push_config`` to skip a second lookup;
         each send still resolves and checks again.
 
         Raises:
             InvalidPushConfigError: If the config is not an accepted webhook.
-            WebhookBusyError: If the webhook pool has no free lookup slot.
+            WebhookBusyError: If no lookup slot became free in time.
         """
         return await self.notification_service.check_push_config(
-            self._sanitize_push_config(config)
+            self._sanitize_push_config(config), caller
         )
 
     async def register_push_config(
@@ -392,22 +448,27 @@ class PushNotificationManager:
         final: bool,
         status_message: str | None = None,
     ) -> None:
-        """Send a lifecycle notification for a task.
+        """Queue a lifecycle notification for a task and return at once.
 
-        Uses get_effective_webhook_config to support global webhook fallback.
+        Delivery happens in the background, in order per task (see
+        ``NotificationDispatcher``). Uses the task's webhook, or the global
+        webhook from the manifest as a fallback.
         """
         if not self.is_push_supported():
             return
-        config = self.get_effective_webhook_config(task_id)
-        if not config:
+        if self.get_effective_webhook_config(task_id) is None:
             return
         event = self.build_lifecycle_event(
             task_id, context_id, state, final, status_message
         )
-        try:
-            await self.notification_service.send_event(config, event)
-        except Exception as exc:
-            self._log_notification_error("push", task_id, context_id, exc, state=state)
+        self._enqueue(
+            task_id,
+            context_id,
+            event,
+            final=final,
+            kind="push",
+            extra={"state": state},
+        )
 
     def build_artifact_event(
         self,
@@ -433,7 +494,11 @@ class PushNotificationManager:
         context_id: uuid.UUID,
         artifact: Artifact | dict[str, Any],
     ) -> None:
-        """Send an artifact update notification for a task.
+        """Queue an artifact update notification for a task and return at once.
+
+        A complete artifact counts as a final event (retried on temporary
+        failure). A streamed chunk (``append`` without ``last_chunk``) is an
+        intermediate event.
 
         Args:
             task_id: The task that produced the artifact
@@ -442,17 +507,21 @@ class PushNotificationManager:
         """
         if not self.is_push_supported():
             return
-        config = self.get_effective_webhook_config(task_id)
-        if not config:
+        if self.get_effective_webhook_config(task_id) is None:
             return
         event = self.build_artifact_event(task_id, context_id, artifact)
-        try:
-            await self.notification_service.send_event(config, event)
-        except Exception as exc:
-            artifact_name = artifact.get("name") if isinstance(artifact, dict) else None
-            self._log_notification_error(
-                "artifact", task_id, context_id, exc, artifact_name=artifact_name
-            )
+        is_dict = isinstance(artifact, dict)
+        is_chunk = (
+            is_dict and bool(artifact.get("append")) and not artifact.get("last_chunk")
+        )
+        self._enqueue(
+            task_id,
+            context_id,
+            event,
+            final=not is_chunk,
+            kind="artifact",
+            extra={"artifact_name": artifact.get("name") if is_dict else None},
+        )
 
     def schedule_notification(
         self, task_id: uuid.UUID, context_id: uuid.UUID, state: str, final: bool
@@ -558,9 +627,8 @@ class PushNotificationManager:
         is_long_running = params.get("long_running", False)
 
         try:
-            await self.register_push_config(
-                task_id, push_config, persist=is_long_running
-            )
+            checked = await self.validate_push_config(push_config, caller=caller_did)
+            await self.register_push_config(task_id, checked, persist=is_long_running)
         except WebhookBusyError:
             return self._jsonrpc_error(
                 SetTaskPushNotificationResponse,

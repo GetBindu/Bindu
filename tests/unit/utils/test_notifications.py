@@ -7,6 +7,8 @@ import ipaddress
 import socket
 import socketserver
 import ssl
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,9 +24,10 @@ from bindu.utils.notifications import (
     NotificationDeliveryError,
     NotificationService,
     WebhookBusyError,
+    WebhookLookupError,
     _embedded_ipv4,
     _is_cloud_metadata_address,
-    _WebhookWorkers,
+    _Resolver,
     is_checked_push_config,
 )
 
@@ -734,122 +737,242 @@ class TestNotificationService:
         assert elapsed < 1.6
 
 
-class TestWebhookWorkerPool:
-    """Webhook lookups and deliveries run on their own capped pool."""
+class TestResolverFairness:
+    """Webhook lookups use bounded, fair resolver threads off the default executor."""
 
-    CONFIG = cast(
-        PushNotificationConfig, {"id": uuid4(), "url": "http://slow.example/"}
-    )
     ANSWER = [(socket.AF_INET, 0, 0, "", ("93.184.216.34", 0))]
 
     @staticmethod
-    async def _wait_idle(workers, timeout=3.0):
+    def _config(host):
+        return cast(PushNotificationConfig, {"id": uuid4(), "url": f"http://{host}/"})
+
+    @staticmethod
+    async def _wait_threads_done(resolver, timeout=3.0):
         deadline = time.monotonic() + timeout
-        while workers.in_flight() and time.monotonic() < deadline:
+        while resolver.stats()["threads"] and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
-        assert workers.in_flight() == 0
+        assert resolver.stats() == {"threads": 0, "abandoned": 0}
+
+    @staticmethod
+    def _blocking_resolver(release, slow_prefix="tarpit"):
+        answer = TestResolverFairness.ANSWER
+
+        def fake_getaddrinfo(host, *args, **kwargs):
+            if host.startswith(slow_prefix):
+                release.wait(5)
+            return answer
+
+        return fake_getaddrinfo
 
     @pytest.mark.asyncio
-    async def test_slow_lookups_do_not_delay_unrelated_to_thread_work(self):
-        """20 hanging lookups leave asyncio.to_thread jobs running promptly.
+    async def test_stuck_lookups_do_not_delay_unrelated_to_thread_work(self):
+        """20 hanging lookups leave asyncio.to_thread jobs and other domains alone.
 
         The loop's default executor is shrunk to 2 threads, so if webhook
-        lookups used it, the unrelated job would wait for a lookup to finish.
+        lookups used it, the unrelated job would wait for a stuck lookup.
         """
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
-        workers = _WebhookWorkers(max_lookups=4, max_deliveries=4)
-        service = NotificationService(resolve_timeout=0.2, workers=workers)
+        resolver = _Resolver(
+            max_active=8,
+            max_active_per_key=4,
+            max_abandoned_per_key=2,
+            max_threads=12,
+            slot_wait=0.1,
+        )
+        service = NotificationService(resolve_timeout=0.2, resolver=resolver)
         release = threading.Event()
 
-        def hanging_getaddrinfo(*args, **kwargs):
-            release.wait(5)
-            return self.ANSWER
-
         try:
-            with patch("socket.getaddrinfo", side_effect=hanging_getaddrinfo):
-                started = time.monotonic()
+            with patch(
+                "socket.getaddrinfo", side_effect=self._blocking_resolver(release)
+            ):
                 results = await asyncio.gather(
-                    *(service.resolve_config(self.CONFIG) for _ in range(20)),
+                    *(
+                        service.resolve_config(self._config(f"tarpit{i}.slow.example"))
+                        for i in range(20)
+                    ),
                     return_exceptions=True,
                 )
-                gather_elapsed = time.monotonic() - started
-
                 started = time.monotonic()
                 await asyncio.to_thread(lambda: None)
-                unrelated_elapsed = time.monotonic() - started
+                assert time.monotonic() - started < 0.2
 
-                # Four lookups took a slot and timed out; the other 16 were
-                # refused at once rather than queued.
+                # One domain's share is 4 running lookups; the rest waited
+                # briefly and were refused instead of queueing forever.
+                timed_out = [r for r in results if isinstance(r, WebhookLookupError)]
                 busy = [r for r in results if isinstance(r, WebhookBusyError)]
-                timed_out = [
-                    r for r in results if isinstance(r, InvalidPushConfigError)
-                ]
-                assert (len(busy), len(timed_out)) == (16, 4)
-                assert gather_elapsed < 1.0
-                assert unrelated_elapsed < 0.2
+                assert (len(timed_out), len(busy)) == (4, 16)
+                assert resolver.stats() == {"threads": 4, "abandoned": 4}
 
-                # Timed-out lookups still hold their slots until the resolver
-                # returns, so new work is refused immediately.
+                # That domain is now refused at once...
                 started = time.monotonic()
                 with pytest.raises(WebhookBusyError):
-                    await service.resolve_config(self.CONFIG)
+                    await service.resolve_config(self._config("x.slow.example"))
                 assert time.monotonic() - started < 0.05
-
-                release.set()
-                await self._wait_idle(workers)
-                assert await service.resolve_config(self.CONFIG) == "93.184.216.34"
+                # ...while every other destination still resolves.
+                assert (
+                    await service.resolve_config(self._config("hooks.other.example"))
+                    == "93.184.216.34"
+                )
         finally:
             release.set()
-            await self._wait_idle(workers)
+            await self._wait_threads_done(resolver)
 
     @pytest.mark.asyncio
-    async def test_full_delivery_slots_fail_fast(self):
-        """With every delivery slot busy, a send fails at once, not later."""
-        workers = _WebhookWorkers(max_lookups=4, max_deliveries=1)
-        service = NotificationService(workers=workers)
+    async def test_timed_out_lookup_frees_its_slot_for_other_callers(self):
+        """With one slot, a timed-out lookup doesn't keep the next caller out."""
+        resolver = _Resolver(max_active=1, slot_wait=0.05)
+        service = NotificationService(resolve_timeout=0.1, resolver=resolver)
         release = threading.Event()
-
-        def hanging_post(*args, **kwargs):
-            release.wait(5)
-            return 204
-
         try:
-            with (
-                patch("socket.getaddrinfo", return_value=self.ANSWER),
-                patch.object(service, "_post_once", side_effect=hanging_post),
+            with patch(
+                "socket.getaddrinfo", side_effect=self._blocking_resolver(release)
             ):
-                first = asyncio.create_task(
-                    service.send_event(self.CONFIG, {"kind": "status-update"})
+                with pytest.raises(WebhookLookupError):
+                    await service.resolve_config(self._config("tarpit.slow.example"))
+                assert resolver.stats()["threads"] == 1  # still stuck in the OS
+                assert (
+                    await service.resolve_config(self._config("hooks.example"))
+                    == "93.184.216.34"
                 )
-                while workers.in_flight() == 0:
-                    await asyncio.sleep(0.01)
-
-                started = time.monotonic()
-                with pytest.raises(NotificationDeliveryError, match="slots"):
-                    await service.send_event(self.CONFIG, {"kind": "status-update"})
-                assert time.monotonic() - started < 0.1
-
-                release.set()
-                await first
         finally:
             release.set()
-            await self._wait_idle(workers)
+            await self._wait_threads_done(resolver)
 
-    def test_default_pool_is_shared_and_not_the_loop_executor(self):
-        """Every service uses the one module-level pool unless given another."""
-        assert NotificationService().workers is NotificationService().workers
-        assert isinstance(NotificationService().workers, _WebhookWorkers)
+    @pytest.mark.asyncio
+    async def test_concurrent_fast_lookups_for_one_domain_all_succeed(self):
+        """8 registrations with a 50 ms resolver wait for slots, none refused."""
+        service = NotificationService(resolver=_Resolver())
+
+        def slow_50ms(*args, **kwargs):
+            time.sleep(0.05)
+            return self.ANSWER
+
+        with patch("socket.getaddrinfo", side_effect=slow_50ms):
+            results = await asyncio.gather(
+                *(
+                    service.resolve_config(self._config(f"t{i}.hooks.example"))
+                    for i in range(8)
+                ),
+                return_exceptions=True,
+            )
+        assert results == ["93.184.216.34"] * 8
+
+    @pytest.mark.asyncio
+    async def test_caller_share_is_bounded(self):
+        """A caller whose lookups hang is refused; other callers are not."""
+        resolver = _Resolver(max_abandoned_per_key=2, slot_wait=0.05)
+        service = NotificationService(resolve_timeout=0.1, resolver=resolver)
+        release = threading.Event()
+        try:
+            with patch(
+                "socket.getaddrinfo", side_effect=self._blocking_resolver(release)
+            ):
+                for i in range(2):
+                    with pytest.raises(WebhookLookupError):
+                        await service.resolve_config(
+                            self._config(f"tarpit.zone{i}.example"), caller="did:a"
+                        )
+                # Different domain, same caller: refused at once.
+                with pytest.raises(WebhookBusyError):
+                    await service.resolve_config(
+                        self._config("hooks.fresh.example"), caller="did:a"
+                    )
+                # Another caller, same domain: fine.
+                assert (
+                    await service.resolve_config(
+                        self._config("hooks.fresh.example"), caller="did:b"
+                    )
+                    == "93.184.216.34"
+                )
+        finally:
+            release.set()
+            await self._wait_threads_done(resolver)
+
+    @pytest.mark.asyncio
+    async def test_global_thread_cap_refuses_fast_and_ip_literals_still_work(self):
+        """At the thread cap, names are refused at once; IP literals skip lookups."""
+        resolver = _Resolver(max_abandoned_per_key=1, max_threads=2, slot_wait=0.05)
+        service = NotificationService(resolve_timeout=0.1, resolver=resolver)
+        release = threading.Event()
+        try:
+            with patch(
+                "socket.getaddrinfo", side_effect=self._blocking_resolver(release)
+            ) as mock_getaddrinfo:
+                for zone in ("a", "b"):
+                    with pytest.raises(WebhookLookupError):
+                        await service.resolve_config(
+                            self._config(f"tarpit.{zone}.example")
+                        )
+                assert resolver.stats() == {"threads": 2, "abandoned": 2}
+                started = time.monotonic()
+                with pytest.raises(WebhookBusyError, match="still waiting"):
+                    await service.resolve_config(self._config("hooks.c.example"))
+                assert time.monotonic() - started < 0.05
+
+                calls_before = mock_getaddrinfo.call_count
+                assert (
+                    await service.resolve_config(self._config("10.0.0.5:8080"))
+                    == "10.0.0.5"
+                )
+                assert (
+                    await service.resolve_config(self._config("[2001:db8::7]"))
+                    == "2001:db8::7"
+                )
+                assert mock_getaddrinfo.call_count == calls_before
+        finally:
+            release.set()
+            await self._wait_threads_done(resolver)
+
+    @pytest.mark.asyncio
+    async def test_ip_literal_metadata_is_still_refused(self):
+        """Skipping the lookup doesn't skip the address check."""
+        service = NotificationService(resolver=_Resolver())
+        with pytest.raises(InvalidPushConfigError, match="cloud-metadata"):
+            await service.resolve_config(self._config("169.254.169.254"))
+
+    def test_stuck_resolver_thread_does_not_block_process_exit(self, tmp_path):
+        """A lookup stuck in the OS resolver can't hold the interpreter open."""
+        script = tmp_path / "stuck.py"
+        script.write_text(
+            "import asyncio, socket, time\n"
+            "from unittest.mock import patch\n"
+            "from bindu.utils.notifications import NotificationService\n"
+            "def hang(*a, **k):\n"
+            "    time.sleep(60)\n"
+            "async def main():\n"
+            "    service = NotificationService(resolve_timeout=0.1)\n"
+            "    try:\n"
+            "        await service.resolve_config({'id': 1, 'url': 'http://tarpit.example/'})\n"
+            "    except Exception as exc:\n"
+            "        print(type(exc).__name__)\n"
+            "with patch('socket.getaddrinfo', side_effect=hang):\n"
+            "    asyncio.run(main())\n"
+        )
+        started = time.monotonic()
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(tmp_path),
+        )
+        elapsed = time.monotonic() - started
+        assert "WebhookLookupError" in result.stdout, result.stderr[-2000:]
+        assert result.returncode == 0
+        assert elapsed < 15  # interpreter startup + import; nowhere near 60 s
 
     @pytest.mark.asyncio
     async def test_check_push_config_marks_result(self):
         """check_push_config returns a copy that registration can trust."""
-        service = NotificationService(workers=_WebhookWorkers())
+        service = NotificationService(resolver=_Resolver())
+        config = self._config("hooks.example")
         with patch("socket.getaddrinfo", return_value=self.ANSWER):
-            checked = await service.check_push_config(self.CONFIG)
+            checked = await service.check_push_config(config)
         assert is_checked_push_config(checked)
-        assert not is_checked_push_config(self.CONFIG)
-        assert dict(checked) == dict(self.CONFIG)
+        assert not is_checked_push_config(config)
+        assert dict(checked) == dict(config)
 
 
 # Port band reserved for this test module's loopback listeners.

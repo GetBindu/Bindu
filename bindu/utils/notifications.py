@@ -10,8 +10,9 @@ import socket
 import ssl
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from collections import Counter, deque
+from collections.abc import Callable
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -253,76 +254,217 @@ WEBHOOK_BUSY_MESSAGE = (
 )
 
 
+class WebhookLookupError(InvalidPushConfigError):
+    """A webhook hostname lookup failed or timed out (may be temporary)."""
+
+
 def _getaddrinfo(hostname: str) -> list[Any]:
     """Resolve *hostname*; a module-level call so tests can patch the resolver."""
     return socket.getaddrinfo(hostname, None)
 
 
-class _WebhookWorkers:
-    """Dedicated threads for webhook DNS lookups and deliveries.
+def _run_in_daemon_thread(
+    fn: Callable[..., Any],
+    *args: Any,
+    on_finish: Callable[[], None] | None = None,
+) -> asyncio.Future[Any]:
+    """Run blocking *fn* on a new daemon thread; return an awaitable result.
 
-    Keeps slow webhook work off the event loop's default executor, which the
-    rest of the server uses (for example, signature checks run through
-    ``asyncio.to_thread``).
+    Webhook work doesn't use the event loop's default executor, so it can't
+    delay other ``asyncio.to_thread`` callers. The threads are daemons, so one
+    stuck in the OS resolver can't hold up interpreter exit. *on_finish* runs
+    in the thread when *fn* returns, even if the caller stopped waiting.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
 
-    Lookups and deliveries each have a fixed number of slots, and the pool
-    has exactly one thread per slot, so accepted work never queues. A slot is
-    held until its thread really finishes, even if the caller stopped waiting
-    (a timed-out lookup keeps running inside the OS resolver). When every slot
-    of a kind is taken, new work of that kind fails at once with
-    ``WebhookBusyError``.
+    def settle(result: Any, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def runner() -> None:
+        result: Any = None
+        error: BaseException | None = None
+        try:
+            result = fn(*args)
+        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
+            error = exc
+        finally:
+            if on_finish is not None:
+                on_finish()
+        try:
+            loop.call_soon_threadsafe(settle, result, error)
+        except RuntimeError:
+            pass  # the loop is already closed; nobody is waiting
+
+    threading.Thread(target=runner, name="bindu-webhook", daemon=True).start()
+    return future
+
+
+def _literal_results(hostname: str) -> list[Any] | None:
+    """Return getaddrinfo-shaped results for an IP literal, else None."""
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return None
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (hostname, 0))]
+
+
+def _domain_key(hostname: str) -> str:
+    """Group a hostname with its siblings: the last two labels.
+
+    ``a.slow.example`` and ``b.slow.example`` share ``slow.example``, so random
+    subdomains of one slow zone count against one share.
+    """
+    labels = hostname.lower().rstrip(".").split(".")
+    return "domain:" + ".".join(labels[-2:])
+
+
+class _LookupState:
+    __slots__ = ("keys", "finished", "abandoned")
+
+    def __init__(self, keys: list[str]):
+        self.keys = keys
+        self.finished = False
+        self.abandoned = False
+
+
+class _Resolver:
+    """Hostname lookups with bounded, fair use of resolver threads.
+
+    - IP literals never use a thread.
+    - At most ``max_active`` lookups run at once, and at most
+      ``max_active_per_key`` per key (a key is the destination domain, plus
+      the caller when known). A lookup waits up to ``slot_wait`` seconds for
+      a slot, then fails with ``WebhookBusyError``.
+    - A caller whose lookup times out gets its slot back immediately. The
+      OS resolver can't be interrupted, so its thread keeps running; that
+      thread is "abandoned". A key with ``max_abandoned_per_key`` abandoned
+      threads fails new lookups at once, so one slow domain or caller can't
+      collect more. At most ``max_threads`` resolver threads exist in total;
+      when that cap is reached, new lookups fail at once until a stuck
+      thread returns.
     """
 
-    def __init__(self, max_lookups: int = 4, max_deliveries: int = 4):
-        """Create a pool with the given number of lookup and delivery slots."""
-        self._limits = {"lookup": max_lookups, "delivery": max_deliveries}
-        self._in_flight = {"lookup": 0, "delivery": 0}
+    def __init__(
+        self,
+        *,
+        max_active: int = 16,
+        max_active_per_key: int = 4,
+        max_abandoned_per_key: int = 2,
+        max_threads: int = 48,
+        slot_wait: float = 2.0,
+    ):
+        """Create a resolver with the given limits."""
+        self._max_active_per_key = max_active_per_key
+        self._max_abandoned_per_key = max_abandoned_per_key
+        self._max_threads = max_threads
+        self._slot_wait = slot_wait
+        self._active = asyncio.Semaphore(max_active)
+        self._key_sems: dict[str, asyncio.Semaphore] = {}
+        self._key_users: Counter[str] = Counter()
         self._lock = threading.Lock()
-        self._executor: ThreadPoolExecutor | None = None
+        self._threads = 0
+        self._abandoned: Counter[str] = Counter()
 
-    def in_flight(self) -> int:
-        """Return how many lookups and deliveries hold a slot right now."""
+    def stats(self) -> dict[str, int]:
+        """Return the running and abandoned resolver thread counts."""
         with self._lock:
-            return sum(self._in_flight.values())
+            return {
+                "threads": self._threads,
+                "abandoned": sum(self._abandoned.values()),
+            }
 
-    def _get_executor(self) -> ThreadPoolExecutor:
-        with self._lock:
-            if self._executor is None:
-                self._executor = ThreadPoolExecutor(
-                    max_workers=sum(self._limits.values()),
-                    thread_name_prefix="bindu-webhook",
+    def _refuse_if_saturated(self, keys: list[str]) -> None:
+        # Caller holds self._lock.
+        for key in keys:
+            if self._abandoned[key] >= self._max_abandoned_per_key:
+                raise WebhookBusyError(
+                    "Earlier lookups for this destination have not answered."
                 )
-            return self._executor
 
-    def _run(self, kind: str, fn: Any, *args: Any) -> asyncio.Future[Any]:
-        with self._lock:
-            if self._in_flight[kind] >= self._limits[kind]:
-                raise WebhookBusyError(f"All webhook {kind} slots are in use.")
-            self._in_flight[kind] += 1
-
-        def release(_future: Future[Any] | None = None) -> None:
-            with self._lock:
-                self._in_flight[kind] -= 1
-
+    async def _acquire(self, sem: asyncio.Semaphore) -> None:
         try:
-            future = self._get_executor().submit(fn, *args)
-        except BaseException:
-            release()
-            raise
-        future.add_done_callback(release)
-        return asyncio.wrap_future(future)
+            await asyncio.wait_for(sem.acquire(), self._slot_wait)
+        except TimeoutError as exc:
+            raise WebhookBusyError("No webhook lookup slot became free.") from exc
 
-    def lookup(self, hostname: str) -> asyncio.Future[Any]:
-        """Resolve *hostname* on a lookup slot."""
-        return self._run("lookup", _getaddrinfo, hostname)
+    def _finish(self, state: _LookupState) -> None:
+        with self._lock:
+            self._threads -= 1
+            state.finished = True
+            if state.abandoned:
+                for key in state.keys:
+                    self._abandoned[key] -= 1
+                    if self._abandoned[key] <= 0:
+                        del self._abandoned[key]
 
-    def deliver(self, fn: Any, *args: Any) -> asyncio.Future[Any]:
-        """Run the blocking delivery *fn* on a delivery slot."""
-        return self._run("delivery", fn, *args)
+    async def resolve(
+        self, hostname: str, keys: list[str], timeout: float
+    ) -> list[Any]:
+        """Resolve *hostname*, charging the lookup to *keys*.
 
+        Raises:
+            TimeoutError: If the lookup takes longer than *timeout*.
+            OSError: If the resolver fails.
+            WebhookBusyError: If no slot is available.
+        """
+        literal = _literal_results(hostname)
+        if literal is not None:
+            return literal
 
-# One pool per process, shared by every NotificationService.
-_DEFAULT_WORKERS = _WebhookWorkers()
+        with self._lock:
+            self._refuse_if_saturated(keys)
+
+        acquired: list[asyncio.Semaphore] = []
+        users: list[str] = []
+        try:
+            for key in keys:
+                self._key_users[key] += 1
+                users.append(key)
+                sem = self._key_sems.get(key)
+                if sem is None:
+                    sem = self._key_sems[key] = asyncio.Semaphore(
+                        self._max_active_per_key
+                    )
+                await self._acquire(sem)
+                acquired.append(sem)
+            await self._acquire(self._active)
+            acquired.append(self._active)
+
+            state = _LookupState(keys)
+            with self._lock:
+                self._refuse_if_saturated(keys)
+                if self._threads >= self._max_threads:
+                    raise WebhookBusyError(
+                        "Too many webhook lookups are still waiting on the resolver."
+                    )
+                self._threads += 1
+            future = _run_in_daemon_thread(
+                _getaddrinfo, hostname, on_finish=lambda: self._finish(state)
+            )
+            try:
+                return await asyncio.wait_for(future, timeout)
+            except TimeoutError:
+                with self._lock:
+                    if not state.finished:
+                        state.abandoned = True
+                        for key in keys:
+                            self._abandoned[key] += 1
+                raise
+        finally:
+            for sem in acquired:
+                sem.release()
+            for key in users:
+                self._key_users[key] -= 1
+                if self._key_users[key] <= 0:
+                    del self._key_users[key]
+                    self._key_sems.pop(key, None)
 
 
 class _ValidatedPushConfig(dict):
@@ -357,9 +499,11 @@ class NotificationDeliveryError(Exception):
 class NotificationService:
     """Deliver push notification events to configured HTTP endpoints.
 
-    Each event gets one delivery attempt. Limits per delivery:
+    ``send_event`` makes one delivery attempt; queueing, fairness and retries
+    live in ``NotificationDispatcher``. Limits per attempt:
 
-    - ``resolve_timeout``: seconds allowed for the DNS lookup.
+    - ``resolve_timeout``: seconds allowed for the DNS lookup (see
+      ``_Resolver`` for how lookup threads are shared).
     - ``timeout``: seconds allowed for each socket operation.
     - ``delivery_deadline``: wall-clock seconds for the whole delivery (lookup,
       connect, TLS, request and response). A watchdog shuts the socket down at
@@ -373,9 +517,7 @@ class NotificationService:
     resolve_timeout: float = 5.0
     delivery_deadline: float = 10.0
     max_error_body_bytes: int = 4096
-    workers: _WebhookWorkers = field(
-        default_factory=lambda: _DEFAULT_WORKERS, repr=False
-    )
+    resolver: _Resolver = field(default_factory=_Resolver, repr=False)
 
     # --- Metrics ---
     total_sent: int = 0
@@ -434,38 +576,42 @@ class NotificationService:
         hostname = _check_config(config)
         return _resolve_and_check_ip(hostname)
 
-    async def resolve_config(self, config: PushNotificationConfig) -> str:
+    async def resolve_config(
+        self, config: PushNotificationConfig, caller: str | None = None
+    ) -> str:
         """Validate *config* and resolve its hostname off the event loop.
 
-        Applies the same rules as ``validate_config``, but the lookup runs on
-        the dedicated webhook pool and is bounded by ``resolve_timeout``.
+        Applies the same rules as ``validate_config``. The lookup runs on the
+        resolver's own threads, is bounded by ``resolve_timeout``, and is
+        charged to the destination domain and, when given, to *caller*.
 
         Returns:
             The resolved IP address to connect to.
 
         Raises:
-            InvalidPushConfigError: If the config is not an accepted webhook,
-                or the lookup fails or times out.
-            WebhookBusyError: If every lookup slot is in use.
+            InvalidPushConfigError: If the config is not an accepted webhook.
+            WebhookLookupError: If the lookup fails or times out.
+            WebhookBusyError: If no lookup slot is available.
         """
         hostname = _check_config(config)
+        keys = [_domain_key(hostname)]
+        if caller:
+            keys.append(f"caller:{caller}")
         try:
-            results = await asyncio.wait_for(
-                self.workers.lookup(hostname), self.resolve_timeout
-            )
+            results = await self.resolver.resolve(hostname, keys, self.resolve_timeout)
         except TimeoutError as exc:
-            raise InvalidPushConfigError(
+            raise WebhookLookupError(
                 f"Push notification URL hostname lookup exceeded "
                 f"{self.resolve_timeout}s."
             ) from exc
         except OSError as exc:
-            raise InvalidPushConfigError(
+            raise WebhookLookupError(
                 f"Push notification URL hostname could not be resolved: {exc}"
             ) from exc
         return _select_address(results)
 
     async def check_push_config(
-        self, config: PushNotificationConfig
+        self, config: PushNotificationConfig, caller: str | None = None
     ) -> PushNotificationConfig:
         """Resolve and check *config*; return it marked as already checked.
 
@@ -474,9 +620,9 @@ class NotificationService:
 
         Raises:
             InvalidPushConfigError: If the config is not an accepted webhook.
-            WebhookBusyError: If every lookup slot is in use.
+            WebhookBusyError: If no lookup slot is available.
         """
-        await self.resolve_config(config)
+        await self.resolve_config(config, caller)
         return cast(PushNotificationConfig, _ValidatedPushConfig(config))
 
     async def _deliver(
@@ -488,19 +634,14 @@ class NotificationService:
         event: dict[str, Any],
         deadline: float,
     ) -> None:
-        """Make the single delivery attempt on the webhook pool."""
+        """Make one delivery attempt on its own daemon thread."""
         # --- Metrics: count total attempts to send ---
         self.total_sent += 1
 
         try:
-            try:
-                status = await self.workers.deliver(
-                    self._post_once, url, resolved_ip, headers, payload, deadline
-                )
-            except WebhookBusyError as exc:
-                raise NotificationDeliveryError(
-                    None, "All webhook delivery slots are in use"
-                ) from exc
+            status = await _run_in_daemon_thread(
+                self._post_once, url, resolved_ip, headers, payload, deadline
+            )
             logger.debug(
                 "Delivered push notification",
                 event_id=event.get("event_id"),
@@ -639,3 +780,235 @@ class NotificationService:
             "total_success": self.total_success,
             "total_failures": self.total_failures,
         }
+
+
+@dataclass
+class _QueuedEvent:
+    config: PushNotificationConfig
+    event: dict[str, Any]
+    final: bool
+    reserved: bool
+    host: str
+    context: dict[str, Any]
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Return True for failures worth one more try (not 4xx, not a refused URL)."""
+    if isinstance(exc, (WebhookBusyError, WebhookLookupError)):
+        return True
+    if isinstance(exc, NotificationDeliveryError):
+        return exc.status is None or exc.status >= 500 or exc.status == 429
+    return False
+
+
+class NotificationDispatcher:
+    """Deliver push events in the background, in order per task.
+
+    ``enqueue`` never waits on the network: it adds the event to its task's
+    queue and returns. One consumer per task delivers that task's events in
+    order. Limits:
+
+    - Delivery slots: ``shared_slots`` for task webhooks, at most
+      ``per_host_slots`` of them per destination host, and ``reserved_slots``
+      kept for the operator's global webhook. An event waits in its queue for
+      a slot; it isn't dropped for lack of one.
+    - Queues: at most ``max_pending_per_host`` queued intermediate events per
+      host and ``max_pending_total`` events overall. An intermediate event
+      over either cap is dropped; drops are reported as one warning line per
+      host. A final event (terminal status, complete artifact) is only
+      refused at the overall cap.
+    - Retries: a final event that fails for a temporary reason is retried up
+      to ``final_retries`` times after ``retry_delays``; intermediate events
+      get one attempt.
+    - ``aclose`` waits for queued events up to a timeout, then cancels the
+      rest. Delivery threads are daemons, so nothing blocks exit.
+    """
+
+    def __init__(
+        self,
+        service: NotificationService,
+        on_error: Callable[[dict[str, Any], BaseException], None],
+        *,
+        shared_slots: int = 16,
+        per_host_slots: int = 2,
+        reserved_slots: int = 2,
+        max_pending_per_host: int = 256,
+        max_pending_total: int = 4096,
+        final_retries: int = 2,
+        retry_delays: tuple[float, ...] = (0.5, 2.0),
+        drop_report_delay: float = 5.0,
+    ):
+        """Create a dispatcher that sends through *service*."""
+        self._service = service
+        self._on_error = on_error
+        self._shared = asyncio.Semaphore(shared_slots)
+        self._reserved = asyncio.Semaphore(reserved_slots)
+        self._per_host_slots = per_host_slots
+        self._max_pending_per_host = max_pending_per_host
+        self._max_pending_total = max_pending_total
+        self._final_retries = final_retries
+        self._retry_delays = retry_delays or (0.0,)
+        self._drop_report_delay = drop_report_delay
+        self._queues: dict[Any, deque[_QueuedEvent]] = {}
+        self._consumers: dict[Any, asyncio.Task[None]] = {}
+        self._host_sems: dict[str, asyncio.Semaphore] = {}
+        self._host_users: Counter[str] = Counter()
+        self._pending_by_host: Counter[str] = Counter()
+        self._pending_total = 0
+        self._dropped: Counter[str] = Counter()
+        self._drop_timers: dict[str, asyncio.TimerHandle] = {}
+        self._closed = False
+
+    def pending(self) -> int:
+        """Return how many events are queued or being delivered."""
+        return self._pending_total
+
+    def enqueue(
+        self,
+        key: Any,
+        config: PushNotificationConfig,
+        event: dict[str, Any],
+        *,
+        final: bool,
+        reserved: bool = False,
+        context: dict[str, Any] | None = None,
+    ) -> bool:
+        """Queue *event* for delivery after earlier events with the same *key*.
+
+        Returns:
+            True if queued, False if dropped.
+        """
+        host = (urlparse(config["url"]).hostname or "").lower()
+        if self._closed:
+            self._record_drop(host)
+            return False
+        if not final and self._pending_by_host[host] >= self._max_pending_per_host:
+            self._record_drop(host)
+            return False
+        if self._pending_total >= self._max_pending_total:
+            if final:
+                logger.error(
+                    "Push notification queue is full; final event not queued",
+                    host=host,
+                )
+            else:
+                self._record_drop(host)
+            return False
+
+        item = _QueuedEvent(config, event, final, reserved, host, context or {})
+        self._queues.setdefault(key, deque()).append(item)
+        self._pending_by_host[host] += 1
+        self._pending_total += 1
+        consumer = self._consumers.get(key)
+        if consumer is None or consumer.done():
+            self._consumers[key] = asyncio.get_running_loop().create_task(
+                self._consume(key), name=f"push-dispatch-{key}"
+            )
+        return True
+
+    async def aclose(self, timeout: float = 5.0) -> int:
+        """Stop accepting events, deliver what is queued within *timeout*.
+
+        Returns:
+            The number of events that were not delivered.
+        """
+        self._closed = True
+        consumers = [task for task in self._consumers.values() if not task.done()]
+        if consumers:
+            _, still_running = await asyncio.wait(consumers, timeout=timeout)
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*still_running, return_exceptions=True)
+        undelivered = sum(len(queue) for queue in self._queues.values())
+        self._queues.clear()
+        self._consumers.clear()
+        self._pending_by_host.clear()
+        self._pending_total = 0
+        for host in list(self._drop_timers):
+            self._drop_timers.pop(host).cancel()
+            self._report_drops(host)
+        if undelivered:
+            logger.warning(
+                "Push notifications not delivered before shutdown",
+                count=undelivered,
+            )
+        return undelivered
+
+    def _record_drop(self, host: str) -> None:
+        self._dropped[host] += 1
+        if host in self._drop_timers:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._report_drops(host)
+            return
+        self._drop_timers[host] = loop.call_later(
+            self._drop_report_delay, self._report_drops, host
+        )
+
+    def _report_drops(self, host: str) -> None:
+        self._drop_timers.pop(host, None)
+        count = self._dropped.pop(host, 0)
+        if count:
+            logger.warning(
+                "Dropped push notifications because the destination queue is full",
+                host=host,
+                count=count,
+            )
+
+    async def _consume(self, key: Any) -> None:
+        queue = self._queues[key]
+        try:
+            while queue:
+                item = queue[0]
+                try:
+                    await self._deliver_with_retries(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - reported, then next event
+                    self._on_error(item.context, exc)
+                queue.popleft()
+                self._pending_by_host[item.host] -= 1
+                if self._pending_by_host[item.host] <= 0:
+                    del self._pending_by_host[item.host]
+                self._pending_total -= 1
+        finally:
+            if self._queues.get(key) is queue and not queue:
+                del self._queues[key]
+            if self._consumers.get(key) is asyncio.current_task():
+                del self._consumers[key]
+
+    async def _deliver_with_retries(self, item: _QueuedEvent) -> None:
+        attempts = 1 + (self._final_retries if item.final else 0)
+        for attempt in range(attempts):
+            try:
+                await self._deliver_once(item)
+                return
+            except Exception as exc:
+                if attempt + 1 >= attempts or not _is_retryable(exc):
+                    raise
+                delay = self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
+                await asyncio.sleep(delay)
+
+    async def _deliver_once(self, item: _QueuedEvent) -> None:
+        if item.reserved:
+            async with self._reserved:
+                await self._service.send_event(item.config, item.event)
+            return
+
+        sem = self._host_sems.get(item.host)
+        if sem is None:
+            sem = self._host_sems[item.host] = asyncio.Semaphore(self._per_host_slots)
+        self._host_users[item.host] += 1
+        try:
+            # Wait for the host's slot first, so events for a slow host queue
+            # without holding any of the shared slots.
+            async with sem:
+                async with self._shared:
+                    await self._service.send_event(item.config, item.event)
+        finally:
+            self._host_users[item.host] -= 1
+            if self._host_users[item.host] <= 0:
+                del self._host_users[item.host]
+                self._host_sems.pop(item.host, None)

@@ -1,0 +1,461 @@
+"""Background delivery of push notifications: queueing, fairness, retries."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import http.server
+import json
+import socket
+import socketserver
+import threading
+import time
+from typing import Any, cast
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import pytest
+
+from bindu.server.notifications.push_manager import PushNotificationManager
+from bindu.utils.notifications import NotificationDispatcher, _Resolver
+
+# Port band reserved for this workstream's loopback listeners.
+_PORT_BAND = range(3850, 3860)
+_LOOPBACK = {"127.0.0.1", "::1"}
+
+
+@pytest.fixture(autouse=True)
+def _loopback_only_network(monkeypatch):
+    """Map *.test names to 127.0.0.1 and fail anything else that hits the network.
+
+    The fake resolver echoes the requested port, so ``socket.create_connection``
+    keeps working for the loopback listeners. ``tarpit*`` names never answer
+    until the test releases them.
+    """
+    real_getaddrinfo = socket.getaddrinfo
+    release = threading.Event()
+
+    def fake_getaddrinfo(host, port=None, *args, **kwargs):
+        if host in _LOOPBACK:
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        if host.startswith("tarpit"):
+            release.wait(10)
+            raise socket.gaierror(socket.EAI_AGAIN, "no answer")
+        if host.endswith(".test"):
+            p = port if isinstance(port, int) else 0
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+        raise AssertionError(f"unexpected DNS lookup for {host!r} in a unit test")
+
+    real_connect = socket.socket.connect
+
+    def guarded_connect(self, address):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            if address[0] not in _LOOPBACK:
+                raise AssertionError(f"non-loopback connect to {address!r}")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    yield release
+    release.set()
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+
+class _Webhook:
+    """Records what a loopback webhook received and how many ran at once."""
+
+    def __init__(self, delay=0.0, statuses=None, hang=False):
+        self.delay = delay
+        self.statuses = list(statuses or [])
+        self.hang = hang
+        self.events: list[dict[str, Any]] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _webhook(hook: _Webhook):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - stdlib handler naming
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            with hook.lock:
+                hook.in_flight += 1
+                hook.max_in_flight = max(hook.max_in_flight, hook.in_flight)
+                status = hook.statuses.pop(0) if hook.statuses else 204
+            try:
+                if hook.hang:
+                    time.sleep(30)
+                    return
+                time.sleep(hook.delay)
+                if status < 300:
+                    with hook.lock:
+                        hook.events.append(json.loads(body))
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            finally:
+                with hook.lock:
+                    hook.in_flight -= 1
+
+        def log_message(self, format: str, *args: Any) -> None:  # quiet
+            pass
+
+    server = None
+    for port in _PORT_BAND:
+        try:
+            server = _Server(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            continue
+    if server is None:
+        pytest.fail(f"No free port in {_PORT_BAND.start}-{_PORT_BAND.stop - 1}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _manager(global_url=None, **dispatcher_kwargs) -> PushNotificationManager:
+    manifest = Mock()
+    manifest.capabilities = {"push_notifications": True}
+    manifest.global_webhook_url = global_url
+    manifest.global_webhook_token = None
+    manager = PushNotificationManager(manifest=manifest)
+    manager.notification_service.resolver = _Resolver()
+    if dispatcher_kwargs:
+        manager._dispatcher = NotificationDispatcher(
+            manager.notification_service,
+            on_error=manager._on_delivery_error,
+            **dispatcher_kwargs,
+        )
+    return manager
+
+
+async def _register(manager, task_id, url):
+    await manager.register_push_config(task_id, {"id": uuid4(), "url": url})
+
+
+async def _until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    return predicate()
+
+
+class TestBackgroundDelivery:
+    @pytest.mark.asyncio
+    async def test_ten_concurrent_final_events_are_all_delivered(self):
+        """Ten tasks finishing at once to a 300 ms webhook: all ten arrive."""
+        hook = _Webhook(delay=0.3)
+        with _webhook(hook) as port:
+            manager = _manager()
+            tasks = [uuid4() for _ in range(10)]
+            for task_id in tasks:
+                await _register(manager, task_id, f"http://hooks.test:{port}/h")
+
+            await asyncio.gather(
+                *(
+                    manager.notify_lifecycle(t, uuid4(), "completed", True)
+                    for t in tasks
+                )
+            )
+            assert await _until(lambda: len(hook.events) == 10, timeout=6)
+
+        assert {e["task_id"] for e in hook.events} == {str(t) for t in tasks}
+        # One destination host never gets more than its two slots.
+        assert hook.max_in_flight <= 2
+        await manager.aclose(timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_slow_webhook_does_not_delay_the_caller(self):
+        """The worker's await returns at once; delivery happens afterwards."""
+        hook = _Webhook(delay=1.0)
+        with _webhook(hook) as port:
+            manager = _manager()
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://hooks.test:{port}/h")
+
+            started = time.monotonic()
+            await manager.notify_lifecycle(task_id, uuid4(), "working", False)
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert time.monotonic() - started < 0.05
+
+            assert await _until(lambda: len(hook.events) == 2, timeout=5)
+        await manager.aclose(timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_order_is_kept_per_task(self):
+        """Events for one task arrive in the order they were produced."""
+        hook = _Webhook(delay=0.01)
+        with _webhook(hook) as port:
+            manager = _manager()
+            first, second = uuid4(), uuid4()
+            for task_id in (first, second):
+                await _register(manager, task_id, f"http://hooks.test:{port}/h")
+
+            for i in range(12):
+                for task_id in (first, second):
+                    final = i == 11
+                    state = "completed" if final else f"step-{i}"
+                    await manager.notify_lifecycle(task_id, uuid4(), state, final)
+            assert await _until(lambda: len(hook.events) == 24, timeout=8)
+
+        for task_id in (first, second):
+            sequences = [
+                e["sequence"] for e in hook.events if e["task_id"] == str(task_id)
+            ]
+            assert sequences == list(range(1, 13))
+        await manager.aclose(timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_never_answering_dns_does_not_block_another_tenant(self):
+        """Four registrations whose DNS hangs: another tenant registers and is notified."""
+        hook = _Webhook()
+        with _webhook(hook) as port:
+            manager = _manager()
+            manager.notification_service.resolve_timeout = 0.3
+            tarpits = [
+                asyncio.create_task(
+                    manager.validate_push_config(
+                        {"id": uuid4(), "url": f"http://tarpit{i}.test/h"}
+                    )
+                )
+                for i in range(4)
+            ]
+            await asyncio.sleep(0.05)
+
+            victim = uuid4()
+            started = time.monotonic()
+            checked = await manager.validate_push_config(
+                {"id": uuid4(), "url": f"http://hooks.test:{port}/h"}
+            )
+            await manager.register_push_config(victim, checked)
+            assert time.monotonic() - started < 0.5
+
+            results = await asyncio.gather(*tarpits, return_exceptions=True)
+            assert all(isinstance(r, Exception) for r in results)
+
+            # The tarpit threads are still stuck in the resolver; registration
+            # and delivery for everyone else carry on.
+            later = uuid4()
+            await _register(manager, later, f"http://hooks.test:{port}/h")
+            await manager.notify_lifecycle(victim, uuid4(), "completed", True)
+            await manager.notify_lifecycle(later, uuid4(), "completed", True)
+            assert await _until(lambda: len(hook.events) == 2, timeout=5)
+        await manager.aclose(timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_stalling_hosts_cannot_starve_others_or_the_global_webhook(self):
+        """A host that never answers keeps to its slots; others wait, not drop."""
+        stall, good, operator = _Webhook(hang=True), _Webhook(), _Webhook()
+        with (
+            _webhook(stall) as stall_port,
+            _webhook(good) as good_port,
+            _webhook(operator) as operator_port,
+        ):
+            manager = _manager(
+                global_url=f"http://inbox.test:{operator_port}/events",
+                shared_slots=3,
+                per_host_slots=2,
+                reserved_slots=1,
+                final_retries=0,
+            )
+            manager.notification_service.delivery_deadline = 1.0
+
+            stalled = [uuid4() for _ in range(5)]
+            for task_id in stalled:
+                await _register(manager, task_id, f"http://stall.test:{stall_port}/h")
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            await asyncio.sleep(0.2)
+            assert stall.max_in_flight == 2  # never more than its two slots
+
+            other = uuid4()
+            await _register(manager, other, f"http://good.test:{good_port}/h")
+            await manager.notify_lifecycle(other, uuid4(), "completed", True)
+            # A task without its own webhook goes to the operator's global one.
+            await manager.notify_lifecycle(uuid4(), uuid4(), "completed", True)
+
+            assert await _until(lambda: len(good.events) == 1, timeout=2)
+            assert await _until(lambda: len(operator.events) == 1, timeout=2)
+            await manager.aclose(timeout=0.2)
+
+    @pytest.mark.asyncio
+    async def test_final_event_is_retried_and_intermediate_is_not(self):
+        """A 503 on a final event is retried; on an intermediate event it isn't."""
+        hook = _Webhook(statuses=[503, 204, 503])
+        with _webhook(hook) as port:
+            manager = _manager(retry_delays=(0.05,))
+            final_task, chatty_task = uuid4(), uuid4()
+            await _register(manager, final_task, f"http://hooks.test:{port}/h")
+            await manager.notify_lifecycle(final_task, uuid4(), "completed", True)
+            assert await _until(lambda: len(hook.events) == 1, timeout=3)
+
+            await _register(manager, chatty_task, f"http://hooks.test:{port}/h")
+            await manager.notify_lifecycle(chatty_task, uuid4(), "working", False)
+            assert await _until(lambda: manager._dispatcher.pending() == 0, timeout=3)
+
+        assert [e["status"]["state"] for e in hook.events] == ["completed"]
+        assert hook.statuses == []  # the 503 for the intermediate event was used
+        await manager.aclose(timeout=1)
+
+    @pytest.mark.asyncio
+    async def test_full_destination_queue_drops_intermediate_and_reports_once(self):
+        """Over the per-host cap, intermediate events drop with one warning line."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager(
+                max_pending_per_host=3, drop_report_delay=0.1, final_retries=0
+            )
+            manager.notification_service.delivery_deadline = 0.5
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://stall.test:{port}/h")
+
+            with patch("bindu.utils.notifications.logger") as mock_logger:
+                for i in range(10):
+                    await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+                assert manager._dispatcher.pending() == 4  # 3 queued + the final
+                await asyncio.sleep(0.3)
+
+            drop_lines = [
+                c
+                for c in mock_logger.warning.call_args_list
+                if "Dropped push notifications" in c.args[0]
+            ]
+            assert len(drop_lines) == 1
+            assert drop_lines[0].kwargs == {"host": "stall.test", "count": 7}
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_aclose_does_not_hang_on_stuck_deliveries(self):
+        """Shutdown waits briefly, then cancels; a hanging webhook can't hold it."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager()
+            for _ in range(3):
+                task_id = uuid4()
+                await _register(manager, task_id, f"http://stall.test:{port}/h")
+                await manager.notify_lifecycle(task_id, uuid4(), "working", False)
+                await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            await asyncio.sleep(0.1)
+
+            started = time.monotonic()
+            undelivered = await manager.aclose(timeout=0.3)
+            assert time.monotonic() - started < 1.0
+            assert undelivered == 6
+            assert manager._dispatcher.pending() == 0
+
+            # After shutdown nothing new is queued.
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert manager._dispatcher.pending() == 0
+
+    @pytest.mark.asyncio
+    async def test_loop_teardown_cancels_consumers_cleanly(self):
+        """Cancelling the consumer tasks (as asyncio.run does) leaves nothing behind."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager()
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://stall.test:{port}/h")
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            await asyncio.sleep(0.1)
+
+            consumers = list(manager._dispatcher._consumers.values())
+            assert consumers
+            for consumer in consumers:
+                consumer.cancel()
+            results = await asyncio.gather(*consumers, return_exceptions=True)
+            assert all(isinstance(r, asyncio.CancelledError) for r in results)
+            assert manager._dispatcher._consumers == {}
+
+
+class _DoneManifest:
+    """Manifest stub whose handler answers at once."""
+
+    def __init__(self) -> None:
+        self.name = "push-dispatch-stub"
+        self.enable_system_message = False
+        self.enable_context_based_history = False
+        self.did_extension = Mock()
+        self.did_extension.did = "did:bindu:push-dispatch-stub"
+
+    def run(self, message_history: list) -> object:
+        async def _gen():
+            yield "done"
+
+        return _gen()
+
+
+class TestWorkerIsNotHeldByWebhooks:
+    @pytest.mark.asyncio
+    async def test_hanging_webhook_does_not_slow_task_execution(self):
+        """Five tasks, one worker slot, every webhook hangs: all still complete."""
+        from bindu.server.scheduler.memory_scheduler import InMemoryScheduler
+        from bindu.server.storage.memory_storage import InMemoryStorage
+        from bindu.server.workers.manifest_worker import ManifestWorker
+
+        stall = _Webhook(hang=True)
+        storage = InMemoryStorage()
+        with _webhook(stall) as port:
+            manager = _manager()
+            task_ids = []
+            for i in range(5):
+                task_id, context_id = uuid4(), uuid4()
+                await _register(manager, task_id, f"http://stall.test:{port}/h")
+                await storage.submit_task(
+                    context_id,
+                    {
+                        "role": "user",
+                        "kind": "message",
+                        "message_id": uuid4(),
+                        "task_id": task_id,
+                        "context_id": context_id,
+                        "parts": [{"kind": "text", "text": f"t{i}"}],
+                    },
+                )
+                task_ids.append((task_id, context_id))
+
+            async with InMemoryScheduler() as scheduler:
+                worker = ManifestWorker(
+                    manifest=cast(Any, _DoneManifest()),
+                    scheduler=scheduler,
+                    storage=storage,
+                    lifecycle_notifier=manager.notify_lifecycle,
+                    max_concurrent_tasks=1,
+                )
+                started = time.monotonic()
+                async with worker.run():
+                    for task_id, context_id in task_ids:
+                        await scheduler.run_task(
+                            {"task_id": task_id, "context_id": context_id}
+                        )
+
+                    async def all_completed():
+                        for task_id, _ in task_ids:
+                            task = await storage.load_task(task_id)
+                            if task is None or task["status"]["state"] != "completed":
+                                return False
+                        return True
+
+                    deadline = time.monotonic() + 5
+                    while not await all_completed() and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    assert await all_completed()
+                elapsed = time.monotonic() - started
+
+            # Inline delivery would wait on the hanging webhook for every
+            # lifecycle event; queued delivery lets every task finish at once.
+            assert elapsed < 3
+            assert manager._dispatcher.pending() > 0
+            await manager.aclose(timeout=0.1)
