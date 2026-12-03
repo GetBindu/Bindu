@@ -451,6 +451,10 @@ class TestStatusApi:
             waiter.join(timeout=5)
             assert not waiter.is_alive()
         finally:
+            if waiter.is_alive():
+                # A failed assertion left the session pending: remove it so
+                # the long-poll ends on its next lookup instead of in 300 s.
+                manager.delete_session(sid)
             waiter.join(timeout=10)
 
         status = result["response"].json()
