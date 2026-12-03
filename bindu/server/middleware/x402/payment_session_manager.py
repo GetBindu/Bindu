@@ -115,10 +115,11 @@ class PaymentSession:
     poll_token_hash: bytes = b""
     # Captured payment as UTF-8 JSON; parsed again only when used.
     payment_token: Optional[bytes] = None
-    # When the captured payment's signed authorization can no longer be
-    # settled (its validBefore, less a safety margin). From then on the
-    # session is pending again so the payer can submit a fresh payment.
-    authorization_expires_at: Optional[datetime] = None
+    # Unix second from which the captured payment's signed authorization can
+    # no longer be settled (its validBefore, less a safety margin). From then
+    # on the session is pending again so the payer can submit a fresh
+    # payment. An int: a signed uint256 may be beyond what datetime holds.
+    authorization_expires_at: Optional[int] = None
     status: str = "pending"  # pending, completed, expired
     opened: bool = False
     token_retrieved_at: Optional[datetime] = None
@@ -213,10 +214,10 @@ class PaymentSessionManager:
             session = self._sessions.get(sid)
             if session is None:
                 continue
+            # Same order as get_session: a lapse that came first reopens.
+            self._reopen_if_authorization_expired(session)
             if session.is_expired():
                 expired.append(sid)
-            else:
-                self._reopen_if_authorization_expired(session)
         for sid in expired:
             removed = self._remove(sid)
             if removed is not None:
@@ -316,6 +317,11 @@ class PaymentSessionManager:
         if session is None:
             return None
 
+        # Before the expiry check: if the authorization lapsed before the
+        # session's (retrieval-shortened) deadline, the session reopened at
+        # that moment, whenever a lookup notices it.
+        self._reopen_if_authorization_expired(session)
+
         if session.is_expired():
             # Mark as expired and remove
             session.status = "expired"
@@ -323,7 +329,6 @@ class PaymentSessionManager:
             logger.info("Session expired: {}", redact_session_id(session_id))
             return None
 
-        self._reopen_if_authorization_expired(session)
         return session
 
     def _reopen_if_authorization_expired(self, session: PaymentSession) -> None:
@@ -335,8 +340,13 @@ class PaymentSessionManager:
         pending: pollers stop receiving it and the payer can pay again on
         the same link.
         """
-        expires = session.authorization_expires_at
-        if session.payment_token is None or expires is None or _now() < expires:
+        lapses_at = session.authorization_expires_at
+        if session.payment_token is None or lapses_at is None:
+            return
+        if _now().timestamp() < lapses_at:
+            return
+        if lapses_at > session.expires_at.timestamp():
+            # The session's own deadline came first: it ends, not reopens.
             return
         self._stored_bytes -= len(session.payment_token)
         session.payment_token = None
@@ -407,16 +417,17 @@ class PaymentSessionManager:
         self,
         session_id: str,
         payment_token: bytes,
-        authorization_expires_at: Optional[datetime] = None,
+        authorization_expires_at: Optional[int] = None,
     ) -> bool:
         """Mark session as completed with a captured payment.
 
         Args:
             session_id: Session ID
             payment_token: The captured payment payload as UTF-8 JSON
-            authorization_expires_at: When the payment's authorization stops
-                being settleable; the session reopens then. None keeps the
-                payment for the session's whole lifetime.
+            authorization_expires_at: Unix second from which the payment's
+                authorization can no longer settle; the session reopens
+                then. None keeps the payment for the session's whole
+                lifetime.
 
         Returns:
             True if session was completed successfully, False otherwise

@@ -1173,7 +1173,10 @@ paths:
 
         A session lasts 5 minutes from creation; opening the page does
         not extend it. It is removed 60 seconds after its payment token
-        is first returned. Each client can hold 20 open sessions; at the
+        is first returned, unless the payment's authorization lapses
+        first (its `validBefore` less 6 seconds): then the session is
+        pending again with its original lifetime, and the payer can pay
+        again on the same link. Each client can hold 20 open sessions; at the
         limit its oldest session that nobody has opened and that is more
         than 60 seconds old is replaced.
       security: []

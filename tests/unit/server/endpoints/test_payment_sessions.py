@@ -14,17 +14,22 @@ import re
 import socket
 import threading
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import quote
 
+import httpx
 import pytest
 from eth_account import Account
+from eth_account.signers.local import LocalAccount
+from eth_typing import Hash32
 from loguru import logger as loguru_logger
 from pydantic import BaseModel
 from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.responses import Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 from x402 import PaymentPayload, PaymentRequirements
@@ -87,7 +92,7 @@ PAYER = Account.create()
 def _sign(
     payload: PaymentPayload,
     requirement: PaymentRequirements = REQUIREMENT,
-    account=PAYER,
+    account: LocalAccount = PAYER,
 ) -> PaymentPayload:
     """Sign the payload's EIP-3009 authorization as the x402 client does."""
     extra = requirement.extra or {}
@@ -98,7 +103,9 @@ def _sign(
         extra["name"],
         extra["version"],
     )
-    signature = account.unsafe_sign_hash(digest).signature.hex().removeprefix("0x")
+    signature = (
+        account.unsafe_sign_hash(Hash32(digest)).signature.hex().removeprefix("0x")
+    )
     return payload.model_copy(
         update={"payload": {**payload.payload, "signature": "0x" + signature}}
     )
@@ -160,9 +167,12 @@ def fake_app() -> SimpleNamespace:
     )
 
 
-def _routes_for(app_obj) -> list[Route]:
-    def bind(endpoint):
-        async def handler(request: Request):
+_Endpoint = Callable[[SimpleNamespace, Request], Awaitable[Response]]
+
+
+def _routes_for(app_obj: SimpleNamespace) -> list[Route]:
+    def bind(endpoint: _Endpoint) -> Callable[[Request], Awaitable[Response]]:
+        async def handler(request: Request) -> Response:
             return await endpoint(app_obj, request)
 
         return handler
@@ -183,7 +193,7 @@ def _routes_for(app_obj) -> list[Route]:
 
 
 @pytest.fixture
-def client(fake_app: SimpleNamespace):
+def client(fake_app: SimpleNamespace) -> Iterator[TestClient]:
     with TestClient(Starlette(routes=_routes_for(fake_app))) as c:
         yield c
 
@@ -210,7 +220,9 @@ def _new_session(client: TestClient) -> str:
     return _start(client)[0]
 
 
-def _status(client: TestClient, sid: str, poll_token: str | None, query: str = ""):
+def _status(
+    client: TestClient, sid: str, poll_token: str | None, query: str = ""
+) -> httpx.Response:
     headers = {} if poll_token is None else {POLL_TOKEN_HEADER: poll_token}
     return client.get(f"/api/payment-status/{sid}{query}", headers=headers)
 
@@ -218,7 +230,9 @@ def _status(client: TestClient, sid: str, poll_token: str | None, query: str = "
 _CAPTURE_HEADERS = {"header": "X-PAYMENT", "signature": "PAYMENT-SIGNATURE"}
 
 
-def _capture(client: TestClient, sid: str, payment: str, via: str = "query"):
+def _capture(
+    client: TestClient, sid: str, payment: str, via: str = "query"
+) -> httpx.Response:
     if via in _CAPTURE_HEADERS:
         return client.get(
             f"/payment-capture?session_id={sid}",
@@ -545,15 +559,15 @@ class TestResourceLimits:
 
     def test_global_cap_returns_503_with_real_wait(self, client, fake_app, monkeypatch):
         monkeypatch.setattr(psm, "MAX_LIVE_SESSIONS", 2)
+        frozen = datetime.now(timezone.utc)
+        monkeypatch.setattr(psm, "_now", lambda: frozen)
         first = _new_session(client)
         _new_session(client)
         manager = fake_app._payment_session_manager
-        manager._sessions[first].expires_at = datetime.now(timezone.utc) + timedelta(
-            seconds=42
-        )
+        manager._sessions[first].expires_at = frozen + timedelta(seconds=42)
         resp = client.post("/api/start-payment-session")
         assert resp.status_code == 503
-        assert int(resp.headers["retry-after"]) in (42, 43)
+        assert int(resp.headers["retry-after"]) == 42
         assert len(manager._sessions) == 2
 
     def test_expired_sessions_free_capacity(self, client, fake_app, monkeypatch):
@@ -1107,20 +1121,25 @@ class TestAuthorizationCheck:
     """The signed authorization, not only the accepted block, must match."""
 
     @staticmethod
-    def _with_authorization(**changes) -> PaymentPayload:
-        """A payload with changed authorization fields, re-signed if possible.
+    def _changed(**changes: object) -> PaymentPayload:
+        """A payload with changed authorization fields, signature unchanged.
 
-        Re-signing means only the field check can refuse it.
+        For malformed values that cannot be signed at all.
         """
         payload = _valid_payload()
         authorization = {**payload.payload["authorization"], **changes}
-        changed = payload.model_copy(
+        return payload.model_copy(
             update={"payload": {**payload.payload, "authorization": authorization}}
         )
-        try:
-            return _sign(changed)
-        except Exception:
-            return changed
+
+    @classmethod
+    def _with_authorization(cls, **changes: object) -> PaymentPayload:
+        """A payload with changed authorization fields, re-signed.
+
+        Re-signing means only the field check can refuse it; a signing
+        error fails the test instead of leaving a stale signature.
+        """
+        return _sign(cls._changed(**changes))
 
     @pytest.mark.parametrize(
         "changes",
@@ -1129,9 +1148,7 @@ class TestAuthorizationCheck:
             {"to": "0x00000000000000000000000000000000000000ff"},
             {"value": "1"},
             {"value": str(int(REQUIREMENT.amount) + 1)},
-            {"value": "not-a-number"},
             {"validBefore": "1"},
-            {"validBefore": None},
         ],
     )
     def test_authorization_that_cannot_settle_is_refused(
@@ -1139,6 +1156,24 @@ class TestAuthorizationCheck:
     ):
         sid, poll = _start(client)
         junk = self._with_authorization(**changes)
+        self._assert_refused_and_pending(client, fake_app, sid, poll, junk)
+
+    @pytest.mark.parametrize(
+        "changes", [{"value": "not-a-number"}, {"validBefore": None}]
+    )
+    def test_malformed_authorization_is_refused(self, client, fake_app, changes):
+        sid, poll = _start(client)
+        junk = self._changed(**changes)
+        self._assert_refused_and_pending(client, fake_app, sid, poll, junk)
+
+    @staticmethod
+    def _assert_refused_and_pending(
+        client: TestClient,
+        fake_app: SimpleNamespace,
+        sid: str,
+        poll: str,
+        junk: PaymentPayload,
+    ) -> None:
         resp = _capture(client, sid, _b64(junk), "signature")
         assert resp.status_code == 400
         assert INVALID_PAYMENT_MESSAGE in resp.text
@@ -1261,16 +1296,21 @@ class TestEvictionGrace:
         assert grace - 5 <= int(resp.headers["retry-after"]) <= grace
         assert all(sid in capped._sessions for sid in sids)
 
-    def test_retry_after_is_when_a_session_leaves_grace(self, client, capped):
+    def test_retry_after_is_when_a_session_leaves_grace(
+        self, client, capped, monkeypatch
+    ):
+        clock = [datetime.now(timezone.utc)]
+        monkeypatch.setattr(psm, "_now", lambda: clock[0])
         sids = [_new_session(client) for _ in range(3)]
         for sid in sids[:2]:
             client.get(f"/payment-capture?session_id={sid}")
         capped._sessions[sids[2]].created_at -= timedelta(seconds=50)
         resp = client.post("/api/start-payment-session")
         assert resp.status_code == 429
-        assert int(resp.headers["retry-after"]) in (10, 11)
+        wait = int(resp.headers["retry-after"])
+        assert wait == int(psm.EVICTION_GRACE.total_seconds()) - 50
 
-        capped._sessions[sids[2]].created_at -= timedelta(seconds=11)
+        clock[0] += timedelta(seconds=wait)
         assert client.post("/api/start-payment-session").status_code == 200
         assert sids[2] not in capped._sessions
 
@@ -1446,7 +1486,7 @@ class TestSignatureCheck:
 
     @pytest.mark.parametrize("nonce", ["0x1234", "ab" * 32, "0x" + "zz" * 32, 5])
     def test_malformed_nonce_refused(self, client, nonce):
-        payload = TestAuthorizationCheck._with_authorization(nonce=nonce)
+        payload = TestAuthorizationCheck._changed(nonce=nonce)
         sid = _new_session(client)
         assert _capture(client, sid, _b64(payload), "header").status_code == 400
 
@@ -1663,9 +1703,7 @@ def _payment_valid_until(valid_before: int, nonce_byte: str = "cd") -> PaymentPa
 
 def _lapse(manager: PaymentSessionManager, sid: str) -> None:
     """Move a captured payment's authorization expiry into the past."""
-    manager._sessions[sid].authorization_expires_at = datetime.now(
-        timezone.utc
-    ) - timedelta(seconds=1)
+    manager._sessions[sid].authorization_expires_at = int(time.time()) - 1
 
 
 class TestAuthorizationLapse:
@@ -1682,9 +1720,8 @@ class TestAuthorizationLapse:
         resp = _capture(client, sid, _b64(_payment_valid_until(valid_before)), "header")
         assert resp.status_code == 200
         session = fake_app._payment_session_manager._sessions[sid]
-        assert session.authorization_expires_at == datetime.fromtimestamp(
-            valid_before - payment_sessions._VALID_BEFORE_MARGIN_SECONDS,
-            tz=timezone.utc,
+        assert session.authorization_expires_at == (
+            valid_before - payment_sessions._VALID_BEFORE_MARGIN_SECONDS
         )
 
     def test_lapsed_payment_is_not_returned(self, client, fake_app):
@@ -1747,7 +1784,7 @@ class TestAuthorizationLapse:
         manager.complete_session(
             session.session_id,
             _valid_json().encode(),
-            datetime.now(timezone.utc) - timedelta(seconds=1),
+            int(time.time()) - 1,
         )
         import asyncio
 
@@ -1763,12 +1800,89 @@ class TestAuthorizationLapse:
         manager.complete_session(
             session.session_id,
             _valid_json().encode(),
-            datetime.now(timezone.utc) - timedelta(seconds=1),
+            int(time.time()) - 1,
         )
         assert manager._stored_bytes > 0
         assert manager._purge_expired(manager._sessions) == 0
         assert manager._stored_bytes == 0
         assert session.session_id in manager._sessions
+
+
+class TestLapseCutoff:
+    """One cutoff rule for capture and lookup, applied in deadline order."""
+
+    def test_no_time_left_at_capture_is_refused(self, client, fake_app):
+        margin = payment_sessions._VALID_BEFORE_MARGIN_SECONDS
+        sid = _new_session(client)
+        payment = _payment_valid_until(int(time.time()) + margin)
+        resp = _capture(client, sid, _b64(payment), "header")
+        assert resp.status_code == 400
+        assert fake_app._payment_session_manager._sessions[sid].status == "pending"
+
+    def test_lapse_during_signature_check_is_refused(
+        self, client, fake_app, monkeypatch
+    ):
+        """The deadline is checked again right before the payment is stored."""
+        monkeypatch.setattr(payment_sessions, "_authorization_valid", lambda *a: True)
+        margin = payment_sessions._VALID_BEFORE_MARGIN_SECONDS
+        sid = _new_session(client)
+        payment = _payment_valid_until(int(time.time()) + margin - 1)
+        resp = _capture(client, sid, _b64(payment), "header")
+        assert resp.status_code == 400
+        assert "Payment Successful" not in resp.text
+        assert fake_app._payment_session_manager._sessions[sid].status == "pending"
+
+    def test_valid_before_beyond_datetime_range_is_captured(self, client, fake_app):
+        sid, poll = _start(client)
+        payment = _payment_valid_until(10**20)
+        assert _capture(client, sid, _b64(payment), "header").status_code == 200
+        assert _status(client, sid, poll).json()["status"] == "completed"
+
+    def test_identical_retry_with_non_finite_number_is_success(self, client):
+        sid = _new_session(client)
+        payload = json.loads(_valid_json())
+        payload["payload"]["memo"] = "__INF__"
+        raw = json.dumps(payload).replace('"__INF__"', "1e999")
+        assert _capture(client, sid, raw, "header").status_code == 200
+        again = _capture(client, sid, raw, "header")
+        assert again.status_code == 200
+        assert "Payment Successful" in again.text
+
+    def _retrieved(
+        self, client: TestClient, manager: PaymentSessionManager
+    ) -> tuple[str, str, psm.PaymentSession]:
+        sid, poll = _start(client)
+        assert _capture(client, sid, _valid_json()).status_code == 200
+        assert "payment_token" in _status(client, sid, poll).json()
+        return sid, poll, manager._sessions[sid]
+
+    @pytest.mark.parametrize("path", ["lookup", "cleanup"])
+    def test_lapse_before_retrieval_deadline_reopens(self, client, fake_app, path):
+        """Lapse came first, but nothing looked until after the retrieval
+        deadline: the session reopened at the lapse, so it is still there."""
+        manager = fake_app._payment_session_manager
+        sid, poll, session = self._retrieved(client, manager)
+        now = datetime.now(timezone.utc)
+        session.expires_at = now - timedelta(seconds=5)
+        session.authorization_expires_at = int(now.timestamp()) - 10
+        if path == "cleanup":
+            assert manager._purge_expired(manager._sessions) == 0
+        assert _status(client, sid, poll).json()["status"] == "pending"
+        assert session.expires_at == session.created_at + timedelta(
+            minutes=psm.SESSION_TTL_MINUTES
+        )
+
+    @pytest.mark.parametrize("path", ["lookup", "cleanup"])
+    def test_retrieval_deadline_before_lapse_removes(self, client, fake_app, path):
+        manager = fake_app._payment_session_manager
+        sid, poll, session = self._retrieved(client, manager)
+        now = datetime.now(timezone.utc)
+        session.expires_at = now - timedelta(seconds=10)
+        session.authorization_expires_at = int(now.timestamp()) - 2
+        if path == "cleanup":
+            assert manager._purge_expired(manager._sessions) == 1
+        assert _status(client, sid, poll).status_code == 404
+        assert sid not in manager._sessions
 
 
 class TestCopyWithoutScript:

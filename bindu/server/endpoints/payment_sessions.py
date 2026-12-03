@@ -27,7 +27,6 @@ import json
 import re
 import secrets
 import time
-from datetime import datetime, timezone
 from typing import Callable
 
 from pydantic import ValidationError
@@ -257,10 +256,13 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
         if session.is_completed():
             # The same payment again (a retry) gets the success page; a
             # different one was not recorded and must not be told otherwise.
-            # Compared as content: key order may differ between sends. A
+            # Compared as stored JSON content: key order may differ between
+            # sends, and storing turns non-finite numbers into null. A
             # session whose stored authorization has lapsed is pending again
             # (get_session reopens it), so a fresh payment does not land here.
-            if parsed == session.payment_payload:
+            stored_token = session.payment_token
+            assert stored_token is not None  # is_completed() checked it
+            if json.loads(token) == json.loads(stored_token):
                 return _html_response(_get_success_html, session_id, status_code=200)
             return _html_response(
                 _get_error_html, ALREADY_USED_MESSAGE, status_code=409
@@ -288,10 +290,18 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
                 _get_error_html, "Payment payload too large.", status_code=413
             )
 
+        # Checking the signature takes time: the payment must still have time
+        # left when it is stored, by the same rule a later lookup applies.
+        lapses_at = _authorization_expires_at(parsed)
+        if not _before_lapse(lapses_at):
+            return _html_response(
+                _get_error_html, INVALID_PAYMENT_MESSAGE, status_code=400
+            )
+
         # Store the payment (NOT consumed yet!) as its JSON form only.
         try:
             stored = app._payment_session_manager.complete_session(
-                session_id, token, _authorization_expires_at(parsed)
+                session_id, token, lapses_at
             )
         except TokenStorageFull:
             logger.warning("Payment token storage full; capture refused")
@@ -457,7 +467,7 @@ def _authorization_valid(
             to.lower() != requirement.pay_to.lower()
             or value != int(requirement.amount)
             or valid_after > now
-            or valid_before < now + _VALID_BEFORE_MARGIN_SECONDS
+            or not _before_lapse(valid_before - _VALID_BEFORE_MARGIN_SECONDS)
         ):
             return False
 
@@ -477,19 +487,26 @@ def _authorization_valid(
         return False
 
 
-def _authorization_expires_at(payload: PaymentPayload) -> datetime:
-    """When a validated payment's authorization stops being settleable.
+def _authorization_expires_at(payload: PaymentPayload) -> int:
+    """Unix second from which a validated payment can no longer settle.
 
     The facilitator refuses an authorization with less than
     _VALID_BEFORE_MARGIN_SECONDS left, so that is when the stored payment
-    becomes useless. Only call this on a payload _authorization_valid
-    accepted.
+    becomes useless. Kept as an int: a signed uint256 can lie beyond what
+    ``datetime`` represents. Only call this on a payload
+    _authorization_valid accepted.
     """
     valid_before = _uint256(payload.payload["authorization"]["validBefore"])
     assert valid_before is not None  # checked by _authorization_valid
-    return datetime.fromtimestamp(
-        valid_before - _VALID_BEFORE_MARGIN_SECONDS, tz=timezone.utc
-    )
+    return valid_before - _VALID_BEFORE_MARGIN_SECONDS
+
+
+def _before_lapse(lapses_at: int) -> bool:
+    """Return whether a payment is still usable: strictly before ``lapses_at``.
+
+    The session manager applies the same rule on lookup.
+    """
+    return time.time() < lapses_at
 
 
 def _describe_parse_error(e: Exception) -> str:
