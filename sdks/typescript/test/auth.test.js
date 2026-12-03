@@ -678,6 +678,22 @@ test("token file: a stale file is replaced, and removal only removes our own fil
   }
 });
 
+test("token file: a file rewritten in place (same inode) is not removed", () => {
+  // Linux reuses a deleted file's inode number at once, so device and inode
+  // alone cannot tell our file from a newer one at the same path.
+  const home = tempHome();
+  try {
+    const handle = writeCoreTokenFile(4104, "ours", process.pid, home);
+    const file = coreTokenPath(4104, home);
+    fs.writeFileSync(file, JSON.stringify({ pid: process.pid, token: "theirs" }));
+    assert.equal(fs.statSync(file).ino, handle.ino);
+    removeCoreTokenFile(handle);
+    assert.equal(readCoreTokenFile(4104, home), "theirs");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("token file: symlinks are never followed", () => {
   const home = tempHome();
   try {

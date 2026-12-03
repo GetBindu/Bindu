@@ -29,6 +29,8 @@ export interface CoreTokenFile {
   path: string;
   dev: number;
   ino: number;
+  /** What we wrote: an inode number can be reused once a file is deleted. */
+  contents: string;
 }
 
 /** Contents of a token file. */
@@ -117,25 +119,34 @@ export function writeCoreTokenFile(
     fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW,
     0o600
   );
+  const contents = JSON.stringify({ pid: corePid, token });
   try {
-    fs.writeSync(fd, JSON.stringify({ pid: corePid, token }));
+    fs.writeSync(fd, contents);
+    const st = fs.fstatSync(fd);
+    return { path: file, dev: st.dev, ino: st.ino, contents };
   } finally {
     fs.closeSync(fd);
   }
-  const st = fs.lstatSync(file);
-  return { path: file, dev: st.dev, ino: st.ino };
 }
 
 /** Remove the token file we wrote (only if it is still that same file). */
 export function removeCoreTokenFile(handle: CoreTokenFile | undefined): void {
   if (!handle) return;
   try {
-    const st = fs.lstatSync(handle.path);
-    if (st.dev === handle.dev && st.ino === handle.ino) {
-      fs.unlinkSync(handle.path);
+    const fd = fs.openSync(handle.path, fs.constants.O_RDONLY | NOFOLLOW);
+    let ours: boolean;
+    try {
+      const st = fs.fstatSync(fd);
+      ours =
+        st.dev === handle.dev &&
+        st.ino === handle.ino &&
+        fs.readFileSync(fd, "utf8") === handle.contents;
+    } finally {
+      fs.closeSync(fd);
     }
+    if (ours) fs.unlinkSync(handle.path);
   } catch {
-    // Already gone.
+    // Already gone, or replaced by a symlink: not ours.
   }
 }
 
