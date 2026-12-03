@@ -348,6 +348,20 @@ class PaymentSessionManager:
         session.token_retrieved_at = now
         session.expires_at = now + TOKEN_RETRIEVAL_GRACE
 
+    def _token_fits(self, session: PaymentSession, payment_token: bytes) -> bool:
+        """Return whether storing ``payment_token`` on ``session`` fits the budgets."""
+        previous = len(session.payment_token or b"")
+        if self._stored_bytes - previous + len(payment_token) > MAX_STORED_TOKEN_BYTES:
+            return False
+        client_bytes = sum(
+            len(self._sessions[sid].payment_token or b"")
+            for sid in self._by_client.get(session.client_key, ())
+        )
+        return (
+            client_bytes - previous + len(payment_token)
+            <= MAX_STORED_TOKEN_BYTES_PER_CLIENT
+        )
+
     def complete_session(self, session_id: str, payment_token: bytes) -> bool:
         """Mark session as completed with a captured payment.
 
@@ -360,7 +374,8 @@ class PaymentSessionManager:
 
         Raises:
             TokenStorageFull: Storing the token would exceed
-                MAX_STORED_TOKEN_BYTES.
+                MAX_STORED_TOKEN_BYTES or MAX_STORED_TOKEN_BYTES_PER_CLIENT,
+                even after expired sessions are released.
         """
         session = self.get_session(session_id)
 
@@ -371,19 +386,16 @@ class PaymentSessionManager:
             )
             return False
 
-        previous = len(session.payment_token or b"")
-        if self._stored_bytes - previous + len(payment_token) > MAX_STORED_TOKEN_BYTES:
-            raise TokenStorageFull()
-        client_bytes = sum(
-            len(self._sessions[sid].payment_token or b"")
-            for sid in self._by_client.get(session.client_key, ())
-        )
-        if (
-            client_bytes - previous + len(payment_token)
-            > MAX_STORED_TOKEN_BYTES_PER_CLIENT
-        ):
-            raise TokenStorageFull()
+        if not self._token_fits(session, payment_token):
+            # Expired sessions keep their bytes until the cleanup task runs;
+            # release them before refusing.
+            self._purge_expired(self._sessions)
+            if session_id not in self._sessions:
+                return False
+            if not self._token_fits(session, payment_token):
+                raise TokenStorageFull()
 
+        previous = len(session.payment_token or b"")
         self._stored_bytes += len(payment_token) - previous
         session.payment_token = payment_token
         session.status = "completed"

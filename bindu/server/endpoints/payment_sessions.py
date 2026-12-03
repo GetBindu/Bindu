@@ -256,7 +256,8 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
         if session.is_completed():
             # The same payment again (a retry) gets the success page; a
             # different one was not recorded and must not be told otherwise.
-            if token == session.payment_token:
+            # Compared as content: key order may differ between sends.
+            if parsed == session.payment_payload:
                 return _html_response(_get_success_html, session_id, status_code=200)
             return _html_response(
                 _get_error_html, ALREADY_USED_MESSAGE, status_code=409
@@ -286,13 +287,18 @@ async def payment_capture_endpoint(app: BinduApplication, request: Request) -> R
 
         # Store the payment (NOT consumed yet!) as its JSON form only.
         try:
-            app._payment_session_manager.complete_session(session_id, token)
+            stored = app._payment_session_manager.complete_session(session_id, token)
         except TokenStorageFull:
             logger.warning("Payment token storage full; capture refused")
             return _html_response(
                 _get_error_html,
                 "Payment could not be stored right now. Please retry shortly.",
                 status_code=503,
+            )
+        if not stored:
+            # The session expired while this request was being handled.
+            return _html_response(
+                _get_error_html, EXPIRED_LINK_MESSAGE, status_code=404
             )
 
         logger.info("Payment captured for session: {}", redact_session_id(session_id))
@@ -377,8 +383,10 @@ async def payment_status_endpoint(app: BinduApplication, request: Request) -> Re
             "ascii"
         )
         # The token has been handed out to the poll-token holder: release
-        # the session shortly.
-        manager.mark_token_retrieved(session.session_id)
+        # the session shortly. A HEAD response carries no body, so it hands
+        # nothing out.
+        if request.method == "GET":
+            manager.mark_token_retrieved(session.session_id)
 
     return JSONResponse(content=response_data, headers=_NO_STORE_HEADERS)
 

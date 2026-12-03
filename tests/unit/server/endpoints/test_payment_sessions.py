@@ -1471,28 +1471,122 @@ class TestStoredSizeBound:
         assert manager._stored_bytes == 0
 
 
+_ODD_INPUTS = [
+    "{",
+    "[]",
+    "null",
+    '{"x402Version":2}',
+    '{"x402Version":2,"payload":null,"accepted":null}',
+    '{"x402Version":1e999}',
+    '{"x402Version":NaN}',
+    "\x00",
+    "e30",
+    "====",
+    "\u00e9t\u00e9",
+]
+
+
+def _header_safe(value: str) -> bool:
+    """Whether an HTTP header can carry the value (printable ASCII)."""
+    return value.isascii() and value.isprintable()
+
+
 class TestNoServerErrors:
     @pytest.mark.parametrize(
-        "sent",
+        ("sent", "via"),
         [
-            "{",
-            "[]",
-            "null",
-            '{"x402Version":2}',
-            '{"x402Version":2,"payload":null,"accepted":null}',
-            '{"x402Version":1e999}',
-            '{"x402Version":NaN}',
-            "\x00",
-            "e30",
-            "====",
-            "été",
+            (sent, via)
+            for sent in _ODD_INPUTS
+            for via in ("query", "header", "signature")
+            if via == "query" or _header_safe(sent)
         ],
     )
-    @pytest.mark.parametrize("via", ["query", "header", "signature"])
     def test_odd_input_never_gives_5xx(self, client, sent, via):
         sid = _new_session(client)
-        try:
-            resp = _capture(client, sid, sent, via)
-        except Exception:  # the HTTP client refuses some header values
-            pytest.skip("value not sendable in a header")
+        resp = _capture(client, sid, sent, via)
         assert resp.status_code < 500
+
+    def test_values_not_header_safe_are_covered_by_query(self):
+        unsafe = [v for v in _ODD_INPUTS if not _header_safe(v)]
+        assert unsafe == ["\x00", "\u00e9t\u00e9"]
+
+
+class TestCaptureEdgeCases:
+    def test_retry_with_reordered_keys_is_success(self, client):
+        sid = _new_session(client)
+        assert _capture(client, sid, _valid_json(), "header").status_code == 200
+        data = json.loads(_valid_json())
+        data["payload"] = dict(reversed(list(data["payload"].items())))
+        data["payload"]["authorization"] = dict(
+            reversed(list(data["payload"]["authorization"].items()))
+        )
+        reordered = json.dumps(dict(reversed(list(data.items()))))
+        assert reordered != _valid_json()
+        again = _capture(client, sid, reordered, "header")
+        assert again.status_code == 200
+        assert "Payment Successful" in again.text
+
+    def test_session_expiring_during_capture_is_not_success(
+        self, client, fake_app, monkeypatch
+    ):
+        manager = fake_app._payment_session_manager
+        sid = _new_session(client)
+        real_complete = manager.complete_session
+
+        def expire_then_complete(session_id, token):
+            manager._sessions[session_id].expires_at = datetime.now(
+                timezone.utc
+            ) - timedelta(seconds=1)
+            return real_complete(session_id, token)
+
+        monkeypatch.setattr(manager, "complete_session", expire_then_complete)
+        resp = _capture(client, sid, _valid_json(), "header")
+        assert resp.status_code == 404
+        assert EXPIRED_LINK_MESSAGE in resp.text
+        assert "Payment Successful" not in resp.text
+        _assert_page_headers(resp)
+
+    def test_head_on_status_does_not_start_release_clock(self, client, fake_app):
+        sid, poll = _start(client)
+        _capture(client, sid, _valid_json())
+        session = fake_app._payment_session_manager.get_session(sid)
+        expires_at = session.expires_at
+
+        head = client.head(
+            f"/api/payment-status/{sid}", headers={POLL_TOKEN_HEADER: poll}
+        )
+        assert head.status_code == 200
+        assert session.token_retrieved_at is None
+        assert session.expires_at == expires_at
+
+        assert "payment_token" in _status(client, sid, poll).json()
+        assert session.token_retrieved_at is not None
+
+    @pytest.mark.parametrize(
+        "budget", ["MAX_STORED_TOKEN_BYTES", "MAX_STORED_TOKEN_BYTES_PER_CLIENT"]
+    )
+    def test_expired_sessions_release_budget_before_refusing(
+        self, client, fake_app, monkeypatch, budget
+    ):
+        token = _valid_json()
+        monkeypatch.setattr(psm, budget, len(token.encode()) + 10)
+        manager = fake_app._payment_session_manager
+        old, new = _new_session(client), _new_session(client)
+        assert _capture(client, old, token).status_code == 200
+        manager._sessions[old].expires_at = datetime.now(timezone.utc) - timedelta(
+            seconds=1
+        )
+        assert old in manager._sessions  # not cleaned up yet
+
+        assert _capture(client, new, token).status_code == 200
+        assert old not in manager._sessions
+        assert manager._stored_bytes == len(token.encode())
+
+    def test_budget_still_enforced_for_live_sessions(
+        self, client, fake_app, monkeypatch
+    ):
+        token = _valid_json()
+        monkeypatch.setattr(psm, "MAX_STORED_TOKEN_BYTES", len(token.encode()) + 10)
+        first, second = _new_session(client), _new_session(client)
+        assert _capture(client, first, token).status_code == 200
+        assert _capture(client, second, token).status_code == 503
