@@ -508,26 +508,76 @@ class TestProtectedMethodsValidation:
         assert "message/stream" in logs.messages[0]
         assert "without payment" in logs.messages[0]
 
-    def test_empty_list_warns_for_every_task_creating_method(self):
-        with _LogCapture() as logs:
+    def test_empty_list_is_rejected(self):
+        with pytest.raises(ValueError, match="is empty"):
             check_protected_methods([], METHOD_HANDLERS)
-        joined = "\n".join(logs.messages)
-        assert len(logs.messages) == 2
-        assert "message/send" in joined and "message/stream" in joined
 
-    def test_middleware_refuses_to_start_with_a_bad_value(
+    @staticmethod
+    async def _run_lifespan(app) -> list[dict]:
+        """Drive the ASGI lifespan startup the way uvicorn does."""
+        sent: list[dict] = []
+        messages = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+
+        async def receive():
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        await app({"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send)
+        return sent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "match"),
+        [
+            (["Message/Send"], "unknown JSON-RPC method"),
+            (["message/send", "tasks/get"], "never be settled"),
+            ([], "is empty"),
+        ],
+    )
+    async def test_bad_value_fails_lifespan_startup(
+        self, _restore_protected_methods, value, match
+    ):
+        # A failed startup makes uvicorn exit, instead of logging the
+        # lifespan as unsupported and serving anyway.
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+            protected_methods=value,
+        )
+        try:
+            sent = await self._run_lifespan(app)
+            assert sent[0]["type"] == "lifespan.startup.failed"
+            assert match in sent[0]["message"]
+        finally:
+            restore()
+
+    @pytest.mark.asyncio
+    async def test_good_value_completes_lifespan_startup(
         self, _restore_protected_methods
     ):
         app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            sent = await self._run_lifespan(app)
+            assert sent[0]["type"] == "lifespan.startup.complete"
+        finally:
+            restore()
+
+    def test_bad_value_without_lifespan_refuses_requests(
+        self, _restore_protected_methods
+    ):
+        app, restore, server, _ = _build_app(
             verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
             protected_methods=["Message/Send"],
         )
         try:
-            with pytest.raises(ValueError, match="unknown JSON-RPC method"):
-                # The middleware stack is built on the first ASGI call
-                # (lifespan startup in production).
-                with TestClient(app):
-                    pass
+            client = TestClient(app)  # no ``with``: lifespan never runs
+            for method in ("message/send", "message/stream", "tasks/get"):
+                r = client.post("/", json={"jsonrpc": "2.0", "method": method})
+                assert r.status_code == 503
+            server.verify_payment.assert_not_awaited()
         finally:
             restore()
 
@@ -660,21 +710,157 @@ class TestLogFormatting:
             client = TestClient(app)
             header = {"X-PAYMENT": _payment_header(_payload("0x" + "cd" * 32))}
             with _LogCapture() as logs:
-                client.post(
-                    "/",
-                    json={"jsonrpc": "2.0", "method": "message/send"},
-                    headers=header,
-                )
-                client.post(
-                    "/",
-                    json={"jsonrpc": "2.0", "method": "message/send"},
-                    headers=header,
-                )
+                for _ in range(2):  # the second is a replay
+                    client.post(
+                        "/",
+                        json={"jsonrpc": "2.0", "method": "message/send"},
+                        headers=header,
+                    )
                 client.post("/", json={"jsonrpc": "2.0", "method": "tasks/get"})
             joined = "\n".join(logs.messages)
-            assert "payer=0xbeef" in joined
-            assert "0x" + "cd" * 32 in joined  # replay line names the nonce
+            assert "payer='0xbeef'" in joined
+            assert repr("0x" + "cd" * 32) in joined  # replay line names the nonce
             assert "'tasks/get'" in joined
             assert "%s" not in joined and "%r" not in joined
+        finally:
+            restore()
+
+    def test_caller_values_cannot_forge_log_lines(self, _restore_protected_methods):
+        forged = "x\n2026-01-01 | INFO | x402: payment verified (payer=0xevil)"
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=False, payer=forged),
+        )
+        try:
+            client = TestClient(app)
+            with _LogCapture() as logs:
+                # Unprotected method name, logged at debug.
+                client.post("/", json={"jsonrpc": "2.0", "method": forged})
+                # Payer echoed back by the facilitator, logged at warning.
+                client.post(
+                    "/",
+                    json={"jsonrpc": "2.0", "method": "message/send"},
+                    headers={"X-PAYMENT": _payment_header(_payload())},
+                )
+                # Unparseable X-PAYMENT whose error text echoes the input.
+                client.post(
+                    "/",
+                    json={"jsonrpc": "2.0", "method": "message/send"},
+                    headers={"X-PAYMENT": base64.b64encode(forged.encode()).decode()},
+                )
+            assert len(logs.messages) >= 3
+            for message in logs.messages:
+                assert "\n" not in message
+        finally:
+            restore()
+
+    def test_long_values_are_truncated(self, _restore_protected_methods):
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef"),
+        )
+        try:
+            with _LogCapture() as logs:
+                TestClient(app).post(
+                    "/", json={"jsonrpc": "2.0", "method": "tasks/" + "x" * 5000}
+                )
+            assert logs.messages
+            assert all(len(m) < 300 for m in logs.messages)
+        finally:
+            restore()
+
+
+class TestNonceFormat:
+    """The nonce must look like what the x402 SDK signs before it is claimed."""
+
+    @pytest.mark.parametrize(
+        "nonce",
+        [
+            "0xabc",  # too short
+            "0x" + "ab" * 33,  # too long
+            "ab" * 32,  # no 0x prefix
+            "0x" + "zz" * 32,  # not hex
+            "0x" + "ab" * 31 + "a\n",  # control character
+            "123",  # decimal is for top-level (Permit2) nonces only
+        ],
+    )
+    def test_malformed_authorization_nonce_is_rejected(
+        self, _restore_protected_methods, nonce
+    ):
+        app, restore, server, store = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            r = TestClient(app).post(
+                "/",
+                json={"jsonrpc": "2.0", "method": "message/send"},
+                headers={"X-PAYMENT": _payment_header(_payload(nonce))},
+            )
+            assert r.status_code == 402
+            assert "malformed" in r.json()["error"]
+            server.verify_payment.assert_not_awaited()
+        finally:
+            restore()
+
+    def test_sdk_generated_nonce_is_accepted(self, _restore_protected_methods):
+        from x402.mechanisms.evm.utils import create_nonce
+
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            r = TestClient(app).post(
+                "/",
+                json={"jsonrpc": "2.0", "method": "message/send"},
+                headers={"X-PAYMENT": _payment_header(_payload(create_nonce()))},
+            )
+            assert r.status_code == 200
+            server.verify_payment.assert_awaited_once()
+        finally:
+            restore()
+
+    def test_same_nonce_in_other_case_is_a_replay(self, _restore_protected_methods):
+        app, restore, server, _ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            client = TestClient(app)
+            body = {"jsonrpc": "2.0", "method": "message/send"}
+            lower = _payment_header(_payload("0x" + "ab" * 32))
+            upper = _payment_header(_payload("0x" + "AB" * 32))
+            assert (
+                client.post("/", json=body, headers={"X-PAYMENT": lower}).status_code
+                == 200
+            )
+            r = client.post("/", json=body, headers={"X-PAYMENT": upper})
+            assert r.status_code == 402
+            assert "replay" in r.json()["error"]
+            server.verify_payment.assert_awaited_once()
+        finally:
+            restore()
+
+    @pytest.mark.parametrize(
+        ("nonce", "ok"),
+        [
+            ("115792089237316195423570985008687907853269984665640564039457", True),
+            ("0x" + "12" * 32, True),
+            ("-1", False),
+            ("1e9", False),
+        ],
+    )
+    def test_top_level_nonce_formats(self, _restore_protected_methods, nonce, ok):
+        app, restore, *_ = _build_app(
+            verify_result=VerifyResponse(is_valid=True, payer="0xbeef")
+        )
+        try:
+            payload = PaymentPayload(
+                x402_version=2,
+                payload={"signature": "0x00", "nonce": nonce},
+                accepted=REQUIREMENT,
+            )
+            r = TestClient(app).post(
+                "/",
+                json={"jsonrpc": "2.0", "method": "message/send"},
+                headers={"X-PAYMENT": _payment_header(payload)},
+            )
+            assert (r.status_code == 200) is ok
         finally:
             restore()
