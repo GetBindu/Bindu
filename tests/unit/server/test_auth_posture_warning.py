@@ -14,6 +14,10 @@ Bindu logs through loguru, which pytest's ``caplog`` does not see, so the
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
+import sys
+import textwrap
 from contextlib import asynccontextmanager
 from unittest.mock import Mock
 
@@ -26,6 +30,7 @@ from bindu.server.applications import (
     AuthConfigurationError,
     BinduApplication,
     _is_loopback_host,
+    _url_for_log,
 )
 from bindu.settings import app_settings
 
@@ -344,6 +349,97 @@ class TestBindufyRefusesEarly:
         hydra.assert_not_called()
         bootstrap.assert_not_called()
         assert list(tmp_path.iterdir()) == []
+
+
+_PLANTED = "PLANTED-SECRET"
+
+_REFUSED_AGENT = textwrap.dedent(
+    f"""
+    from bindu.penguin.bindufy import bindufy
+
+    config = {{
+        "author": "test@example.com",
+        "name": "refusal-agent",
+        "description": "configuration refusal",
+        "deployment": {{"url": "http://localhost:3866", "expose": True}},
+        "skills": [],
+        "key_password": "{_PLANTED}-key-password",
+        "global_webhook_url": "http://127.0.0.1:3869/hook",
+        "global_webhook_token": "{_PLANTED}-webhook-token",
+    }}
+    bindufy(config, lambda messages: "ok")
+    """
+)
+
+
+class TestBindufyRefusalExit:
+    def test_refusal_exits_with_one_line_and_no_secrets(self, tmp_path):
+        """A refused start through real bindufy() must not print a traceback:
+        its locals panels would show the config and the environment's
+        secrets. It exits non-zero with one line that gives the reason."""
+        script = tmp_path / "agent.py"
+        script.write_text(_REFUSED_AGENT)
+        env = {
+            **os.environ,
+            "AUTH__ENABLED": "true",
+            "MTLS__ENABLED": "true",
+            "MTLS__MODE": "mtls",
+            # Locals panels on, so a traceback would print the secrets.
+            "LOGGING__SHOW_LOCALS": "true",
+            "OPENAI_API_KEY": f"{_PLANTED}-model-key",
+            # Nothing listens here; nothing must be contacted anyway.
+            "HYDRA__ADMIN_URL": "http://127.0.0.1:3869",
+            "HYDRA__PUBLIC_URL": "http://127.0.0.1:3869",
+        }
+
+        result = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+        output = result.stdout + result.stderr
+        assert result.returncode != 0, output
+        assert "refusing to start" in result.stderr, output
+        assert "MTLS__MODE=hybrid with AUTH__ENABLED=true" in result.stderr
+        assert "Traceback" not in output
+        assert _PLANTED not in output
+        assert len(output.splitlines()) <= 5, output
+
+
+class TestUrlInPostureLine:
+    def test_plain_url_unchanged(self):
+        assert _url_for_log("http://0.0.0.0:3861") == "http://0.0.0.0:3861"
+        assert _url_for_log("http://[::1]:3860") == "http://[::1]:3860"
+
+    @pytest.mark.parametrize("bad", ["\n", "\r", "\x1b[31m", "\u2028"])
+    def test_control_characters_cannot_forge_lines(self, auth_off, loguru_records, bad):
+        url = f"https://agent.example.com{bad}[12:00:00] INFO forged line"
+        app = BinduApplication(manifest=_manifest(), url=url)
+
+        app._log_auth_posture()
+
+        message = _posture_records(loguru_records)[0]["message"]
+        assert bad not in message
+        assert repr(url) in message
+
+    def test_long_url_truncated(self, auth_off, loguru_records):
+        url = "https://agent.example.com/" + "a" * 5000
+        app = BinduApplication(manifest=_manifest(), url=url)
+
+        app._log_auth_posture()
+
+        message = _posture_records(loguru_records)[0]["message"]
+        assert "a" * 5000 not in message
+        assert len(message) < 2000
+
+    def test_markup_in_url_is_escaped(self):
+        assert _url_for_log("https://x.example.com/[bold]x") == (
+            "https://x.example.com/\\[bold]x"
+        )
 
 
 class TestServerStillStarts:

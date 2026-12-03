@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator, Callable, Sequence
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
+from rich.markup import escape
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -54,6 +55,24 @@ UNKNOWN_AUTH_PROVIDER_ERROR = (
     "Unknown authentication provider: '{provider}'. Supported providers: {supported}"
 )
 TASKMANAGER_NOT_INITIALIZED_ERROR = "TaskManager was not properly initialized."
+
+
+_LOG_URL_MAX = 200
+
+
+def _url_for_log(url: str) -> str:
+    """Return ``url`` in a form that cannot forge or flood log lines.
+
+    The URL can come from a gRPC registrant's ``deployment.url``. A plain,
+    short URL is logged as is; anything with a newline or other unprintable
+    character, or longer than ``_LOG_URL_MAX``, is logged as a truncated
+    ``repr`` so it stays on one line. Rich markup tags are escaped because
+    the console handler renders markup.
+    """
+    if url.isprintable() and len(url) <= _LOG_URL_MAX:
+        return escape(url)
+    suffix = "..." if len(url) > _LOG_URL_MAX else ""
+    return escape(repr(url[:_LOG_URL_MAX])) + suffix
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -902,7 +921,7 @@ class BinduApplication(Starlette):
         if self._caller_identity_active:
             return
 
-        url = getattr(self, "url", None) or ""
+        url = _url_for_log(getattr(self, "url", None) or "")
 
         mtls_note = (
             " mTLS is on: it authenticates the transport but does not separate "
