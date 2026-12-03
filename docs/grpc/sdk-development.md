@@ -94,7 +94,7 @@ If your SDK forwards the developer's whole config (the Kotlin SDK does), the dev
 
 **RegisterAgent answers when the agent is serving.** The core waits (up to 30 seconds) until the agent's HTTP server has bound its port and finished starting. If it fails to start (port taken, an application startup error, timeout), the registration fails with a short message, no registry entry is kept, and a key folder created by this registration is removed.
 
-**Busy core.** At most half of the core's gRPC workers run registrations at once; one more may wait up to 2 seconds for a slot. Anything beyond gets `RESOURCE_EXHAUSTED`: retry with backoff (the TypeScript SDK retries 4 times over about 3.5 seconds).
+**Busy core.** At most half of the core's gRPC workers run registrations at once; the rest of the pool except one worker may wait up to 2 seconds for a slot (with the default 10 workers: 5 run, 4 wait). Anything beyond gets `RESOURCE_EXHAUSTED`: retry with backoff (the TypeScript SDK keeps retrying for about 30 seconds: 0.5 s doubling, at most 5 s between tries, with jitter).
 
 **Heartbeat** — call every 30 seconds to signal liveness.
 

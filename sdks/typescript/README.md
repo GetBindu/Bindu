@@ -82,7 +82,7 @@ The SDK always talks to a local core on `127.0.0.1`: if you set `coreAddress: "l
 
 Anyone who has the token can register and remove every agent on that core, so treat it like an admin password. If you start a core by hand on loopback without a token, any user on the machine can do that; the core prints a warning saying so.
 
-Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment. `extra_metadata` is shown in the agent card's `extra_data` and nothing else. If the core is busy registering other agents, the SDK retries a few times before `bindufy()` fails; on Ctrl+C, SIGTERM, SIGHUP or SIGQUIT it unregisters the agent and stops the core it started.
+Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment. `extra_metadata` is shown in the agent card's `extra_data` and nothing else. If the core is busy registering other agents, the SDK keeps retrying for about 30 seconds before `bindufy()` fails; on Ctrl+C, SIGTERM, SIGHUP or SIGQUIT it unregisters the agent and stops the core it started.
 
 When a message arrives via A2A HTTP, the core's worker calls your handler over gRPC. Your handler runs, returns a response, and the core sends it back to the client. You never touch gRPC, HTTP, or A2A — it's all handled internally.
 
