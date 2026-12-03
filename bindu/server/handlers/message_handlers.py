@@ -141,6 +141,23 @@ class MessageHandlers:
         message = request_params["message"]
         context_id = self.context_id_parser(message.get("context_id"))
 
+        message_metadata = message.get("metadata")
+
+        if message_metadata is None:
+            message_metadata = {}
+            message["metadata"] = message_metadata
+
+        elif not isinstance(message_metadata, dict):
+            logger.warning(
+                "Invalid metadata type received in message",
+                extra={"type": type(message_metadata).__name__},
+            )
+            message["metadata"] = {}
+            message_metadata = message["metadata"]
+
+        # ✅ SAFE payment context handling
+        payment_context = message_metadata.pop("_payment_context", None)
+
         task: Task = await self.storage.submit_task(
             context_id, message, caller_did=caller_did
         )
@@ -162,22 +179,6 @@ class MessageHandlers:
                 task["id"], push_config, persist=is_long_running
             )
 
-        message_metadata = message.get("metadata")
-
-        if message_metadata is None:
-            message_metadata = {}
-            message["metadata"] = message_metadata
-
-        elif not isinstance(message_metadata, dict):
-            logger.warning(
-                "Invalid metadata type received in message",
-                extra={"type": type(message_metadata).__name__},
-            )
-            message["metadata"] = {}
-            message_metadata = message["metadata"]
-
-        # ✅ SAFE payment context handling
-        payment_context = message_metadata.pop("_payment_context", None)
         if payment_context is not None:
             scheduler_params["payment_context"] = payment_context
         await self.scheduler.run_task(scheduler_params)
