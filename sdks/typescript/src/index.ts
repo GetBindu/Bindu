@@ -28,7 +28,9 @@ import {
   launchCore,
   planCoreConnection,
 } from "./core-launcher";
-import { registerAgent, sendHeartbeat, unregisterAgent } from "./client";
+import { registerAgent, unregisterAgent } from "./client";
+import { coreTokenPath, readCoreTokenFile } from "./core-token-file";
+import { heartbeatOnce } from "./heartbeat";
 import { startAgentHandlerServer } from "./server";
 import type {
   BinduConfig,
@@ -139,7 +141,7 @@ export async function bindufy(
   // the user supplied (GRPC__TOKEN) is sent there.
   const plan = planCoreConnection(config.coreAddress);
   const coreAddress = plan.address;
-  const coreToken = plan.token;
+  let coreToken = plan.token;
   const callbackPort = config.callbackPort || 0; // 0 = auto-assign
 
   // Determine the caller's directory for skill resolution
@@ -165,25 +167,28 @@ export async function bindufy(
   // launchCore). Installed before the core is spawned, so a signal at any
   // point of startup still stops the child.
   let agentId: string | undefined;
+  let callbackAddress: string | undefined;
   let agentServer: { forceShutdown(): void } | undefined;
   let heartbeatInterval: NodeJS.Timeout | undefined;
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (code = 0, unregister = true) => {
     if (shuttingDown) return;
     shuttingDown = true;
     if (heartbeatInterval) clearInterval(heartbeatInterval);
-    if (agentId) {
+    if (agentId && unregister) {
       try {
-        await unregisterAgent(coreAddress, agentId, coreToken);
+        // With our callback address, so the core ignores this if a newer
+        // process of the same agent has replaced us.
+        await unregisterAgent(coreAddress, agentId, coreToken, 2000, callbackAddress);
       } catch {
         // The core may already be gone (it shares our Ctrl+C); exit anyway.
       }
     }
     agentServer?.forceShutdown();
-    process.exit(0);
+    process.exit(code);
   };
   for (const signal of STOP_SIGNALS) {
-    process.on(signal, () => void shutdown());
+    process.on(signal, () => void shutdown(0));
   }
 
   if (plan.spawnLocalCore) {
@@ -193,8 +198,26 @@ export async function bindufy(
       if (!(err instanceof CorePortInUseError)) {
         throw err;
       }
-      // A core is already listening on that port: register with it.
-      console.log(`  ${err.message}`);
+      // A core is already listening on that port: register with it. Without
+      // GRPC__TOKEN, use the token a bindufy() of this user wrote for it.
+      if (!plan.userSuppliedToken) {
+        const fromFile = readCoreTokenFile(grpcPort); // throws if unsafe
+        if (!fromFile) {
+          throw new Error(
+            `Port ${grpcPort} on 127.0.0.1 is already used by a Bindu core that ` +
+              `another process started, and there is no token file for it ` +
+              `(${coreTokenPath(grpcPort)}). Either set the same GRPC__TOKEN for ` +
+              "both agents (and for that core), or give this agent another core " +
+              'address, for example coreAddress: "127.0.0.1:3775".'
+          );
+        }
+        coreToken = fromFile;
+        console.log(
+          `  Using the Bindu core already on port ${grpcPort} (token from ${coreTokenPath(grpcPort)})`
+        );
+      } else {
+        console.log(`  ${err.message}`);
+      }
     }
   } else {
     console.log(`  Using the Bindu core at ${coreAddress} (no local core started)`);
@@ -235,12 +258,13 @@ export async function bindufy(
   // Step 5: Register with Bindu core
   // The handler server binds 0.0.0.0 (IPv4); give the core the IPv4
   // loopback address, which always reaches it.
-  const callbackAddress = `${LOOPBACK_HOST}:${boundPort}`;
+  callbackAddress = `${LOOPBACK_HOST}:${boundPort}`;
+  const configJson = JSON.stringify(configForCore);
   console.log(`  Registering with Bindu core at ${coreAddress}...`);
 
   const result = await registerAgent(
     coreAddress,
-    JSON.stringify(configForCore),
+    configJson,
     skills,
     callbackAddress,
     coreToken
@@ -254,13 +278,52 @@ export async function bindufy(
   console.log("");
   console.log("  Waiting for messages...\n");
 
-  // Step 6: Start heartbeat loop
+  // Step 6: Start heartbeat loop. Never silent: a core that forgot the
+  // agent gets one re-registration (exit 1 if that fails); a newer process
+  // of the same agent that replaced us makes us stop (exit 0, no
+  // unregister); an unreachable core is reported once per outage.
   agentId = result.agentId;
+  const registeredCallback = callbackAddress;
+  let heartbeatBusy = false;
+  let unreachableReported = false;
   heartbeatInterval = setInterval(async () => {
+    if (heartbeatBusy || shuttingDown || !agentId) return;
+    heartbeatBusy = true;
     try {
-      await sendHeartbeat(coreAddress, result.agentId, coreToken);
-    } catch {
-      // Silently ignore heartbeat failures
+      const outcome = await heartbeatOnce({
+        coreAddress,
+        agentId,
+        token: coreToken,
+        callbackAddress: registeredCallback,
+        configJson,
+        skills,
+      });
+      if (outcome.kind === "ok") {
+        unreachableReported = false;
+      } else if (outcome.kind === "reregistered") {
+        console.error(
+          `  The Bindu core no longer knew agent ${agentId} (did it restart?); ` +
+            `registered again as ${outcome.agentId}.`
+        );
+        agentId = outcome.agentId;
+      } else if (outcome.kind === "failed") {
+        console.error(
+          `  The Bindu core no longer knows agent ${agentId}, and registering ` +
+            `again failed: ${outcome.message}. Exiting.`
+        );
+        await shutdown(1, false);
+      } else if (outcome.kind === "replaced") {
+        console.error(
+          "  This process was replaced by a newer registration of the same " +
+            `agent (another process): ${outcome.message}. Stopping this one.`
+        );
+        await shutdown(0, false);
+      } else if (!unreachableReported) {
+        unreachableReported = true;
+        console.error(`  Heartbeat to the Bindu core failed: ${outcome.message}`);
+      }
+    } finally {
+      heartbeatBusy = false;
     }
   }, 30000);
 

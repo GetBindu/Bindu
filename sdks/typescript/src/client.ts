@@ -166,15 +166,21 @@ function registerOnce(
 /**
  * Send a heartbeat to the Bindu core.
  *
+ * Resolves with the core's `acknowledged` flag (false: the core does not
+ * know this agent). Rejects with FAILED_PRECONDITION when the agent is now
+ * registered from another callback, i.e. this process was replaced.
+ *
  * @param coreAddress - Bindu core gRPC address.
  * @param agentId - Registered agent ID.
  * @param token - Bearer token sent as `authorization` metadata.
+ * @param callbackAddress - The callback address this SDK registered with.
  */
 export function sendHeartbeat(
   coreAddress: string,
   agentId: string,
-  token?: string
-): Promise<void> {
+  token?: string,
+  callbackAddress?: string
+): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
       coreAddress,
@@ -183,13 +189,31 @@ export function sendHeartbeat(
 
     client.Heartbeat(
       { agent_id: agentId, timestamp: Date.now() },
-      authMetadata(token),
-      (err: grpc.ServiceError | null) => {
+      callMetadata(token, callbackAddress),
+      { deadline: Date.now() + 10000 },
+      (err: grpc.ServiceError | null, response: any) => {
+        client.close();
         if (err) reject(err);
-        else resolve();
+        else resolve(Boolean(response?.acknowledged));
       }
     );
   });
+}
+
+/**
+ * Metadata key carrying the callback address this SDK registered with.
+ * The core uses it to tell this process apart from a newer registration
+ * of the same agent (which has another callback).
+ */
+export const CALLBACK_METADATA_KEY = "bindu-callback-address";
+
+/** Bearer token plus, when known, the callback address we registered with. */
+function callMetadata(token?: string, callbackAddress?: string): grpc.Metadata {
+  const metadata = authMetadata(token);
+  if (callbackAddress) {
+    metadata.set(CALLBACK_METADATA_KEY, callbackAddress);
+  }
+  return metadata;
 }
 
 /**
@@ -202,13 +226,17 @@ export function sendHeartbeat(
  * @param agentId - Registered agent ID.
  * @param token - Bearer token sent as `authorization` metadata.
  * @param timeoutMs - Give up after this long (default 2000 ms).
+ * @param callbackAddress - The callback address this SDK registered with;
+ *   the core refuses the unregister if the agent was since registered
+ *   from another callback (a newer process of the same agent).
  * @returns True if the core knew the agent and removed it.
  */
 export function unregisterAgent(
   coreAddress: string,
   agentId: string,
   token?: string,
-  timeoutMs: number = 2000
+  timeoutMs: number = 2000,
+  callbackAddress?: string
 ): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
@@ -218,7 +246,7 @@ export function unregisterAgent(
 
     client.UnregisterAgent(
       { agent_id: agentId },
-      authMetadata(token),
+      callMetadata(token, callbackAddress),
       { deadline: Date.now() + timeoutMs },
       (err: grpc.ServiceError | null, response: any) => {
         client.close();

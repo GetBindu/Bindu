@@ -28,7 +28,16 @@ const {
   sendHeartbeat,
   unregisterAgent,
   DEFAULT_REGISTER_RETRY,
+  CALLBACK_METADATA_KEY,
 } = require("../dist/client");
+const {
+  coreTokenPath,
+  writeCoreTokenFile,
+  readCoreTokenFile,
+  removeCoreTokenFile,
+  CoreTokenFileError,
+} = require("../dist/core-token-file");
+const { heartbeatOnce } = require("../dist/heartbeat");
 
 const PROTO_PATH = path.resolve(__dirname, "..", "proto", "agent_handler.proto");
 const binduGrpc = grpc.loadPackageDefinition(
@@ -210,7 +219,7 @@ test("launchCore fails clearly when the core exits before its port is ready", as
   process.env.PATH = `${binDir}${path.delimiter}${savedPath}`;
   const started = Date.now();
   try {
-    await assert.rejects(launchCore(await freePort(), 3773, "t", { handleSignals: false }), (err) => {
+    await assert.rejects(launchCore(await freePort(), 3773, "t", { handleSignals: false, tokenFileHome: binDir }), (err) => {
       assert.match(err.message, /exited \(code 3\) before its gRPC port \d+ was ready/);
       return true;
     });
@@ -298,6 +307,7 @@ async function signalDuringStartup(script, signal = "SIGTERM") {
   const child = spawn(process.execPath, ["-e", script], {
     env: {
       ...process.env,
+      HOME: binDir,
       PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
       FAKE_CORE_PIDFILE: pidFile,
     },
@@ -515,7 +525,10 @@ test("planCoreConnection: local core for loopback, user token only for remote", 
     address: "core.example.com:3774",
     token: "operator-token",
     spawnLocalCore: false,
+    userSuppliedToken: true,
   });
+  assert.equal(planCoreConnection("127.0.0.1:1", {}).userSuppliedToken, false);
+  assert.equal(planCoreConnection("127.0.0.1:1", { GRPC__TOKEN: "x" }).userSuppliedToken, true);
 });
 
 test("bindufy() with a remote coreAddress and no GRPC__TOKEN starts nothing", async () => {
@@ -615,3 +628,254 @@ test(`bindufy('${spelling}') dials 127.0.0.1; a [::1] listener gets nothing`, as
   }
 });
 }
+
+// ---------------------------------------------------------------------------
+// Token file for a core this SDK started
+// ---------------------------------------------------------------------------
+
+function tempHome() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "bindu-home-"));
+}
+
+test("token file: 0600 in a 0700 directory, readable back, removed by its writer", () => {
+  const home = tempHome();
+  try {
+    const handle = writeCoreTokenFile(4100, "tok-123", home);
+    const file = coreTokenPath(4100, home);
+    assert.equal(handle.path, file);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "other users must not read it");
+    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+    assert.equal(readCoreTokenFile(4100, home), "tok-123");
+    removeCoreTokenFile(handle);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(readCoreTokenFile(4100, home), null);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("token file: a stale file is replaced, and removal only removes our own file", () => {
+  const home = tempHome();
+  try {
+    fs.mkdirSync(path.join(home, ".bindu"), { mode: 0o700 });
+    const file = coreTokenPath(4101, home);
+    fs.writeFileSync(file, "stale", { mode: 0o644 });
+    const handle = writeCoreTokenFile(4101, "fresh", home);
+    assert.equal(fs.readFileSync(file, "utf8"), "fresh");
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    fs.unlinkSync(file);
+    fs.writeFileSync(file, "other", { mode: 0o600 });
+    removeCoreTokenFile(handle);
+    assert.equal(fs.readFileSync(file, "utf8"), "other");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("token file: symlinks are never followed", () => {
+  const home = tempHome();
+  try {
+    fs.mkdirSync(path.join(home, ".bindu"), { mode: 0o700 });
+    const file = coreTokenPath(4102, home);
+    const elsewhere = path.join(home, "elsewhere.txt");
+    fs.writeFileSync(elsewhere, "do-not-touch", { mode: 0o600 });
+    fs.symlinkSync(elsewhere, file);
+    assert.throws(() => readCoreTokenFile(4102, home), CoreTokenFileError);
+    assert.throws(() => readCoreTokenFile(4102, home), /symbolic link/);
+    writeCoreTokenFile(4102, "fresh", home);
+    assert.equal(fs.lstatSync(file).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(elsewhere, "utf8"), "do-not-touch");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("token file: a file other users can read is refused", { skip: process.platform === "win32" }, () => {
+  const home = tempHome();
+  try {
+    writeCoreTokenFile(4103, "tok", home);
+    fs.chmodSync(coreTokenPath(4103, home), 0o644);
+    assert.throws(() => readCoreTokenFile(4103, home), /readable by other users/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+/** A fake `bindu` that runs test/fake-core.js (a token-checking core). */
+function fakeCoreBin() {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "bindu-core-bin-"));
+  fs.writeFileSync(
+    path.join(binDir, "bindu"),
+    `#!/bin/sh\nexec "${process.execPath}" "${path.join(__dirname, "fake-core.js")}" "$@"\n`,
+    { mode: 0o755 }
+  );
+  return binDir;
+}
+
+function startAgent(name, port, env) {
+  const script = `
+    require(${DIST}).bindufy({
+      author: "dev@example.com",
+      name: ${JSON.stringify(name)},
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "127.0.0.1:${port}",
+    }, async () => "ok").then(() => console.log("READY"))
+      .catch((e) => { console.error("FAILED " + e.message); process.exit(5); });
+  `;
+  const child = spawn(process.execPath, ["-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
+  child.output = "";
+  child.stdout.on("data", (d) => (child.output += d));
+  child.stderr.on("data", (d) => (child.output += d));
+  child.done = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
+  return child;
+}
+
+async function waitFor(child, text, ms = 15000) {
+  const started = Date.now();
+  while (!child.output.includes(text)) {
+    if (child.exitCode !== null) throw new Error(`exited ${child.exitCode}:\n${child.output}`);
+    if (Date.now() - started > ms) throw new Error(`no ${text}:\n${child.output}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test("two default-config agents of one user share the first agent's core", async () => {
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const logFile = path.join(home, "core.log");
+  const port = await freePort();
+  const env = { ...process.env, HOME: home, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, FAKE_CORE_LOG: logFile };
+  delete env.GRPC__TOKEN;
+  const first = startAgent("agent-one", port, env);
+  let second;
+  try {
+    await waitFor(first, "READY");
+    const tokenFile = coreTokenPath(port, home);
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+    const token = fs.readFileSync(tokenFile, "utf8");
+    second = startAgent("agent-two", port, env);
+    await waitFor(second, "READY");
+    assert.match(second.output, /token from/);
+    assert.ok(!second.output.includes(token) && !first.output.includes(token), "token was logged");
+    const calls = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const registrations = calls.filter((c) => c.method === "RegisterAgent");
+    assert.deepEqual(registrations.map((c) => [c.name, c.ok]), [["agent-one", true], ["agent-two", true]]);
+
+    second.kill("SIGTERM");
+    assert.equal(await second.done, 0, second.output);
+    first.kill("SIGTERM");
+    assert.equal(await first.done, 0, first.output);
+    assert.equal(fs.existsSync(tokenFile), false, "token file left behind");
+  } finally {
+    for (const c of [first, second]) if (c && c.exitCode === null) c.kill("SIGKILL");
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("a second agent without the token file gets a clear message", async () => {
+  const homeA = tempHome();
+  const homeB = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  const base = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, FAKE_CORE_LOG: path.join(homeA, "core.log") };
+  delete base.GRPC__TOKEN;
+  const first = startAgent("agent-one", port, { ...base, HOME: homeA });
+  try {
+    await waitFor(first, "READY");
+    const other = startAgent("agent-two", port, { ...base, HOME: homeB });
+    assert.equal(await other.done, 5, other.output);
+    assert.match(other.output, /another process started/);
+    assert.match(other.output, /GRPC__TOKEN/);
+    assert.match(other.output, /another core\s+address/);
+  } finally {
+    if (first.exitCode === null) first.kill("SIGKILL");
+    for (const d of [homeA, homeB, binDir]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Heartbeat outcomes
+// ---------------------------------------------------------------------------
+
+/** A fake core whose Heartbeat answers as told; records callback metadata. */
+function startScriptedCore({ heartbeat, register = "ok" }) {
+  const seen = [];
+  const server = new grpc.Server();
+  server.addService(binduGrpc.BinduService.service, {
+    RegisterAgent: (call, cb) => {
+      seen.push({ method: "RegisterAgent" });
+      if (register !== "ok") return cb({ code: grpc.status.INTERNAL, message: "register failed" });
+      cb(null, { success: true, agent_id: "id-2", did: "d", agent_url: "u" });
+    },
+    Heartbeat: (call, cb) => {
+      seen.push({ method: "Heartbeat", callback: call.metadata.get(CALLBACK_METADATA_KEY)[0] });
+      if (heartbeat === "replaced") {
+        return cb({ code: grpc.status.FAILED_PRECONDITION, details: "replaced by a newer registration" });
+      }
+      cb(null, { acknowledged: heartbeat === "ack" });
+    },
+    UnregisterAgent: (call, cb) => {
+      seen.push({ method: "UnregisterAgent", callback: call.metadata.get(CALLBACK_METADATA_KEY)[0] });
+      cb(null, { success: false, error: "replaced" });
+    },
+  });
+  return new Promise((resolve, reject) => {
+    server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (err, port) => {
+      if (err) return reject(err);
+      resolve({ server, address: `127.0.0.1:${port}`, seen });
+    });
+  });
+}
+
+const HB = { agentId: "id-1", token: "t", callbackAddress: "127.0.0.1:50052", configJson: "{}", skills: [] };
+
+test("heartbeat: acknowledged -> ok, and the callback travels as metadata", async () => {
+  const core = await startScriptedCore({ heartbeat: "ack" });
+  try {
+    assert.deepEqual(await heartbeatOnce({ ...HB, coreAddress: core.address }), { kind: "ok" });
+    assert.equal(core.seen[0].callback, "127.0.0.1:50052");
+    assert.equal(await unregisterAgent(core.address, "id-1", "t", 2000, "127.0.0.1:50052"), false);
+    assert.equal(core.seen[1].callback, "127.0.0.1:50052");
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("heartbeat: not acknowledged -> registers again once", async () => {
+  const core = await startScriptedCore({ heartbeat: "nack" });
+  try {
+    const outcome = await heartbeatOnce({ ...HB, coreAddress: core.address });
+    assert.deepEqual(outcome, { kind: "reregistered", agentId: "id-2" });
+    assert.equal(core.seen.filter((c) => c.method === "RegisterAgent").length, 1);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("heartbeat: not acknowledged and re-registration fails -> failed", async () => {
+  const core = await startScriptedCore({ heartbeat: "nack", register: "fail" });
+  try {
+    const outcome = await heartbeatOnce({ ...HB, coreAddress: core.address });
+    assert.equal(outcome.kind, "failed");
+    assert.match(outcome.message, /register failed/);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("heartbeat: replaced by a newer process -> replaced, no re-registration", async () => {
+  const core = await startScriptedCore({ heartbeat: "replaced" });
+  try {
+    const outcome = await heartbeatOnce({ ...HB, coreAddress: core.address });
+    assert.equal(outcome.kind, "replaced");
+    assert.equal(core.seen.filter((c) => c.method === "RegisterAgent").length, 0);
+  } finally {
+    core.server.forceShutdown();
+  }
+});
+
+test("heartbeat: core unreachable -> unreachable", async () => {
+  const outcome = await heartbeatOnce({ ...HB, coreAddress: `127.0.0.1:${await freePort()}` });
+  assert.equal(outcome.kind, "unreachable");
+});

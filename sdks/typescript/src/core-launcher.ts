@@ -13,6 +13,11 @@ import { spawn, ChildProcess } from "child_process";
 import * as net from "net";
 import * as os from "os";
 import { CORE_TOKEN_ENV, resolveCoreToken } from "./auth";
+import {
+  CoreTokenFile,
+  removeCoreTokenFile,
+  writeCoreTokenFile,
+} from "./core-token-file";
 
 /**
  * The address the SDK uses for the core: IPv4 loopback, never the name
@@ -70,6 +75,8 @@ export interface CoreConnectionPlan {
   token: string;
   /** Whether to start a local core (only for a loopback address). */
   spawnLocalCore: boolean;
+  /** Whether the token came from the user (GRPC__TOKEN), not made up here. */
+  userSuppliedToken: boolean;
 }
 
 /**
@@ -86,10 +93,15 @@ export function planCoreConnection(
   env: NodeJS.ProcessEnv = process.env
 ): CoreConnectionPlan {
   const address = normalizeCoreAddress(coreAddress);
-  if (isLoopbackAddress(address)) {
-    return { address, token: resolveCoreToken(env), spawnLocalCore: true };
-  }
   const supplied = (env[CORE_TOKEN_ENV] ?? "").trim();
+  if (isLoopbackAddress(address)) {
+    return {
+      address,
+      token: resolveCoreToken(env),
+      spawnLocalCore: true,
+      userSuppliedToken: supplied.length > 0,
+    };
+  }
   if (!supplied) {
     throw new Error(
       `coreAddress ${address} is not on this machine, so bindufy() will not ` +
@@ -97,7 +109,7 @@ export function planCoreConnection(
         "token of the Bindu core at that address."
     );
   }
-  return { address, token: supplied, spawnLocalCore: false };
+  return { address, token: supplied, spawnLocalCore: false, userSuppliedToken: true };
 }
 
 /** Port of a `host:port` address (3774 if none can be read). */
@@ -294,10 +306,24 @@ export async function launchCore(
   grpcPort: number = 3774,
   httpPort: number = 3773,
   token?: string,
-  options: { handleSignals?: boolean } = {}
+  options: { handleSignals?: boolean; tokenFileHome?: string } = {}
 ): Promise<{ process: ChildProcess; grpcPort: number; httpPort: number }> {
   if (await isPortOpen(grpcPort)) {
     throw new CorePortInUseError(grpcPort);
+  }
+
+  // Let other agents of this user find the token of the core we start
+  // (~/.bindu/core-<port>.token, mode 0600). Removed when we exit.
+  let tokenFile: CoreTokenFile | undefined;
+  if (token) {
+    try {
+      tokenFile = writeCoreTokenFile(grpcPort, token, options.tokenFileHome);
+    } catch (err: any) {
+      console.error(
+        `  Could not write the core token file (${err?.message ?? err}); ` +
+          "other agents on this machine will need GRPC__TOKEN to share this core."
+      );
+    }
   }
 
   const { command, args, env } = buildCoreSpawnSpec(grpcPort, token);
@@ -313,6 +339,7 @@ export async function launchCore(
   // Stop the child when this process exits, however it exits. Installed
   // before anything can await, so no window leaves the child behind.
   const stopChild = () => {
+    removeCoreTokenFile(tokenFile);
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
     }
@@ -347,6 +374,7 @@ export async function launchCore(
   });
 
   let exited = false;
+  child.once("exit", () => removeCoreTokenFile(tokenFile));
   const exitedEarly = new Promise<never>((_, reject) => {
     child.once("exit", (code: number | null, signal: string | null) => {
       exited = true;
