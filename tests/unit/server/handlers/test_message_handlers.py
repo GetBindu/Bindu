@@ -505,6 +505,30 @@ class TestPaymentContextNotStored:
         sent = [c.args[0] for c in scheduler.run_task.await_args_list]
         assert [p["payment_context"] for p in sent] == [first_ctx, second_ctx]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("metadata", ["not-a-dict", ["x"]])
+    async def test_non_dict_metadata_replaced_before_storage(self, metadata):
+        from unittest.mock import patch
+
+        storage = self._copying_storage()
+        scheduler = AsyncMock()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda value: UUID(value),
+        )
+        task_id, context_id = uuid4(), uuid4()
+        params = self._params(task_id, context_id, None)
+        params["message"]["metadata"] = metadata
+
+        with patch("bindu.server.handlers.message_handlers.logger") as log:
+            task, _ = await handler._submit_and_schedule_task(params)
+
+        log.warning.assert_called_once()
+        assert task["history"][0]["metadata"] == {}
+        sent = scheduler.run_task.await_args.args[0]
+        assert "payment_context" not in sent
+
 
 class TestReferenceLimitResponse:
     """Too many reference_task_ids is a client error, not a server error."""
