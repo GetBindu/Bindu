@@ -690,16 +690,22 @@ class TestTaskContinuationOwnership:
                 session.execute = execute
                 yield session
 
-        monkeypatch.setattr(
-            storage, "_get_session_with_schema", session_with_concurrent_completion
-        )
-        with pytest.raises(ValueError, match="terminal state 'completed'"):
-            await storage.submit_task(
-                actx,
-                _send_request(uuid4(), actx, atid, "late")["params"]["message"],
-                caller_did=ALICE,
+        # A nested context restores only this patch on exit; the autouse
+        # DNS guard on the outer monkeypatch stays in place.
+        with monkeypatch.context() as patch_session:
+            patch_session.setattr(
+                storage,
+                "_get_session_with_schema",
+                session_with_concurrent_completion,
             )
-        monkeypatch.undo()
+            with pytest.raises(ValueError, match="terminal state 'completed'"):
+                await storage.submit_task(
+                    actx,
+                    _send_request(uuid4(), actx, atid, "late")["params"]["message"],
+                    caller_did=ALICE,
+                )
+        assert storage._get_session_with_schema == real_session
+        assert socket.getaddrinfo.__name__ == "guarded"
         assert await _snapshot(storage, atid) == ("completed", 1)
 
 
