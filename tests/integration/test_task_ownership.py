@@ -32,6 +32,7 @@ from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
 from bindu.server.workers import manifest_worker as manifest_worker_module
 from bindu.server.workers.manifest_worker import ManifestWorker
+from tests.integration.postgres_helpers import did_schema_storage
 from tests.mocks import MockManifest
 
 # Opt-in Postgres backend for the tests that take ``backend_manager`` or
@@ -316,23 +317,8 @@ async def _storage_for(backend):
         return
     if not POSTGRES_TEST_URL:
         pytest.skip("BINDU_TEST_POSTGRES_URL not set")
-    from sqlalchemy import text
-
-    from bindu.server.storage.postgres_storage import PostgresStorage
-
-    storage = PostgresStorage(
-        database_url=POSTGRES_TEST_URL, did=f"did:bindu:test-{uuid4().hex}"
-    )
-    await storage.connect()
-    try:
+    async with did_schema_storage(POSTGRES_TEST_URL, "test") as storage:
         yield storage
-    finally:
-        if storage._engine is not None:
-            async with storage._engine.begin() as conn:
-                await conn.execute(
-                    text(f'DROP SCHEMA IF EXISTS "{storage.schema_name}" CASCADE')
-                )
-        await storage.close()
 
 
 @pytest_asyncio.fixture(params=["memory", "postgres"])

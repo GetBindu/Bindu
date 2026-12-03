@@ -161,6 +161,7 @@ jobs:
         run: |
           uv run pytest tests/integration/test_task_ownership.py \
             tests/integration/test_postgres_storage_pool.py \
+            tests/integration/test_postgres_helpers.py \
             -v -rxs \
             --timeout=60
 

@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import text
 
-from bindu.server.storage.postgres_storage import PostgresStorage
+from tests.integration.postgres_helpers import did_schema_storage
 
 POSTGRES_TEST_URL = os.environ.get("BINDU_TEST_POSTGRES_URL")
 
@@ -25,19 +25,9 @@ pytestmark = pytest.mark.skipif(
 
 @pytest_asyncio.fixture
 async def storage():
-    store = PostgresStorage(
-        database_url=POSTGRES_TEST_URL, did=f"did:bindu:pool-{uuid4().hex}"
-    )
-    await store.connect()
-    try:
+    assert POSTGRES_TEST_URL is not None
+    async with did_schema_storage(POSTGRES_TEST_URL, "pool") as store:
         yield store
-    finally:
-        assert store._engine is not None
-        async with store._engine.begin() as conn:
-            await conn.execute(
-                text(f'DROP SCHEMA IF EXISTS "{store.schema_name}" CASCADE')
-            )
-        await store.close()
 
 
 def _message(context_id, task_id):
