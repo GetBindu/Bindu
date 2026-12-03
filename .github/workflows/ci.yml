@@ -160,6 +160,7 @@ jobs:
           BINDU_TEST_POSTGRES_URL: postgresql+asyncpg://bindu:bindu@localhost:5432/bindu_test  # pragma: allowlist secret
         run: |
           uv run pytest tests/integration/test_task_ownership.py \
+            tests/integration/test_postgres_storage_pool.py \
             -v -rxs \
             --timeout=60
 
@@ -183,6 +184,12 @@ jobs:
         run: |
           npm install
           npm run build
+
+      - name: Test SDK
+        working-directory: sdks/typescript
+        # --if-present: the SDK's "test" script ships with the gRPC SDK
+        # hardening branch; until that lands this step is a no-op.
+        run: npm run test --if-present
 
       - name: Verify example dependencies
         working-directory: examples/typescript-openai-agent
