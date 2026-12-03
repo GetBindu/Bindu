@@ -392,8 +392,18 @@ class HydraMiddleware(AuthMiddleware):
             await self._send_error(scope, receive, send, InvalidTokenError, 401)
             return
 
-        # --- LAYER 2: ASGI Safe DID Verification ---
+        # Fail closed on a token without a client_id. Downstream, an empty
+        # client_id becomes caller_did=None, which is the anonymous principal:
+        # it would see every row in tasks/list and contexts/list.
         client_did = user_info.get("client_id")
+        if not isinstance(client_did, str) or not client_did.strip():
+            logger.warning(f"Rejecting token without client_id for {path}")
+            from bindu.common.protocol.types import InvalidTokenError
+
+            await self._send_error(scope, receive, send, InvalidTokenError, 401)
+            return
+
+        # --- LAYER 2: ASGI Safe DID Verification ---
         if scope["type"] == "http" and client_did and client_did.startswith("did:"):
             is_valid, signature_info, receive = await self._verify_did_signature_asgi(
                 receive, client_did, conn.headers
