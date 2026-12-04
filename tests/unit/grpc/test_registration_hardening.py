@@ -1597,6 +1597,38 @@ class TestAgentHttpStartup:
             self._start(_app_with_startup("hang"), port, timeout=0.5)
         assert time.monotonic() - started < 3
 
+    def test_startup_timeout_default_comes_from_settings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No explicit timeout -> GRPC__AGENT_SERVER_STARTUP_TIMEOUT is used."""
+        import importlib
+
+        from bindu.settings import app_settings
+
+        bindufy_module = importlib.import_module("bindu.penguin.bindufy")
+        monkeypatch.setattr(app_settings.grpc, "agent_server_startup_timeout", 0.5)
+        with pytest.raises(RuntimeError, match="did not start within 0.5s"):
+            bindufy_module._start_background_server(
+                _app_with_startup("hang"), "127.0.0.1", _free_port(), None, "t"
+            )
+
+    def test_stop_timeout_default_comes_from_settings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """stop() without a timeout waits GRPC__AGENT_SERVER_STOP_TIMEOUT."""
+        from bindu.penguin.bindufy import BackgroundServer
+        from bindu.settings import app_settings
+
+        monkeypatch.setattr(app_settings.grpc, "agent_server_stop_timeout", 0.25)
+        thread = MagicMock()
+        thread.is_alive.return_value = False
+        BackgroundServer(MagicMock(), thread, "127.0.0.1", _free_port()).stop()
+        thread.join.assert_called_once_with(0.25)
+
+        thread.join.reset_mock()
+        BackgroundServer(MagicMock(), thread, "127.0.0.1", _free_port()).stop(timeout=3)
+        thread.join.assert_called_once_with(3)
+
     def test_registration_fails_when_app_startup_raises(
         self, workdir: Path, real_core_settings: None, log_lines: list[str]
     ) -> None:

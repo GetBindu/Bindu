@@ -1261,6 +1261,21 @@ class GrpcSettings(BaseSettings):
         description="Timeout in seconds for calling SDK's HandleMessages",
     )
 
+    # How long RegisterAgent waits for the agent's HTTP server to finish
+    # starting (bind + application startup) before failing the registration.
+    agent_server_startup_timeout: float = Field(
+        default=30.0,
+        gt=0,
+        description="Seconds to wait for an agent's HTTP server to start",
+    )
+
+    # How long stopping an agent's HTTP server may take before it is forced.
+    agent_server_stop_timeout: float = Field(
+        default=10.0,
+        gt=0,
+        description="Seconds for an agent's HTTP server to exit before it is forced",
+    )
+
     # Health check interval for registered agents (seconds)
     health_check_interval: int = Field(
         default=30,

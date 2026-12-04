@@ -351,15 +351,6 @@ def _create_deployment_config(
     )
 
 
-#: How long the gRPC registration path waits for an agent's HTTP server to
-#: finish starting (bind + application startup) before giving up.
-BACKGROUND_SERVER_STARTUP_TIMEOUT = 30.0
-
-
-#: How long stopping an agent's HTTP server may take before it is forced.
-BACKGROUND_SERVER_STOP_TIMEOUT = 10.0
-
-
 class BackgroundServer:
     """An agent's uvicorn server running in a daemon thread (gRPC path).
 
@@ -379,7 +370,7 @@ class BackgroundServer:
 
         Args:
             timeout: Seconds for a graceful exit (default
-                BACKGROUND_SERVER_STOP_TIMEOUT); after that the server is
+                ``app_settings.grpc.agent_server_stop_timeout``); after that the server is
                 forced to exit and given 2 more seconds.
 
         Returns:
@@ -388,7 +379,9 @@ class BackgroundServer:
         """
         import socket
 
-        wait = BACKGROUND_SERVER_STOP_TIMEOUT if timeout is None else timeout
+        wait = (
+            app_settings.grpc.agent_server_stop_timeout if timeout is None else timeout
+        )
         self.server.should_exit = True
         self.thread.join(wait)
         if self.thread.is_alive():
@@ -439,7 +432,8 @@ def _start_background_server(
         port: Bind port.
         ssl_kwargs: Optional uvicorn TLS arguments.
         thread_name: Name of the server thread.
-        timeout: Seconds to wait (default BACKGROUND_SERVER_STARTUP_TIMEOUT).
+        timeout: Seconds to wait (default
+            ``app_settings.grpc.agent_server_startup_timeout``).
 
     Returns:
         A BackgroundServer handle for the running server.
@@ -471,7 +465,9 @@ def _start_background_server(
     thread = threading.Thread(target=serve, daemon=True, name=thread_name)
     thread.start()
 
-    wait = BACKGROUND_SERVER_STARTUP_TIMEOUT if timeout is None else timeout
+    wait = (
+        app_settings.grpc.agent_server_startup_timeout if timeout is None else timeout
+    )
     deadline = time.monotonic() + wait
     while not server.started and not finished.is_set():
         if time.monotonic() >= deadline:

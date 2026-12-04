@@ -327,6 +327,8 @@ flowchart TD
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size for gRPC server |
 | `GRPC__MAX_MESSAGE_LENGTH` | `4194304` | Max gRPC message size (4MB) |
 | `GRPC__HANDLER_TIMEOUT` | `30.0` | Timeout for HandleMessages calls (seconds) |
+| `GRPC__AGENT_SERVER_STARTUP_TIMEOUT` | `30.0` | How long RegisterAgent waits for the agent's HTTP server to start (seconds) |
+| `GRPC__AGENT_SERVER_STOP_TIMEOUT` | `10.0` | How long an agent's HTTP server may take to exit before it is forced (seconds) |
 | `GRPC__HEALTH_CHECK_INTERVAL` | `30` | Health check interval (seconds) |
 
 ### Python Settings
