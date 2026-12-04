@@ -1839,6 +1839,102 @@ class TestNameValidation:
             ext.generate_and_save_key_pair()
         assert list(outside.iterdir()) == []
 
+    def test_key_writer_refuses_symlinked_key_file(self, workdir: Path) -> None:
+        """A key file planted as a symlink is never written through."""
+        outside = workdir.parent / "victim.pem"
+        outside.write_bytes(b"do not touch")
+        pki = workdir / ".bindu" / "agents" / "agent" / ".bindu"
+        pki.mkdir(parents=True)
+        ext = DIDAgentExtension(
+            recreate_keys=True,
+            key_dir=Path(".bindu/agents/agent/.bindu"),
+            author="a@example.com",
+            agent_name="agent",
+            agent_id="00000000-0000-0000-0000-000000000001",
+        )
+        ext.private_key_path.symlink_to(outside)
+        with pytest.raises(OSError, match="symlink"):
+            ext.generate_and_save_key_pair()
+        assert outside.read_bytes() == b"do not touch"
+
+    def test_key_reader_refuses_symlinked_key_file(self, workdir: Path) -> None:
+        """Existing keys behind symlinks are not read (no key from elsewhere)."""
+        source = DIDAgentExtension(
+            recreate_keys=True,
+            key_dir=workdir.parent / "elsewhere",
+            author="a@example.com",
+            agent_name="agent",
+            agent_id="00000000-0000-0000-0000-000000000001",
+        )
+        source.generate_and_save_key_pair()
+        pki = workdir / ".bindu" / "agents" / "agent" / ".bindu"
+        pki.mkdir(parents=True)
+        ext = DIDAgentExtension(
+            recreate_keys=False,
+            key_dir=Path(".bindu/agents/agent/.bindu"),
+            author="a@example.com",
+            agent_name="agent",
+            agent_id="00000000-0000-0000-0000-000000000001",
+        )
+        ext.private_key_path.symlink_to(source.private_key_path)
+        ext.public_key_path.symlink_to(source.public_key_path)
+        ext.generate_and_save_key_pair()  # keys "exist": nothing written
+        with pytest.raises(OSError, match="symlink"):
+            ext.private_key  # noqa: B018 - the property loads the key
+
+    def test_vault_restore_is_confined_too(self, workdir: Path) -> None:
+        """Restoring keys from Vault applies the same folder and file checks."""
+        import asyncio
+
+        from bindu.utils.http import vault_client
+
+        outside = workdir.parent / "outside-keys"
+        outside.mkdir()
+        (workdir / ".bindu" / "agents").mkdir(parents=True)
+        (workdir / ".bindu" / "agents" / "link").symlink_to(
+            outside, target_is_directory=True
+        )
+        fake_vault = MagicMock()
+
+        async def get_did_keys(_agent_id: str) -> dict[str, str]:
+            keys = {"did": "did:x", "public_key": "PUB"}
+            keys["private_key"] = "PRIV"  # pragma: allowlist secret
+            return keys
+
+        async def close() -> None:
+            return None
+
+        fake_vault.get_did_keys = get_did_keys
+        fake_vault.close = close
+        with patch.object(vault_client, "VaultClient", return_value=fake_vault):
+            restored = asyncio.run(
+                vault_client.restore_did_keys_from_vault(
+                    "agent-id", Path(".bindu/agents/link/.bindu")
+                )
+            )
+            assert restored is None
+            assert list(outside.iterdir()) == []
+
+            # A contained folder restores, and never through a symlinked file.
+            good = Path(".bindu/agents/good/.bindu")
+            good.mkdir(parents=True)
+            victim = workdir.parent / "victim.pem"
+            victim.write_text("do not touch")
+            (good / app_settings.did.private_key_filename).symlink_to(victim)
+            assert (
+                asyncio.run(vault_client.restore_did_keys_from_vault("agent-id", good))
+                is None
+            )
+            assert victim.read_text() == "do not touch"
+            (good / app_settings.did.private_key_filename).unlink()
+            assert (
+                asyncio.run(vault_client.restore_did_keys_from_vault("agent-id", good))
+                == "did:x"
+            )
+            private = good / app_settings.did.private_key_filename
+            assert private.read_text() == "PRIV"
+            assert private.stat().st_mode & 0o777 == 0o600
+
     def test_key_writer_refuses_traversal_path(self, workdir: Path) -> None:
         """The containment check is repeated in the key writer."""
         with pytest.raises(ValueError):
