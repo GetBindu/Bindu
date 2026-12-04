@@ -43,9 +43,9 @@ def transcribe_audio(file_path: str) -> str:
             audio_data = base64.b64encode(audio_file.read()).decode("utf-8")
 
         # Create a multimodal message for transcription
-        # We use Gemini 2.0 Flash because it is highly efficient and supports audio input via OpenRouter
+        # Gemini Flash is efficient and accepts audio input via OpenRouter
         transcription_agent = Agent(
-            model=OpenRouter(id="google/gemini-2.0-flash-001"),
+            model=OpenRouter(id="google/gemini-3.8-flash"),
             instructions=["You are an expert transcriber. Transcribe the provided audio accurately. Do not add conversational filler."],
         )
 
@@ -94,7 +94,7 @@ agent = Agent(
         "If multiple speakers are clearly present, identify them as 'Speaker A', 'Speaker B', etc.",
         "Summarize the main points of the conversation at the end.",
     ],
-    model=OpenRouter(id="google/gemini-2.0-flash-001"),
+    model=OpenRouter(id="google/gemini-3.8-flash"),
     tools=[transcribe_audio, format_transcript, summarize_discussion],
     markdown=True,
 )
