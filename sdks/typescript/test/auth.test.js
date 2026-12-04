@@ -22,6 +22,7 @@ const {
   addressPort,
   isLoopbackAddress,
   planCoreConnection,
+  resolveCallbackHost,
 } = require("../dist/core-launcher");
 const {
   registerAgent,
@@ -580,6 +581,49 @@ test("planCoreConnection: local core for loopback, user token only for remote", 
   });
   assert.equal(planCoreConnection("127.0.0.1:1", {}).userSuppliedToken, false);
   assert.equal(planCoreConnection("127.0.0.1:1", { GRPC__TOKEN: "x" }).userSuppliedToken, true);
+});
+
+test("callback host: 127.0.0.1 for a local core; a reachable one required for a remote core", () => {
+  assert.equal(resolveCallbackHost(true), "127.0.0.1");
+  assert.equal(resolveCallbackHost(true, "  "), "127.0.0.1");
+  assert.equal(resolveCallbackHost(false, "10.0.0.7"), "10.0.0.7");
+  assert.equal(resolveCallbackHost(false, "agent-1.internal"), "agent-1.internal");
+  assert.equal(resolveCallbackHost(false, "fd00::7"), "[fd00::7]");
+  assert.equal(resolveCallbackHost(false, "[fd00::7]"), "[fd00::7]");
+  assert.throws(() => resolveCallbackHost(false), /set callbackHost/);
+  for (const loopback of ["127.0.0.1", "localhost", "127.0.0.2", "::1", "[::1]"]) {
+    assert.throws(() => resolveCallbackHost(false, loopback), /loopback/, loopback);
+  }
+  assert.throws(() => resolveCallbackHost(false, "10.0.0.7:5000/x"), /host name or IP/);
+  assert.throws(() => resolveCallbackHost(false, "10.0.0.7:5000"), /port is callbackPort/);
+});
+
+test("bindufy() with a remote core and no callbackHost fails before starting anything", async () => {
+  const { binDir, pidFile } = fakeSlowCore();
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, FAKE_CORE_PIDFILE: pidFile, GRPC__TOKEN: "operator-token" };
+  const script = `
+    require(${DIST}).bindufy({
+      author: "dev@example.com",
+      name: "remote-agent",
+      deployment: { url: "http://127.0.0.1:3826", expose: true },
+      coreAddress: "192.0.2.10:3774",
+    }, async () => "ok").catch((e) => { console.error("FAILED " + e.message); process.exit(4); });
+  `;
+  try {
+    const result = await new Promise((resolve) => {
+      const child = spawn(process.execPath, ["-e", script], { env, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      child.stdout.on("data", (d) => (output += d));
+      child.stderr.on("data", (d) => (output += d));
+      child.on("exit", (code) => resolve({ code, output }));
+    });
+    assert.equal(result.code, 4, result.output);
+    assert.match(result.output, /set callbackHost/);
+    assert.doesNotMatch(result.output, /AgentHandler gRPC server|Registering/);
+    assert.equal(fs.existsSync(pidFile), false, "a core was started");
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });
 
 test("bindufy() with a remote coreAddress and no GRPC__TOKEN starts nothing", async () => {

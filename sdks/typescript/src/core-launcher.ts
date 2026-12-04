@@ -137,6 +137,46 @@ export function planCoreConnection(
   return { address, token: supplied, spawnLocalCore: false, userSuppliedToken: true };
 }
 
+/**
+ * The host the core should dial back to reach this SDK's handler server.
+ *
+ * A local core reaches it on 127.0.0.1 (or `callbackHost`, if set). A
+ * remote core reads 127.0.0.1 as its own machine, so registration would
+ * succeed while every task failed to arrive: there `callbackHost` must be
+ * set to an address of this machine that the core can reach, and a
+ * loopback value is refused.
+ *
+ * @returns The host to advertise; an IPv6 literal comes back in brackets.
+ * @throws Error for a remote core without a usable callbackHost.
+ */
+export function resolveCallbackHost(spawnLocalCore: boolean, callbackHost?: string): string {
+  const raw = (callbackHost ?? "").trim();
+  if (!raw) {
+    if (spawnLocalCore) return LOOPBACK_HOST;
+    throw new Error(
+      "coreAddress is on another machine, so set callbackHost to an address " +
+        "of this machine that the core can reach (for example its private IP). " +
+        "The core sends tasks there; it cannot reach this agent on 127.0.0.1."
+    );
+  }
+  if (!/^[A-Za-z0-9._:\[\]-]+$/.test(raw)) {
+    throw new Error(`callbackHost must be a host name or IP address, got ${JSON.stringify(raw)}`);
+  }
+  if (!raw.startsWith("[") && (raw.match(/:/g) ?? []).length === 1) {
+    throw new Error(
+      `callbackHost is a host only (the port is callbackPort), got ${JSON.stringify(raw)}`
+    );
+  }
+  const host = raw.includes(":") && !raw.startsWith("[") ? `[${raw}]` : raw;
+  if (!spawnLocalCore && isLoopbackAddress(normalizeCoreAddress(`${host}:1`))) {
+    throw new Error(
+      `callbackHost ${raw} is a loopback address, which a core on another ` +
+        "machine cannot reach. Use an address of this machine on the core's network."
+    );
+  }
+  return host;
+}
+
 /** Port of a `host:port` address (3774 if none can be read). */
 export function addressPort(address: string): number {
   const match = address.match(/:(\d+)$/);

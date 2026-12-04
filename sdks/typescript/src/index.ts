@@ -22,7 +22,7 @@ import * as path from "path";
 import * as yaml from "yaml" ;
 import {
   CorePortInUseError,
-  LOOPBACK_HOST,
+  resolveCallbackHost,
   STOP_SIGNALS,
   addressPort,
   launchCore,
@@ -143,6 +143,9 @@ export async function bindufy(
   const coreAddress = plan.address;
   let coreToken = plan.token;
   const callbackPort = config.callbackPort || 0; // 0 = auto-assign
+  // Checked before anything starts: a remote core needs a callback host it
+  // can reach (throws otherwise).
+  const callbackHost = resolveCallbackHost(plan.spawnLocalCore, config.callbackHost);
 
   // Determine the caller's directory for skill resolution
   const callerDir = process.cwd();
@@ -266,9 +269,10 @@ export async function bindufy(
   }
 
   // Step 5: Register with Bindu core
-  // The handler server binds 0.0.0.0 (IPv4); give the core the IPv4
-  // loopback address, which always reaches it.
-  callbackAddress = `${LOOPBACK_HOST}:${boundPort}`;
+  // The handler server binds 0.0.0.0 (IPv4). A local core gets the IPv4
+  // loopback address, which always reaches it; a remote core gets
+  // callbackHost.
+  callbackAddress = `${callbackHost}:${boundPort}`;
   const configJson = JSON.stringify(configForCore);
   console.log(`  Registering with Bindu core at ${coreAddress}...`);
 
