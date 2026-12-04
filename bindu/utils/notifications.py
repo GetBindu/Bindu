@@ -862,10 +862,17 @@ class _QueuedEvent:
     # Failure counting and cool-down are per registration: this task's
     # webhook as registered (or the global webhook), never shared by address.
     registration: str
+    # Set by ``purge`` on an event it couldn't drop because its consumer had
+    # already taken it. No new HTTP attempt starts for it after that.
+    removed: bool = False
 
 
 class _DestinationCoolingDown(Exception):
     """The destination stopped answering recently; its events are dropped."""
+
+
+class _RegistrationRemoved(Exception):
+    """The event's webhook was deleted or replaced before this attempt."""
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -1027,10 +1034,15 @@ class NotificationDispatcher:
         return True
 
     def purge(self, key: Any) -> int:
-        """Drop *key*'s queued events (not one already being sent).
+        """Drop *key*'s queued events and stop any further attempt for them.
+
+        The event at the head of a running consumer's queue stays in the
+        queue for the consumer to remove, but it is marked removed: an HTTP
+        attempt already under way finishes, and no new attempt starts for it,
+        whether it was waiting for a lookup, a delivery slot or a retry.
 
         Returns:
-            The number of events dropped.
+            The number of queued events dropped.
         """
         queue = self._queues.get(key)
         if not queue:
@@ -1038,6 +1050,8 @@ class NotificationDispatcher:
         consumer = self._consumers.get(key)
         sending = consumer is not None and not consumer.done()
         keep = [queue[0]] if sending else []
+        for item in keep:
+            item.removed = True
         dropped = [item for item in queue if not any(item is k for k in keep)]
         by_label: Counter[str] = Counter()
         for item in dropped:
@@ -1202,6 +1216,9 @@ class NotificationDispatcher:
                     raise
                 except _DestinationCoolingDown:
                     self._record_drop(item.label)
+                except _RegistrationRemoved:
+                    # purge() already logged the removal.
+                    pass
                 except Exception as exc:  # noqa: BLE001 - reported, then next event
                     self._on_error(
                         {**item.context, "destination": _shown(item.label)}, exc
@@ -1298,6 +1315,10 @@ class NotificationDispatcher:
                 self._dest_sems.pop(dest, None)
 
     async def _send(self, item: _QueuedEvent, resolved_ip: str, dest: str) -> None:
+        # Checked after every wait (lookup, slots, retry delay) and right
+        # before the attempt: a webhook removed meanwhile gets no new POST.
+        if item.removed:
+            raise _RegistrationRemoved(item.registration)
         try:
             await self._service.send_event(
                 item.config, item.event, resolved_ip=resolved_ip, payload=item.payload

@@ -759,3 +759,68 @@ class TestRoundFiveLimits:
             await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
             assert await _until(lambda: len(fast.events) == 1, timeout=2)
             await manager.aclose(timeout=0.1)
+
+
+class TestNoAttemptAfterRemoval:
+    """Once a task's webhook is removed, no new HTTP attempt starts for it."""
+
+    @pytest.mark.asyncio
+    async def test_no_retry_after_purge(self):
+        """A final event waiting for its retry is not sent after purge."""
+        hook = _Webhook(statuses=[503])
+        with _webhook(hook) as port:
+            manager = _manager(final_retries=2, retry_delays=(0.5,))
+            task_id = uuid4()
+            path = f"/r-{task_id}"
+            await _register(manager, task_id, f"http://hooks.test:{port}{path}")
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            # First attempt answered 503; the retry waits 0.5 s.
+            assert await _until(lambda: hook.paths.count(path) == 1, timeout=2)
+
+            manager._dispatcher.purge(task_id)
+
+            assert await _until(lambda: manager._dispatcher.pending() == 0, 2)
+            await asyncio.sleep(0.8)
+            assert hook.paths.count(path) == 1
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_no_attempt_for_event_waiting_on_a_slot(self):
+        """An event queued behind another task's send to the same address
+        is not sent once its own webhook is removed."""
+        hook = _Webhook(delay=0.5)
+        with _webhook(hook) as port:
+            manager = _manager(per_destination_slots=1, final_retries=0)
+            busy, removed = uuid4(), uuid4()
+            busy_path, removed_path = f"/b-{busy}", f"/x-{removed}"
+            await _register(manager, busy, f"http://hooks.test:{port}{busy_path}")
+            await _register(manager, removed, f"http://hooks.test:{port}{removed_path}")
+            await manager.notify_lifecycle(busy, uuid4(), "completed", True)
+            assert await _until(lambda: hook.paths.count(busy_path) == 1, timeout=2)
+            # The address's only slot is taken, so this one waits for it.
+            await manager.notify_lifecycle(removed, uuid4(), "completed", True)
+            await asyncio.sleep(0.05)
+
+            manager._dispatcher.purge(removed)
+
+            assert await _until(lambda: manager._dispatcher.pending() == 0, 3)
+            await asyncio.sleep(0.2)
+            assert hook.paths.count(removed_path) == 0
+            assert hook.paths.count(busy_path) == 1
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_attempt_under_way_finishes(self):
+        """A POST already being sent when the webhook is removed completes."""
+        hook = _Webhook(delay=0.4)
+        with _webhook(hook) as port:
+            manager = _manager(final_retries=0)
+            task_id = uuid4()
+            await _register(manager, task_id, f"http://hooks.test:{port}/u")
+            await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
+            assert await _until(lambda: hook.in_flight == 1, timeout=2)
+
+            manager._dispatcher.purge(task_id)
+
+            assert await _until(lambda: len(hook.events) == 1, timeout=2)
+            await manager.aclose(timeout=0.1)
