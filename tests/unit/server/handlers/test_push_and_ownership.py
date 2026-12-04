@@ -7,8 +7,11 @@ non-loopback connect.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import socket
+import threading
+from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -33,8 +36,13 @@ WEBHOOK_URL = "https://203.0.113.7/notify"
 
 
 @pytest.fixture(autouse=True)
-def _no_network(monkeypatch):
-    def no_lookup(host, *args, **kwargs):
+def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_getaddrinfo = socket.getaddrinfo
+
+    def no_lookup(host: str, *args: Any, **kwargs: Any) -> list[Any]:
+        # socket.create_connection resolves even an IP literal; that's local.
+        if host in ("127.0.0.1", "::1"):
+            return real_getaddrinfo(host, *args, **kwargs)
         raise AssertionError(f"unexpected DNS lookup for {host!r}")
 
     real_connect = socket.socket.connect
@@ -189,23 +197,39 @@ class TestErrorMessagesAfterMerge:
 
 
 @contextlib.contextmanager
-def _stalled_listener():
-    """A loopback port (in this workstream's band) that never answers."""
+def _stalled_listener() -> Iterator[tuple[int, threading.Event]]:
+    """A loopback listener on an OS-assigned port that accepts and never answers.
+
+    Yields the port and an event set when the first connection is accepted.
+    """
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    for port in range(3850, 3860):
-        try:
-            server.bind(("127.0.0.1", port))
-            break
-        except OSError:
-            continue
-    else:
-        server.close()
-        pytest.fail("No free port in 3850-3859")
+    server.bind(("127.0.0.1", 0))
     server.listen(64)
+    server.settimeout(0.05)
+    accepted, stop = threading.Event(), threading.Event()
+    held: list[socket.socket] = []
+
+    def accept_loop() -> None:
+        while not stop.is_set():
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            held.append(conn)
+            accepted.set()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
     try:
-        yield port
+        yield server.getsockname()[1], accepted
     finally:
+        stop.set()
+        thread.join(1)
         server.close()
+        for conn in held:
+            conn.close()
 
 
 def _with_url(request, url, config_id):
@@ -220,7 +244,7 @@ class TestClearAndDeleteForgetWebhooks:
     async def test_context_clear_forgets_config_storage_and_queue(self, manager):
         """TaskManager.clear_context drops the cleared tasks' webhooks entirely."""
         push = manager._push_manager
-        with _stalled_listener() as port:
+        with _stalled_listener() as (port, accepted):
             url = f"http://127.0.0.1:{port}/h"
             context_id, task_id = uuid4(), uuid4()
             response = await manager.send_message(
@@ -231,7 +255,9 @@ class TestClearAndDeleteForgetWebhooks:
             assert await manager.storage.load_webhook_config(task_id) is not None
             for i in range(4):
                 await push.notify_lifecycle(task_id, context_id, f"s{i}", False)
-            assert push._dispatcher.pending() == 4  # one being sent, three queued
+            assert push._dispatcher.pending() == 4
+            # The first event's POST is under way before the clear.
+            assert await asyncio.to_thread(accepted.wait, 2)
 
             clear = {
                 "jsonrpc": "2.0",
@@ -254,6 +280,30 @@ class TestClearAndDeleteForgetWebhooks:
                 f"Dropped 3 queued push notifications for destination "
                 f"'127.0.0.1:{port}': the task's webhook was removed or replaced"
             ]
+            await push.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_clear_before_any_send_leaves_nothing_to_deliver(self, manager):
+        """Events still queued when their task is forgotten never reach the webhook."""
+        push = manager._push_manager
+        with _stalled_listener() as (port, accepted):
+            task_id, context_id = uuid4(), uuid4()
+            await push.register_push_config(
+                task_id, {"id": uuid4(), "url": f"http://127.0.0.1:{port}/h"}
+            )
+            for i in range(4):
+                await push.notify_lifecycle(task_id, context_id, f"s{i}", False)
+            # No await has let the sender run yet.
+            assert push._dispatcher.pending() == 4
+            await push.forget_task(task_id)
+
+            deadline = asyncio.get_running_loop().time() + 2
+            while push._dispatcher.pending() and (
+                asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            assert push._dispatcher.pending() == 0
+            assert not accepted.is_set()
             await push.aclose(timeout=0.1)
 
     @pytest.mark.asyncio

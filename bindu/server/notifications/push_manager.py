@@ -630,24 +630,21 @@ class PushNotificationManager:
             PushNotificationConfig, dict(params["push_notification_config"])
         )
 
-        task = await task_loader(task_id)
-        if task is None:
-            return self._create_error_response(
-                SetTaskPushNotificationResponse,
-                request["id"],
-                TaskNotFoundError,
-                "Task not found",
-            )
+        async def task_visible() -> bool:
+            if await task_loader(task_id) is None:
+                return False
+            if self.storage is not None:
+                return await self.storage.get_task_owner(task_id) == caller_did
+            return True
 
-        if self.storage is not None:
-            owner = await self.storage.get_task_owner(task_id)
-            if owner != caller_did:
-                return self._create_error_response(
-                    SetTaskPushNotificationResponse,
-                    request["id"],
-                    TaskNotFoundError,
-                    "Task not found",
-                )
+        not_found = self._create_error_response(
+            SetTaskPushNotificationResponse,
+            request["id"],
+            TaskNotFoundError,
+            "Task not found",
+        )
+        if not await task_visible():
+            return not_found
 
         # A2A Protocol: Read long_running flag from request params
         # If True, persist webhook config to survive server restarts
@@ -655,6 +652,10 @@ class PushNotificationManager:
 
         try:
             checked = await self.validate_push_config(push_config, caller=caller_did)
+            # The lookup can take seconds: the task may have been cleared
+            # meanwhile, and a config stored now would outlive it.
+            if not await task_visible():
+                return not_found
             await self.register_push_config(task_id, checked, persist=is_long_running)
         except WebhookBusyError:
             return self._jsonrpc_error(

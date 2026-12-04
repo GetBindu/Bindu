@@ -250,7 +250,8 @@ def _check_config(config: PushNotificationConfig) -> str:
 
     Raises:
         InvalidPushConfigError: On a non-http(s) scheme, a missing host, an
-            out-of-range port, or a token that cannot be sent as a header.
+            out-of-range port, a path or query that isn't percent-encoded
+            ASCII, or a token that cannot be sent as a header.
     """
     url = config.get("url")
     if not isinstance(url, str):
@@ -284,6 +285,12 @@ def _check_config(config: PushNotificationConfig) -> str:
     if port == 0:
         raise InvalidPushConfigError(
             "Push notification URL port must be between 1 and 65535."
+        )
+    # The request line is sent as ASCII: raw non-ASCII, spaces or control
+    # characters would fail at every send. Percent-encode them instead.
+    if any(not 0x20 < ord(ch) < 0x7F for ch in parsed.path + parsed.query):
+        raise InvalidPushConfigError(
+            "Push notification URL path and query must be percent-encoded ASCII."
         )
 
     token = config.get("token")
@@ -523,9 +530,16 @@ class _Resolver:
                 self._threads += 1
                 for key in keys:
                     self._threads_by_key[key] += 1
-            future = _run_in_daemon_thread(
-                _getaddrinfo, hostname, on_finish=lambda: self._finish(state)
-            )
+            try:
+                future = _run_in_daemon_thread(
+                    _getaddrinfo, hostname, on_finish=lambda: self._finish(state)
+                )
+            except RuntimeError as exc:
+                # The OS refused a new thread: nothing will call _finish.
+                self._finish(state)
+                raise WebhookBusyError(
+                    "Could not start a webhook lookup thread."
+                ) from exc
             try:
                 return await asyncio.wait_for(future, timeout)
             except TimeoutError:
@@ -601,10 +615,13 @@ class NotificationService:
     - ``resolve_timeout``: seconds allowed for the DNS lookup (see
       ``_Resolver`` for how lookup threads are shared).
     - ``timeout``: seconds allowed for each socket operation.
-    - ``delivery_deadline``: wall-clock seconds for the whole delivery (lookup,
-      connect, TLS, request and response). A watchdog shuts the socket down at
-      the deadline, so a peer that trickles bytes can't hold it open.
-    - ``max_error_body_bytes``: how much of a non-2xx response body is read.
+    - ``delivery_deadline``: wall-clock seconds for one ``send_event`` call:
+      connect, TLS, request and response, plus the lookup when the caller
+      didn't pass a resolved IP. The dispatcher resolves first (bounded by
+      ``resolve_timeout``), then sends, so a queued attempt can take up to
+      ``resolve_timeout + delivery_deadline`` plus its wait for a delivery
+      slot. A watchdog shuts the socket down at the deadline, so a peer that
+      trickles bytes can't hold it open.
 
     Includes lightweight in-memory delivery metrics for observability.
     """
@@ -612,7 +629,6 @@ class NotificationService:
     timeout: float = 5.0
     resolve_timeout: float = 5.0
     delivery_deadline: float = 10.0
-    max_error_body_bytes: int = 4096
     resolver: _Resolver = field(default_factory=_Resolver, repr=False)
     # The operator's global webhook resolves on its own small resolver, so
     # tenants' slow lookups can't use up its threads.
@@ -850,14 +866,9 @@ class NotificationService:
             status = response.status
             if 200 <= status < 300:
                 return status
-
-            body = b""
-            try:
-                body = response.read(self.max_error_body_bytes) or b""
-            except (OSError, http.client.HTTPException):
-                body = b""
-            message = body.decode("utf-8", errors="ignore").strip()
-            raise NotificationDeliveryError(status, message or f"HTTP error {status}")
+            # The response body is never read: a receiver may echo the
+            # request (bearer token included), and this message gets logged.
+            raise NotificationDeliveryError(status, f"HTTP error {status}")
         except NotificationDeliveryError:
             raise
         except (OSError, http.client.HTTPException) as exc:
@@ -1068,7 +1079,8 @@ class NotificationDispatcher:
         label = _destination_label(config)
         payload = encode_event(event)
         size = len(payload)
-        if self._closed:
+        byte_budget = self._reserved_max_bytes if reserved else self._max_pending_bytes
+        if self._closed or size > byte_budget:
             self._record_drop(label)
             return False
         # A final event at a full queue makes room by evicting a queued
@@ -1114,6 +1126,11 @@ class NotificationDispatcher:
         Returns:
             The number of queued events dropped.
         """
+        prefix = f"task:{key}|"
+        for registration in [r for r in self._failures if r.startswith(prefix)]:
+            del self._failures[registration]
+        for registration in [r for r in self._cooling_until if r.startswith(prefix)]:
+            del self._cooling_until[registration]
         queue = self._queues.get(key)
         if not queue:
             return 0
@@ -1129,11 +1146,6 @@ class NotificationDispatcher:
             by_label[item.label] += 1
         queue.clear()
         queue.extend(keep)
-        prefix = f"task:{key}|"
-        for registration in [r for r in self._failures if r.startswith(prefix)]:
-            del self._failures[registration]
-        for registration in [r for r in self._cooling_until if r.startswith(prefix)]:
-            del self._cooling_until[registration]
         for label, count in by_label.items():
             logger.warning(
                 f"Dropped {count} queued push notifications for destination "
@@ -1353,9 +1365,10 @@ class NotificationDispatcher:
             item.config, reserved=item.reserved
         )
         port = item.label.rsplit(":", 1)[1]
-        dest = (
-            f"[{resolved_ip}]:{port}" if ":" in resolved_ip else f"{resolved_ip}:{port}"
-        )
+        # One key per address, however the URL spelled it (e.g. ::1 and
+        # 0:0:0:0:0:0:0:1). The connection still uses resolved_ip.
+        canonical = str(ipaddress.ip_address(resolved_ip))
+        dest = f"[{canonical}]:{port}" if ":" in canonical else f"{canonical}:{port}"
         self._check_cooldown(item.registration)
         return resolved_ip, dest
 

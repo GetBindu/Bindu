@@ -11,8 +11,10 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 from uuid import uuid4
@@ -35,17 +37,22 @@ _LOOPBACK = {"127.0.0.1", "::1"}
 
 
 @pytest.fixture(autouse=True)
-def _no_real_network(monkeypatch):
+def _no_real_network(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail any test here that would hit real DNS or a non-loopback host.
 
     Tests that need the resolver or a connection patch them explicitly; this
     is the net under them.
     """
 
-    def guarded_getaddrinfo(host, *args, **kwargs):
+    def guarded_getaddrinfo(host: str, *args: Any, **kwargs: Any) -> list[Any]:
         raise AssertionError(f"unpatched DNS lookup for {host!r} in a unit test")
 
-    def guarded_create_connection(address, timeout=None, *args, **kwargs):
+    def guarded_create_connection(
+        address: tuple[str, int],
+        timeout: float | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> socket.socket:
         # Connects without getaddrinfo, so a test's resolver mock can't
         # leak into how the loopback socket itself is opened.
         host, port = address[0], address[1]
@@ -494,6 +501,34 @@ class TestNotificationService:
         mock_getaddrinfo.assert_not_called()
 
     @pytest.mark.parametrize(
+        "url",
+        [
+            "http://hooks.example/caf\u00e9",
+            "http://hooks.example/hook?name=\u00e9t\u00e9",
+            "http://hooks.example/a b",
+            "http://hooks.example/hook\x7f",
+        ],
+    )
+    def test_validate_config_rejects_unencoded_path_or_query(self, url):
+        """A path or query that can't go on the request line is refused up front."""
+        config = cast(PushNotificationConfig, {"id": uuid4(), "url": url})
+
+        with patch("socket.getaddrinfo") as mock_getaddrinfo:
+            with pytest.raises(InvalidPushConfigError, match="percent-encoded"):
+                NotificationService().validate_config(config)
+        mock_getaddrinfo.assert_not_called()
+
+    def test_validate_config_accepts_percent_encoded_path_and_query(self):
+        """The encoded form of the same URL is accepted."""
+        config = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://hooks.example/caf%C3%A9?n=%C3%A9t%C3%A9"},
+        )
+        answer = [(socket.AF_INET, 0, 0, "", ("93.184.216.34", 0))]
+        with patch("socket.getaddrinfo", return_value=answer):
+            assert NotificationService().validate_config(config) == "93.184.216.34"
+
+    @pytest.mark.parametrize(
         "token",
         ["abc\r\nX-Injected: 1", "abc\ndef", "abc\x00", "snow\u2603man"],
     )
@@ -805,29 +840,28 @@ class TestNotificationService:
         assert excinfo.value.status is None
         assert "certificate" in str(excinfo.value).lower()
 
-    def test_post_once_reads_at_most_a_few_kb_of_error_body(self):
-        """A huge error body is cut at max_error_body_bytes."""
+    def test_post_once_error_never_carries_the_response_body(self):
+        """A receiver that echoes the bearer token can't put it in our logs."""
 
-        class BigErrorHandler(_QuietHandler):
+        class EchoTokenHandler(_QuietHandler):
             def do_POST(self):  # noqa: N802 - stdlib handler naming
-                size = 1_000_000
-                self.send_response(500)
-                self.send_header("Content-Length", str(size))
+                body = f"bad token {self.headers['Authorization']}".encode()
+                self.send_response(401)
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                try:
-                    for _ in range(size // 10_000):
-                        self.wfile.write(b"x" * 10_000)
-                except OSError:
-                    pass
+                self.wfile.write(body)
 
-        with _loopback_server(BigErrorHandler) as port:
+        with _loopback_server(EchoTokenHandler) as port:
             with pytest.raises(NotificationDeliveryError) as excinfo:
                 NotificationService()._post_once(
-                    f"http://inbox.local:{port}/hook", "127.0.0.1", {}, b"{}"
+                    f"http://inbox.local:{port}/hook",
+                    "127.0.0.1",
+                    {"Authorization": "Bearer s3cret-token"},
+                    b"{}",
                 )
 
-        assert excinfo.value.status == 500
-        assert len(str(excinfo.value)) == 4096
+        assert excinfo.value.status == 401
+        assert str(excinfo.value) == "HTTP error 401"
 
     @pytest.mark.asyncio
     async def test_send_event_enforces_wall_clock_deadline(self):
@@ -1106,6 +1140,26 @@ class TestResolverFairness:
             await self._wait_threads_done(resolver)
 
     @pytest.mark.asyncio
+    async def test_thread_start_failure_releases_the_reservation(self):
+        """If the OS refuses a lookup thread, the lookup is busy and the thread
+        budget is given back, so later lookups work once threads start again."""
+        resolver = _Resolver(max_threads=1, slot_wait=0.05)
+        service = NotificationService(resolve_timeout=1.0, resolver=resolver)
+        with patch(
+            "bindu.utils.notifications.threading.Thread.start",
+            side_effect=RuntimeError("can't start new thread"),
+        ):
+            with pytest.raises(WebhookBusyError, match="lookup thread"):
+                await service.resolve_config(self._config("hooks.example"))
+        assert resolver.stats() == {"threads": 0, "abandoned": 0}
+
+        with patch("socket.getaddrinfo", return_value=self.ANSWER):
+            assert (
+                await service.resolve_config(self._config("hooks.example"))
+                == "93.184.216.34"
+            )
+
+    @pytest.mark.asyncio
     async def test_ip_literal_metadata_is_still_refused(self):
         """Skipping the lookup doesn't skip the address check."""
         service = NotificationService(resolver=_Resolver())
@@ -1155,10 +1209,6 @@ class TestResolverFairness:
         assert dict(checked) == dict(config)
 
 
-# Port band reserved for this test module's loopback listeners.
-_PORT_BAND = range(3850, 3860)
-
-
 class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
     """Threading HTTP server that skips the reverse lookup in server_bind."""
 
@@ -1178,21 +1228,12 @@ class _QuietHandler(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def _loopback_server(handler_cls, ssl_context: ssl.SSLContext | None = None):
-    """Serve *handler_cls* on 127.0.0.1 at the first free port in the band.
-
-    Fails (rather than skips) when every port in the band is busy, so a busy
-    machine can't silently drop coverage.
-    """
-    server = None
-    for port in _PORT_BAND:
-        try:
-            server = _LoopbackHTTPServer(("127.0.0.1", port), handler_cls)
-            break
-        except OSError:
-            continue
-    if server is None:
-        pytest.fail(f"No free port in {_PORT_BAND.start}-{_PORT_BAND.stop - 1}")
+def _loopback_server(
+    handler_cls: type[http.server.BaseHTTPRequestHandler],
+    ssl_context: ssl.SSLContext | None = None,
+) -> Iterator[int]:
+    """Serve *handler_cls* on 127.0.0.1 at a port the OS picks; yield the port."""
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), handler_cls)
     if ssl_context is not None:
         server.socket = ssl_context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1205,7 +1246,7 @@ def _loopback_server(handler_cls, ssl_context: ssl.SSLContext | None = None):
 
 
 @contextlib.contextmanager
-def _trusting(cafile):
+def _trusting(cafile: Path) -> Iterator[None]:
     """Make the client's default TLS context trust *cafile* only."""
     real_create_default_context = ssl.create_default_context
 
@@ -1219,7 +1260,7 @@ def _trusting(cafile):
         yield
 
 
-def _write_self_signed_cert(directory, hostname):
+def _write_self_signed_cert(directory: Path, hostname: str) -> Path:
     """Write cert.pem / key.pem for *hostname* into *directory*."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization

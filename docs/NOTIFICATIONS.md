@@ -37,10 +37,17 @@ curl -X POST http://localhost:3773/ \
   -H "Content-Type: application/json" \
   -d '{
     "jsonrpc": "2.0",
-    "id": "1",
+    "id": "9b1d4e2f-3c5a-4b6d-8e7f-1a2b3c4d5e6f",
     "method": "message/send",
     "params": {
-      "message": {...},
+      "message": {
+        "kind": "message",
+        "role": "user",
+        "messageId": "7d3e5f2a-1b4c-4d6e-8f9a-0b1c2d3e4f5a",
+        "contextId": "2a9b8c7d-6e5f-4a3b-9c1d-0e2f3a4b5c6d",
+        "taskId": "5c6d7e8f-9a0b-4c1d-8e2f-3a4b5c6d7e8f",
+        "parts": [{"kind": "text", "text": "Summarize the release notes."}]
+      },
       "configuration": {
         "accepted_output_modes": ["text"],
         "push_notification_config": {
@@ -194,7 +201,7 @@ A webhook URL comes from the client, but your agent is the one that sends the re
 
 **What Bindu checks when a webhook is registered.** On `message/send` and on `tasks/pushNotificationConfig/set`, Bindu checks the config before storing it:
 
-- The URL must be `http` or `https`, with a hostname and a port from 1 to 65535.
+- The URL must be `http` or `https`, with a hostname and a port from 1 to 65535. Its path and query must be ASCII: percent-encode anything else (`/caf%C3%A9`, not `/café`).
 - The token must fit on one header line: no CR, LF or NUL characters, and only latin-1 characters.
 - The hostname is resolved off the event loop, with a 5 second limit. Every address the resolver returns is checked. If any one of them is internal (see the next paragraph) or in the metadata table below, the config is rejected.
 
@@ -229,12 +236,15 @@ A rejected config gets JSON-RPC error `-32602` with a generic message: the resol
 
 - **16 lookups at once in total.** A lookup waits up to 2 seconds for a free slot before it is refused.
 - **A 5 second limit per lookup.** The caller gets its error and its slot back at 5 seconds. The OS resolver can't be interrupted, though, so its thread keeps running in the background until the resolver gives up (often 20–30 seconds).
-- **At most 2 resolver threads per hostname, and per authenticated caller,** counting threads still stuck from earlier lookups. A hostname whose lookups hang is refused at once after that.
+- **At most 2 resolver threads per hostname,** counting threads still stuck from earlier lookups. A hostname whose lookups hang is refused at once after that.
 - **At most 64 resolver threads per process.**
 
-The operator's global webhook resolves on its own small resolver, so none of these limits affect it.
+Which limits apply depends on the stage:
 
-A refused lookup at registration gets JSON-RPC error `-32603` with a "retry later" message. Nothing is stored.
+- **At registration** (`message/send`, `message/stream`, `tasks/pushNotificationConfig/set`), the lookup is charged to the hostname and, with auth on, also to the caller's DID: at most 2 resolver threads per caller as well. A refused lookup gets JSON-RPC error `-32603` with a "retry later" message, and nothing is stored.
+- **At delivery**, the background sender has no caller: the lookup counts against the hostname and the totals only. The delivery queues and slots below are per destination and per process, not per caller. A lookup refused here fails that attempt; a final event is retried.
+
+The operator's global webhook resolves on its own small resolver, so none of these limits affect it.
 
 **How events are delivered.** When a task changes state or produces an artifact, the event is serialized, added to that task's queue, and the worker moves on. A background sender delivers each task's events in order, one at a time per task. For each event it resolves the hostname, then waits for one of the 2 slots for the resolved `IP:port`, then for one of 16 shared slots. The operator's global webhook uses 2 reserved slots instead.
 
@@ -272,8 +282,8 @@ Delivery and lookup threads are daemon threads, so even one stuck in the OS reso
 1. The hostname is resolved again (5 second limit), and every address is checked against the same rules.
 2. Bindu connects straight to the address it just checked, for that one POST, so a DNS answer that changes between the check and the connection can't redirect it.
 3. Redirects are never followed. A `302` is logged as a failed delivery.
-4. Each socket operation times out after 5 seconds, and the whole attempt (lookup, connect, TLS, request and response) is cut off after 10 seconds of wall-clock time. A receiver that trickles one byte at a time is disconnected at the 10 second mark.
-5. If the response isn't a `2xx`, Bindu reads at most 4 KB of its body for the log.
+4. Each socket operation times out after 5 seconds, and the HTTP part of the attempt (connect, TLS, request and response) is cut off after 10 seconds of wall-clock time. A receiver that trickles one byte at a time is disconnected at the 10 second mark. With the 5 second lookup in step 1, one attempt takes at most 15 seconds, plus any wait for a delivery slot.
+5. If the response isn't a `2xx`, the log gets the destination and the status code. The response body is never read, so a receiver that echoes the request (bearer token included) can't put it in your logs.
 
 **What is still reachable.** Any public `host:port`, and any network you list in `NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS`. If you allow a private network, anyone who can call your agent with auth off can make it send `POST` requests to any `host:port` in that network: a database admin port, an internal API, a sidecar. For those destinations the caller controls:
 

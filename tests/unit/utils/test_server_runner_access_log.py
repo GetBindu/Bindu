@@ -51,6 +51,15 @@ def _log(access_logger, path, status=200):
             f"/api/payment-status/{SECRET_ID}?wait=1",
             "/api/payment-status/[redacted]",
         ),
+        # Under a Mount("/agent", ...) or --root-path /agent.
+        (
+            f"/agent/payment-capture?session_id={SECRET_ID}&payment={PAYMENT}",
+            "/agent/payment-capture?[redacted]",
+        ),
+        (
+            f"/agent/api/payment-status/{SECRET_ID}",
+            "/agent/api/payment-status/[redacted]",
+        ),
     ],
 )
 def test_payment_paths_are_redacted(access_log, path, expected):
@@ -63,7 +72,15 @@ def test_payment_paths_are_redacted(access_log, path, expected):
 
 
 @pytest.mark.parametrize(
-    "path", ["/", "/payment-capture", "/.well-known/agent.json?x=1", "/health"]
+    "path",
+    [
+        "/",
+        "/payment-capture",
+        "/agent/payment-capture",
+        "/payment-captures?x=1",
+        "/.well-known/agent.json?x=1",
+        "/health",
+    ],
 )
 def test_other_paths_are_untouched(access_log, path):
     access_logger, buffer = access_log

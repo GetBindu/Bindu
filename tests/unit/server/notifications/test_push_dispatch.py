@@ -16,14 +16,18 @@ from uuid import uuid4
 
 import pytest
 
+from bindu.common.protocol.types import PushNotificationConfig
 from bindu.server.notifications.push_manager import PushNotificationManager
-from bindu.utils.notifications import NotificationDispatcher, _Resolver
+from bindu.utils.notifications import (
+    NotificationDispatcher,
+    _destination_label,
+    _QueuedEvent,
+    _Resolver,
+)
 
 # Webhooks in these tests point at local stub servers or TEST-NET-3.
 pytestmark = pytest.mark.usefixtures("allow_test_webhook_networks")
 
-# Port band reserved for this workstream's loopback listeners.
-_PORT_BAND = range(3850, 3860)
 _LOOPBACK = {"127.0.0.1", "::1"}
 
 
@@ -83,9 +87,8 @@ class _Webhook:
         self.in_flight = 0
         self.max_in_flight = 0
         self.received = 0
-        # Request paths, so a test can count only its own requests: the
-        # port band is shared, and a sender left over from an earlier test
-        # can still reach a reused port.
+        # Request paths, so a test can count only its own requests even if
+        # the OS hands out a port an earlier test's sender still targets.
         self.paths: list[str] = []
         self.lock = threading.Lock()
 
@@ -119,15 +122,7 @@ def _webhook(hook: _Webhook):
         def log_message(self, format: str, *args: Any) -> None:  # quiet
             pass
 
-    server = None
-    for port in _PORT_BAND:
-        try:
-            server = _Server(("127.0.0.1", port), Handler)
-            break
-        except OSError:
-            continue
-    if server is None:
-        pytest.fail(f"No free port in {_PORT_BAND.start}-{_PORT_BAND.stop - 1}")
+    server = _Server(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield server.server_address[1]
@@ -154,6 +149,15 @@ def _manager(global_url=None, **dispatcher_kwargs) -> PushNotificationManager:
 
 async def _register(manager, task_id, url):
     await manager.register_push_config(task_id, {"id": uuid4(), "url": url})
+
+
+def _drop_lines(mock_logger: Mock) -> list[Any]:
+    """Return the drop-report warnings a patched logger received."""
+    return [
+        c
+        for c in mock_logger.warning.call_args_list
+        if "push notifications for destination" in c.args[0]
+    ]
 
 
 async def _until(predicate, timeout=5.0):
@@ -287,8 +291,7 @@ class TestBackgroundDelivery:
             for task_id in stalled:
                 await _register(manager, task_id, f"http://stall.test:{stall_port}/h")
                 await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
-            await asyncio.sleep(0.2)
-            assert stall.max_in_flight == 2  # never more than its two slots
+            assert await _until(lambda: stall.in_flight == 2, timeout=2)
 
             other = uuid4()
             await _register(manager, other, f"http://good.test:{good_port}/h")
@@ -298,6 +301,7 @@ class TestBackgroundDelivery:
 
             assert await _until(lambda: len(good.events) == 1, timeout=2)
             assert await _until(lambda: len(operator.events) == 1, timeout=2)
+            assert stall.max_in_flight == 2  # never more than its two slots
             await manager.aclose(timeout=0.2)
 
     @pytest.mark.asyncio
@@ -336,7 +340,7 @@ class TestBackgroundDelivery:
                     await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
                 await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
                 assert manager._dispatcher.pending() == 3
-                await asyncio.sleep(0.3)
+                assert await _until(lambda: _drop_lines(mock_logger), timeout=2)
 
             drop_lines = [
                 c
@@ -489,8 +493,7 @@ class TestRoundFiveLimits:
                     manager, task_id, f"http://alias{i}.test:{stall_port}/h"
                 )
                 await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
-            await asyncio.sleep(0.2)
-            assert stall.max_in_flight == 2
+            assert await _until(lambda: stall.in_flight == 2, timeout=2)
 
             victim = uuid4()
             await _register(manager, victim, f"http://victim.test:{fast_port}/h")
@@ -498,6 +501,7 @@ class TestRoundFiveLimits:
             await manager.notify_lifecycle(victim, uuid4(), "completed", True)
             assert await _until(lambda: len(fast.events) == 1, timeout=2)
             assert time.monotonic() - started < 1.0
+            assert stall.max_in_flight == 2
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
@@ -589,7 +593,7 @@ class TestRoundFiveLimits:
                     await manager.notify_lifecycle(task_id, uuid4(), f"w{i}", False)
                 await manager.notify_lifecycle(task_id, uuid4(), "completed", True)
                 queued = list(manager._dispatcher._queues[task_id])
-                await asyncio.sleep(0.3)
+                assert await _until(lambda: _drop_lines(mock_logger), timeout=2)
 
             assert len(queued) == 3
             assert (
@@ -651,20 +655,74 @@ class TestRoundFiveLimits:
             await manager.aclose(timeout=0.1)
 
     @pytest.mark.asyncio
+    async def test_final_event_over_the_whole_budget_evicts_nothing(self):
+        """A final event that could never fit is dropped without evicting others."""
+        stall = _Webhook(hang=True)
+        with _webhook(stall) as port:
+            manager = _manager(max_pending_bytes=2000, final_retries=0)
+            dispatcher = manager._dispatcher
+            config = cast(
+                PushNotificationConfig,
+                {"id": uuid4(), "url": f"http://stall.test:{port}/h"},
+            )
+            key = uuid4()
+            for i in range(3):
+                assert dispatcher.enqueue(key, config, {"n": i}, final=False)
+            assert not dispatcher.enqueue(key, config, {"x": "a" * 2500}, final=True)
+            assert dispatcher.pending() == 3
+            await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_purge_resets_cooldown_even_with_an_empty_queue(self):
+        """A replaced webhook starts healthy, even after its queue drained."""
+        manager = _manager()
+        dispatcher = manager._dispatcher
+        key = uuid4()
+        registration = f"task:{key}|http://n.test:9/h"
+        dispatcher._cooling_until[registration] = time.monotonic() + 60
+        dispatcher._failures[registration] = 2
+
+        assert dispatcher.purge(key) == 0
+        assert registration not in dispatcher._cooling_until
+        assert registration not in dispatcher._failures
+        await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_ipv6_spellings_share_one_destination_key(self):
+        """Different spellings of one IPv6 address share its slot limit."""
+        manager = _manager()
+        dests = set()
+        for host in ("[::1]", "[0:0:0:0:0:0:0:1]", "[0::0:1]"):
+            config = cast(
+                PushNotificationConfig, {"id": uuid4(), "url": f"http://{host}:8080/h"}
+            )
+            item = _QueuedEvent(
+                config, {}, b"{}", False, False, _destination_label(config), {}, "r"
+            )
+            ip, dest = await manager._dispatcher._resolve_destination(item)
+            assert ip == host[1:-1]  # the connection keeps the address as given
+            dests.add(dest)
+        assert dests == {"[::1]:8080"}
+        await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
     async def test_removed_or_replaced_config_purges_queued_events(self):
         """Deleting or replacing a webhook stops queued events going to the old URL."""
         stall, other = _Webhook(hang=True), _Webhook()
         with _webhook(stall) as stall_port, _webhook(other) as other_port:
             manager = _manager(final_retries=0)
-            # Purging drops queued events; one already being sent runs to its
-            # deadline, so keep that short here.
-            manager.notification_service.delivery_deadline = 0.3
+            # An attempt already under way runs to this deadline, and the
+            # replaced task's new event waits behind it. Long enough that no
+            # attempt ends while the test counts, short enough to wait out.
+            manager.notification_service.delivery_deadline = 1.0
             deleted, replaced, cleared = uuid4(), uuid4(), uuid4()
             for task_id in (deleted, replaced, cleared):
                 await _register(manager, task_id, f"http://old.test:{stall_port}/h")
                 for i in range(4):
                     await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
-            await asyncio.sleep(0.1)
+            # Two POSTs are under way (the address's two slots), the third
+            # task's first event waits for a slot.
+            assert await _until(lambda: stall.in_flight == 2, timeout=2)
             assert manager._dispatcher.pending() == 12
 
             await manager.remove_push_config(deleted)
@@ -675,7 +733,7 @@ class TestRoundFiveLimits:
             assert manager._dispatcher.pending() <= 3
             assert manager.get_push_config(cleared) is None
             await manager.notify_lifecycle(replaced, uuid4(), "completed", True)
-            assert await _until(lambda: len(other.events) == 1, timeout=2)
+            assert await _until(lambda: len(other.events) == 1, timeout=3)
             assert other.events[0]["status"]["state"] == "completed"
             await manager.aclose(timeout=0.1)
 

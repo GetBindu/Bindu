@@ -17,7 +17,7 @@ from bindu.utils.logging import get_logger
 logger = get_logger("bindu.utils.server_runner")
 
 _PAYMENT_STATUS_PREFIX = "/api/payment-status/"
-_PAYMENT_CAPTURE_PATHS = ("/payment-capture", "/payment-capture/")
+_PAYMENT_CAPTURE_SUFFIXES = ("/payment-capture", "/payment-capture/")
 
 
 class PaymentPathRedactor(logging.Filter):
@@ -26,7 +26,9 @@ class PaymentPathRedactor(logging.Filter):
     uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the path and query string
     as the third argument. For ``/payment-capture`` the query string (session
     id and the signed payment payload) is replaced; for
-    ``/api/payment-status/<id>`` the id segment is.
+    ``/api/payment-status/<id>`` the id segment is. Both match under a mount
+    prefix or ``root_path`` too (``/agent/payment-capture?...``), since
+    uvicorn logs the full path.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -38,9 +40,10 @@ class PaymentPathRedactor(logging.Filter):
         if not isinstance(path, str):
             return True
         route, _, query = path.partition("?")
-        if route.startswith(_PAYMENT_STATUS_PREFIX):
-            redacted = _PAYMENT_STATUS_PREFIX + "[redacted]"
-        elif route in _PAYMENT_CAPTURE_PATHS and query:
+        status_at = route.find(_PAYMENT_STATUS_PREFIX)
+        if status_at >= 0:
+            redacted = route[: status_at + len(_PAYMENT_STATUS_PREFIX)] + "[redacted]"
+        elif route.endswith(_PAYMENT_CAPTURE_SUFFIXES) and query:
             redacted = route + "?[redacted]"
         else:
             return True

@@ -1,6 +1,7 @@
 """Minimal tests for push notification manager."""
 
-from typing import cast
+from contextlib import AbstractContextManager
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 import pytest
@@ -15,14 +16,14 @@ from bindu.utils.notifications import (
 )
 
 
-def _push_enabled_manager(**kwargs):
+def _push_enabled_manager(**kwargs: Any) -> PushNotificationManager:
     """A manager whose manifest turns push notifications on."""
     manifest = Mock()
     manifest.capabilities = {"push_notifications": True}
     return PushNotificationManager(manifest=manifest, **kwargs)
 
 
-def _public_dns(address="93.184.216.34"):
+def _public_dns(address: str = "93.184.216.34") -> AbstractContextManager[Mock]:
     """Patch the resolver so no test performs a real DNS lookup."""
     return patch(
         "socket.getaddrinfo",
@@ -491,7 +492,7 @@ class TestPushConfigGuards:
         mock_logger.warning.assert_called_once()
 
     @staticmethod
-    def _set_request(task_id, push_config):
+    def _set_request(task_id: Any, push_config: dict[str, Any]) -> Any:
         return {
             "jsonrpc": "2.0",
             "id": "req-1",
@@ -536,6 +537,36 @@ class TestPushConfigGuards:
         assert response["error"]["message"] == INVALID_PUSH_CONFIG_MESSAGE
         assert resolved not in str(response)
         assert manager.get_push_config(task_id) is None
+
+    @pytest.mark.asyncio
+    async def test_set_does_not_register_for_a_task_cleared_during_lookup(self):
+        """A clear while the webhook resolves leaves no config for the task."""
+        manager = _push_enabled_manager()
+        task_id = uuid4()
+        tasks: dict[Any, dict[str, Any]] = {task_id: {"id": task_id}}
+
+        async def task_loader(wanted: Any) -> dict[str, Any] | None:
+            return tasks.get(wanted)
+
+        async def resolve_while_cleared(*args: Any, **kwargs: Any) -> str:
+            tasks.clear()  # contexts/clear lands during the lookup
+            return "93.184.216.34"
+
+        with (
+            patch.object(
+                manager.notification_service,
+                "resolve_config",
+                AsyncMock(side_effect=resolve_while_cleared),
+            ),
+            patch.object(manager, "register_push_config", AsyncMock()) as register,
+        ):
+            response = await manager.set_task_push_notification(
+                self._set_request(task_id, {"id": uuid4(), "url": "http://h.example/"}),
+                task_loader,
+            )
+
+        assert response["error"]["message"] == "Task not found"
+        register.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_set_with_push_disabled_errors_once(self):
@@ -608,14 +639,17 @@ class TestPushConfigGuards:
         """A full pool answers set with a retryable error instead of queueing."""
         manager = _push_enabled_manager()
         task_id = uuid4()
-        manager.notification_service.resolve_config = AsyncMock(
-            side_effect=WebhookBusyError("All webhook lookup slots are in use.")
-        )
-
-        response = await manager.set_task_push_notification(
-            self._set_request(task_id, {"id": uuid4(), "url": "http://h.example/"}),
-            AsyncMock(return_value={"id": task_id}),
-        )
+        with patch.object(
+            manager.notification_service,
+            "resolve_config",
+            AsyncMock(
+                side_effect=WebhookBusyError("All webhook lookup slots are in use.")
+            ),
+        ):
+            response = await manager.set_task_push_notification(
+                self._set_request(task_id, {"id": uuid4(), "url": "http://h.example/"}),
+                AsyncMock(return_value={"id": task_id}),
+            )
 
         assert response["error"]["code"] == -32603
         assert response["error"]["message"] == WEBHOOK_BUSY_MESSAGE
