@@ -203,6 +203,9 @@ class MessageHandlers:
             task: Task = await self.storage.submit_task(
                 context_id, message, caller_did=caller_did
             )
+        except ReferenceLimitError:
+            # Its message states the limit and is safe to return as is.
+            raise
         except ValueError as exc:
             # Only storage refusals map to a client error; a ValueError from
             # anything later (e.g. the scheduler) keeps its normal handling.
