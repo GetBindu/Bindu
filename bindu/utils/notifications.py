@@ -1407,6 +1407,10 @@ class NotificationDispatcher:
                 item.config, item.event, resolved_ip=resolved_ip, payload=item.payload
             )
         except Exception as exc:
-            self._note_result(item, exc)
+            # A replacement at the same URL shares the registration key; the
+            # old webhook's result mustn't count toward its cool-down.
+            if not item.removed:
+                self._note_result(item, exc)
             raise
-        self._failures.pop(item.registration, None)
+        if not item.removed:
+            self._failures.pop(item.registration, None)

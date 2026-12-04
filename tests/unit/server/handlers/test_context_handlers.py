@@ -143,3 +143,22 @@ class TestContextHandlers:
         forgotten = [c.args[0] for c in push_manager.forget_task.await_args_list]
         assert forgotten == [early_task, late_task]
         mock_storage.list_tasks_by_context.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clear_context_keeps_forgetting_after_a_storage_error(self):
+        """One task's stored webhook failing to delete doesn't stop the others."""
+        first, second = "task-1", "task-2"
+        mock_storage = AsyncMock()
+        mock_storage.get_context_owner.return_value = None
+        mock_storage.clear_context.return_value = [first, second]
+        push_manager = AsyncMock()
+        push_manager.forget_task.side_effect = [RuntimeError("db down"), None]
+
+        handler = ContextHandlers(storage=mock_storage, push_manager=push_manager)
+        request: Any = {"jsonrpc": "2.0", "id": "9", "params": {"contextId": "ctx"}}
+
+        response = await handler.clear_context(request)
+
+        assert "result" in response  # the context and its tasks are gone
+        forgotten = [c.args[0] for c in push_manager.forget_task.await_args_list]
+        assert forgotten == [first, second]

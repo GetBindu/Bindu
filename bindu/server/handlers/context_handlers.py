@@ -26,10 +26,13 @@ from bindu.common.protocol.types import (
     ListContextsResponse,
 )
 
+from bindu.utils.logging import get_logger
 from bindu.utils.task_telemetry import trace_context_operation
 
 from bindu.server.handlers.task_handlers import anonymous_list_refusal
 from bindu.server.storage import Storage
+
+logger = get_logger("bindu.server.handlers.context_handlers")
 
 
 @dataclass
@@ -123,9 +126,17 @@ class ContextHandlers:
         # Cleared tasks lose their webhooks too: config, stored copy, queue.
         # The IDs come from the deletion itself, so a task submitted while
         # the context was being cleared is covered too.
+        # The tasks are already gone, so a failure here doesn't fail the
+        # clear: it is logged, and the other tasks are still forgotten.
         if self.push_manager is not None:
             for task_id in removed or []:
-                await self.push_manager.forget_task(task_id)
+                try:
+                    await self.push_manager.forget_task(task_id)
+                except Exception as exc:  # noqa: BLE001 - logged, cleanup continues
+                    logger.warning(
+                        f"Could not remove the stored webhook of cleared task "
+                        f"{task_id}: {type(exc).__name__}"
+                    )
 
         # The declared response type is `JSONRPCResponse[Context, ...]` but
         # this endpoint returns a simple success message rather than a Context

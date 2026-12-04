@@ -942,9 +942,14 @@ class PostgresStorage(Storage[dict[str, Any]]):
         async def _clear():
             async with self._get_session_with_schema() as session:
                 async with session.begin():
-                    # Check if context exists
-                    stmt = select(contexts_table).where(
-                        contexts_table.c.id == context_id
+                    # Check if context exists. The row lock makes a task
+                    # being added to this context wait for the clear, so it
+                    # can't be cascade-deleted without appearing in the IDs
+                    # returned below.
+                    stmt = (
+                        select(contexts_table)
+                        .where(contexts_table.c.id == context_id)
+                        .with_for_update()
                     )
                     result = await session.execute(stmt)
                     context = result.first()

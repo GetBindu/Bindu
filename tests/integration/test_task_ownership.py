@@ -1203,3 +1203,51 @@ class TestClearContextReturnsDeletedTasks:
         assert sorted(deleted, key=str) == sorted([first, second], key=str)
         assert await mgr.storage.load_task(first) is None
         assert await mgr.storage.load_task(second) is None
+
+    @pytest.mark.asyncio
+    async def test_postgres_task_added_during_clear_is_returned(self):
+        """A task committed into the context while the clear runs is either
+        kept out of the clear or returned by it, never removed unreported.
+
+        The second session inserts a task and holds its transaction open, so
+        the clear starts while the insert is uncommitted. Without the context
+        row lock, the clear's task DELETE skips that row and the context
+        DELETE then cascade-removes it after the commit.
+        """
+        from sqlalchemy import insert, select
+
+        from bindu.server.storage.schema import tasks_table
+
+        async with _storage_for("postgres") as storage:
+            mgr = TaskManager(
+                scheduler=InMemoryScheduler(), storage=storage, manifest=None
+            )
+            async with mgr:
+                ctx, first, late = uuid4(), uuid4(), uuid4()
+                resp = await mgr.send_message(
+                    _send_request(uuid4(), ctx, first), caller_did=ALICE
+                )
+                assert "result" in resp
+
+                async with storage._get_session_with_schema() as session:
+                    async with session.begin():
+                        row = (
+                            (
+                                await session.execute(
+                                    select(tasks_table).where(tasks_table.c.id == first)
+                                )
+                            )
+                            .mappings()
+                            .one()
+                        )
+                        await session.execute(
+                            insert(tasks_table).values({**row, "id": late})
+                        )
+                        clearing = asyncio.create_task(storage.clear_context(ctx))
+                        # Give the clear time to reach the database. If it
+                        # hasn't by the commit, it just sees the committed row.
+                        await asyncio.sleep(0.3)
+
+                deleted = await asyncio.wait_for(clearing, timeout=10)
+
+        assert sorted(deleted, key=str) == sorted([first, late], key=str)

@@ -11,7 +11,7 @@ import socketserver
 import threading
 import time
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -19,6 +19,7 @@ import pytest
 from bindu.common.protocol.types import PushNotificationConfig
 from bindu.server.notifications.push_manager import PushNotificationManager
 from bindu.utils.notifications import (
+    NotificationDeliveryError,
     NotificationDispatcher,
     _destination_label,
     _QueuedEvent,
@@ -686,6 +687,36 @@ class TestRoundFiveLimits:
         assert registration not in dispatcher._cooling_until
         assert registration not in dispatcher._failures
         await manager.aclose(timeout=0.1)
+
+    @pytest.mark.asyncio
+    async def test_failure_of_a_removed_event_does_not_count(self):
+        """An old POST failing after its webhook was replaced at the same URL
+        doesn't push the replacement toward a cool-down."""
+        service = Mock()
+        dispatcher = NotificationDispatcher(service, on_error=Mock())
+        config = cast(
+            PushNotificationConfig, {"id": uuid4(), "url": "http://n.test:9/h"}
+        )
+        item = _QueuedEvent(
+            config, {}, b"{}", False, False, _destination_label(config), {}, "reg"
+        )
+
+        async def replaced_mid_flight(*args: Any, **kwargs: Any) -> None:
+            item.removed = True  # purge() ran while this POST was under way
+            raise NotificationDeliveryError(None, "Connection error")
+
+        service.send_event = AsyncMock(side_effect=replaced_mid_flight)
+        with pytest.raises(NotificationDeliveryError):
+            await dispatcher._send(item, "127.0.0.1", "127.0.0.1:9")
+        assert "reg" not in dispatcher._failures
+
+        item.removed = False
+        service.send_event = AsyncMock(
+            side_effect=NotificationDeliveryError(None, "Connection error")
+        )
+        with pytest.raises(NotificationDeliveryError):
+            await dispatcher._send(item, "127.0.0.1", "127.0.0.1:9")
+        assert dispatcher._failures["reg"] == 1  # live events still count
 
     @pytest.mark.asyncio
     async def test_ipv6_spellings_share_one_destination_key(self):
