@@ -39,10 +39,22 @@ export interface RegisterRetryOptions {
   maxDelayMs?: number;
   /** Stop retrying once this much time has passed, in ms (default 30000). */
   budgetMs?: number;
+  /**
+   * Deadline for each RegisterAgent call, in ms (default 60000, or
+   * BINDU_REGISTER_TIMEOUT_MS). Longer than the core's own 30 s wait for the
+   * agent's HTTP server, so a slow but healthy registration still succeeds.
+   */
+  callTimeoutMs?: number;
+}
+
+/** Per-call RegisterAgent deadline: 60 s, or BINDU_REGISTER_TIMEOUT_MS. */
+export function registerCallTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const value = Number(env.BINDU_REGISTER_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 100 ? value : 60000;
 }
 
 /** Defaults: retry a busy core for about 30 s in total. */
-export const DEFAULT_REGISTER_RETRY: Required<Omit<RegisterRetryOptions, "attempts">> = {
+export const DEFAULT_REGISTER_RETRY: Required<Omit<RegisterRetryOptions, "attempts" | "callTimeoutMs">> = {
   baseDelayMs: 500,
   maxDelayMs: 5000,
   budgetMs: 30000,
@@ -56,6 +68,12 @@ export const DEFAULT_REGISTER_RETRY: Required<Omit<RegisterRetryOptions, "attemp
  * doubling, at most 5 s, ±25 % jitter) for up to about 30 s before giving
  * up. Anyone who can call the core can keep it busy, so a short budget
  * would let them stop agents from starting.
+ *
+ * Each call has its own deadline (`callTimeoutMs`), so a core that accepts
+ * the connection but never answers cannot hold this forever: a call that
+ * runs out fails with DEADLINE_EXCEEDED and is not retried. Time spent in
+ * calls counts toward the budget; the whole function returns within about
+ * `budgetMs + callTimeoutMs`.
  *
  * @param coreAddress - Bindu core gRPC address (e.g., "127.0.0.1:3774").
  * @param configJson - Agent config as JSON string.
@@ -77,10 +95,18 @@ export async function registerAgent(
   const baseDelayMs = retry.baseDelayMs ?? DEFAULT_REGISTER_RETRY.baseDelayMs;
   const maxDelayMs = retry.maxDelayMs ?? DEFAULT_REGISTER_RETRY.maxDelayMs;
   const budgetMs = retry.budgetMs ?? DEFAULT_REGISTER_RETRY.budgetMs;
+  const callTimeoutMs = retry.callTimeoutMs ?? registerCallTimeoutMs();
   const started = Date.now();
   for (let attempt = 1; ; attempt++) {
     try {
-      return await registerOnce(coreAddress, configJson, skills, callbackAddress, token);
+      return await registerOnce(
+        coreAddress,
+        configJson,
+        skills,
+        callbackAddress,
+        token,
+        callTimeoutMs
+      );
     } catch (err: any) {
       if (err?.code !== grpc.status.RESOURCE_EXHAUSTED) {
         throw err;
@@ -109,7 +135,8 @@ function registerOnce(
   configJson: string,
   skills: any[],
   callbackAddress: string,
-  token?: string
+  token: string | undefined,
+  timeoutMs: number
 ): Promise<RegistrationResult> {
   return new Promise((resolve, reject) => {
     const client = new binduGrpc.BinduService(
@@ -126,13 +153,17 @@ function registerOnce(
     client.RegisterAgent(
       request,
       authMetadata(token),
+      { deadline: Date.now() + timeoutMs },
       (err: grpc.ServiceError | null, response: any) => {
         client.close();
         if (err) {
           const hint =
             err.code === grpc.status.UNAUTHENTICATED
               ? " (the core requires a token: set GRPC__TOKEN to the core's token)"
-              : "";
+              : err.code === grpc.status.DEADLINE_EXCEEDED
+                ? ` (the core did not answer within ${Math.round(timeoutMs / 1000)} s; ` +
+                  "set BINDU_REGISTER_TIMEOUT_MS to wait longer)"
+                : "";
           const error: Error & { code?: number } = new Error(
             `Registration failed: ${err.message}${hint}`
           );

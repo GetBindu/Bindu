@@ -29,6 +29,7 @@ const {
   unregisterAgent,
   DEFAULT_REGISTER_RETRY,
   CALLBACK_METADATA_KEY,
+  registerCallTimeoutMs,
 } = require("../dist/client");
 const {
   coreTokenPath,
@@ -459,6 +460,45 @@ test("registerAgent gives up after its attempts", async () => {
   } finally {
     core.server.forceShutdown();
   }
+});
+
+test("a RegisterAgent call that never answers fails at its deadline", async () => {
+  // A core that accepts the connection but never answers RegisterAgent.
+  let calls = 0;
+  const server = new grpc.Server();
+  server.addService(binduGrpc.BinduService.service, {
+    RegisterAgent: () => {
+      calls++; // never answers
+    },
+    Heartbeat: (_call, cb) => cb(null, { acknowledged: true }),
+    UnregisterAgent: (_call, cb) => cb(null, { success: true }),
+  });
+  const port = await new Promise((resolve, reject) =>
+    server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (e, p) =>
+      e ? reject(e) : resolve(p)
+    )
+  );
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      registerAgent(`127.0.0.1:${port}`, "{}", [], "127.0.0.1:1", "t", {
+        callTimeoutMs: 300,
+        budgetMs: 400,
+      }),
+      (err) => err.code === grpc.status.DEADLINE_EXCEEDED && /BINDU_REGISTER_TIMEOUT_MS/.test(err.message)
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 250 && elapsed < 2000, `elapsed ${elapsed} ms`);
+    assert.equal(calls, 1, "a timed-out registration was retried");
+  } finally {
+    server.forceShutdown();
+  }
+});
+
+test("the RegisterAgent deadline outlasts the core's 30 s startup wait", () => {
+  assert.equal(registerCallTimeoutMs({}), 60000);
+  assert.equal(registerCallTimeoutMs({ BINDU_REGISTER_TIMEOUT_MS: "90000" }), 90000);
+  assert.equal(registerCallTimeoutMs({ BINDU_REGISTER_TIMEOUT_MS: "nope" }), 60000);
 });
 
 test("registerAgent does not retry other errors", async () => {
