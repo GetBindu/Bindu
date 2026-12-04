@@ -51,8 +51,10 @@ function isLocalhostName(host: string): boolean {
  * Return the address to dial for a configured core address.
  *
  * Unset → `127.0.0.1:3774`. A `dns:` / `dns:///` / `dns://<authority>/`
- * scheme is removed; a host that names localhost (any case, trailing dot,
- * `*.localhost`) becomes `127.0.0.1`; a missing port becomes 3774. Other
+ * scheme is removed; a loopback host (localhost names in any case, a
+ * trailing dot, `*.localhost`, any 127.x.x.x, `[::1]`) becomes `127.0.0.1`,
+ * the address the local core binds, is probed on and is dialed on, so all
+ * three always agree; a missing port becomes 3774. Other
  * hosts are returned as `host:port`, IPv6 literals as `[addr]:port`.
  */
 export function normalizeCoreAddress(address?: string): string {
@@ -68,14 +70,26 @@ export function normalizeCoreAddress(address?: string): string {
   const match = rest.match(/^(\[[^\]]+\]|[^:]*)(?::(\d+))?$/);
   if (!match || !match[1]) return address as string;
   const port = match[2] ?? "3774";
-  const host = isLocalhostName(match[1]) ? LOOPBACK_HOST : match[1];
+  const host = isLoopbackHost(match[1]) ? LOOPBACK_HOST : match[1];
   return `${host}:${port}`;
 }
 
-/** True when a normalised `host:port` points at this machine's loopback. */
+/** True for a localhost name, any 127.x.x.x, or an IPv6 loopback literal. */
+function isLoopbackHost(host: string): boolean {
+  if (isLocalhostName(host)) return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const inner = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : "";
+  return /^(0{0,4}:){2,7}0{0,3}1$/i.test(inner) || inner === "::1";
+}
+
+/**
+ * True when a normalised `host:port` points at this machine's loopback.
+ *
+ * normalizeCoreAddress maps every loopback spelling to 127.0.0.1, the one
+ * address the local core binds and is probed on, so this is that address.
+ */
 export function isLoopbackAddress(address: string): boolean {
-  const host = address.replace(/:\d+$/, "");
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "[::1]";
+  return address.replace(/:\d+$/, "") === LOOPBACK_HOST;
 }
 
 /** How bindufy() reaches its core. */

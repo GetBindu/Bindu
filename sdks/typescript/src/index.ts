@@ -295,7 +295,8 @@ export async function bindufy(
   //   (no unregister), unless this process started the core that others
   //   use, in which case it keeps running only to keep that core up;
   // - an agent sharing another agent's core whose core went away re-reads
-  //   the token file and registers once with the new core, else exits 1;
+  //   the token file and registers once with the new core (a new token),
+  //   else exits 1; the same token means the same core, so it only waits;
   // - otherwise an unreachable core is reported once per outage.
   agentId = result.agentId;
   const registeredCallback = callbackAddress;
@@ -352,6 +353,18 @@ export async function bindufy(
       } else if (tokenFromFile) {
         // The core we shared went away or restarted with a new token.
         const fresh = await waitForCoreTokenFile(grpcPort, sharedCoreWaitMs());
+        if (fresh && fresh === coreToken) {
+          // Same token: the same core is still running, and this heartbeat
+          // only failed in transit. Registering again here could take the
+          // agent back from a newer process that replaced this one (the
+          // missed heartbeat may have been the one saying so); wait for the
+          // next heartbeat instead.
+          if (!unreachableReported) {
+            unreachableReported = true;
+            console.error(`  Heartbeat to the Bindu core failed: ${outcome.message}`);
+          }
+          return;
+        }
         try {
           if (!fresh) throw new Error("no running core with a token file");
           const again = await registerAgent(

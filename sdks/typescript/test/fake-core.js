@@ -2,7 +2,8 @@
 // It requires the GRPC__TOKEN it was started with (UNAUTHENTICATED
 // otherwise, like the real core) and appends one JSON line per call to
 // $FAKE_CORE_LOG. FAKE_CORE_DELAY_MS delays the bind; FAKE_CORE_HEARTBEAT=
-// replaced answers every heartbeat with FAILED_PRECONDITION.
+// replaced answers every heartbeat with FAILED_PRECONDITION; FAKE_CORE_HEARTBEAT=
+// unavailable answers agent heartbeats with UNAVAILABLE (core still running).
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -34,6 +35,10 @@ server.addService(binduGrpc.BinduService.service, {
     if (process.env.FAKE_CORE_HEARTBEAT === "replaced" && call.request.agent_id !== "token-check") {
       log({ method: "Heartbeat", replaced: true, id: call.request.agent_id });
       return cb({ code: grpc.status.FAILED_PRECONDITION, details: "replaced by a newer registration" });
+    }
+    if (process.env.FAKE_CORE_HEARTBEAT === "unavailable" && call.request.agent_id !== "token-check") {
+      log({ method: "Heartbeat", unavailable: true, id: call.request.agent_id });
+      return cb({ code: grpc.status.UNAVAILABLE, details: "transient failure" });
     }
     cb(null, { acknowledged: true });
   },

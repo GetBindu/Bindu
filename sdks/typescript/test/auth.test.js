@@ -478,7 +478,10 @@ test("the core address defaults to 127.0.0.1 and never dials 'localhost'", () =>
   assert.equal(normalizeCoreAddress("LocalHost:4000"), "127.0.0.1:4000");
   assert.equal(normalizeCoreAddress("127.0.0.1:3774"), "127.0.0.1:3774");
   assert.equal(normalizeCoreAddress("10.0.0.5:3774"), "10.0.0.5:3774");
-  assert.equal(normalizeCoreAddress("[::1]:3774"), "[::1]:3774");
+  assert.equal(normalizeCoreAddress("[::1]:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("[0:0:0:0:0:0:0:1]:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("127.0.0.2:3774"), "127.0.0.1:3774");
+  assert.equal(normalizeCoreAddress("[::2]:3774"), "[::2]:3774");
   assert.equal(normalizeCoreAddress("localhost"), "127.0.0.1:3774");
   assert.equal(normalizeCoreAddress("localhost.:3774"), "127.0.0.1:3774");
   assert.equal(normalizeCoreAddress("LOCALHOST.:5"), "127.0.0.1:5");
@@ -521,7 +524,9 @@ test("planCoreConnection: local core for loopback, user token only for remote", 
   assert.equal(Buffer.from(local.token, "base64url").length, 32);
   assert.equal(planCoreConnection(undefined, { GRPC__TOKEN: " t " }).token, "t");
   assert.equal(isLoopbackAddress("127.0.0.1:1"), true);
-  assert.equal(isLoopbackAddress("[::1]:1"), true);
+  assert.equal(isLoopbackAddress(normalizeCoreAddress("[::1]:1")), true);
+  // Launch, readiness probe and RPCs all use the same address for [::1].
+  assert.equal(planCoreConnection("[::1]:4000", {}).address, "127.0.0.1:4000");
   assert.equal(isLoopbackAddress("10.0.0.5:1"), false);
 
   assert.throws(() => planCoreConnection("192.0.2.10:3774", {}), /GRPC__TOKEN/);
@@ -1103,6 +1108,39 @@ test("a sharing agent follows a restarted core, and exits if none comes back", a
     assert.match(sharer.output, /is gone/);
   } finally {
     await stopAll([sharer, owner2, owner1].filter(Boolean));
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("a sharing agent does not register again when a heartbeat fails but its core is still up", async () => {
+  // Registering again with the same core could take the agent back from a
+  // newer process that replaced this one while the heartbeat was lost.
+  const home = tempHome();
+  const binDir = fakeCoreBin();
+  const port = await freePort();
+  const env = agentEnv(home, binDir, { FAKE_CORE_HEARTBEAT: "unavailable" });
+  const owner = startAgent("agent-one", port, env);
+  let sharer;
+  try {
+    await waitFor(owner, "READY");
+    sharer = startAgent("agent-two", port, env);
+    await waitFor(sharer, "READY");
+    await waitFor(sharer, "Heartbeat to the Bindu core failed", 10000);
+    // Several failed heartbeats later: still one registration, still running.
+    const failedHeartbeats = () =>
+      coreLog(home).filter((e) => e.method === "Heartbeat" && e.id === "id-agent-two").length;
+    const started = Date.now();
+    while (failedHeartbeats() < 4 && Date.now() - started < 10000) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(failedHeartbeats() >= 4, "heartbeats stopped");
+    const regs = coreLog(home).filter((e) => e.method === "RegisterAgent" && e.name === "agent-two");
+    assert.equal(regs.length, 1, sharer.output);
+    assert.equal(sharer.exitCode, null, sharer.output);
+    assert.equal(sharer.output.match(/Heartbeat to the Bindu core failed/g).length, 1);
+  } finally {
+    await stopAll([sharer, owner].filter(Boolean));
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
   }
