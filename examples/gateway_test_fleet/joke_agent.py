@@ -30,6 +30,7 @@ from agno.agent import Agent  # noqa: E402
 from agno.models.openrouter import OpenRouter  # noqa: E402
 
 from bindu.penguin.bindufy import bindufy  # noqa: E402
+from bindu.utils.worker import MessageConverter  # noqa: E402
 
 PORT = int(os.getenv("BINDU_PORT", "5773"))
 
@@ -48,7 +49,7 @@ agent = Agent(
 
 def handler(messages: list[dict[str, str]]):
     """Return a joke (or decline politely)."""
-    return agent.run(input=messages).content
+    return agent.run(input=MessageConverter.to_chat_format(messages)).content
 
 
 config = {

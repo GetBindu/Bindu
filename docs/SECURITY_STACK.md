@@ -149,7 +149,7 @@ export MTLS__MODE=hybrid                    # hybrid keeps Hydra on inbound too
 export MTLS__REQUIRE_CLIENT_CERT=false      # set true for full strict-mTLS
 export MTLS__CA_URL=https://ca.getbindu.com
 export MTLS__CA_ROOT_URL=https://ca.getbindu.com/roots.pem
-export BINDU_ALLOW_PRIVATE_WEBHOOK_RANGES=1 # for local 127.0.0.1 webhooks
+export NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS=127.0.0.1/32  # client webhooks to local 127.0.0.1 receivers
 ```
 
 The agent does the rest on its own: registers with Hydra, requests an OIDC token with `aud=step-ca`, exchanges it at step-ca for a 24h X.509 cert, drops the cert files in `<your-agent>/.bindu/`, and serves uvicorn over HTTPS.

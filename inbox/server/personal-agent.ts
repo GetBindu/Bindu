@@ -510,12 +510,9 @@ export async function spawnPersonalAgent(
 			// Agent reads PORT from its bindufy config; we already wrote
 			// it into agent.py. Pass nothing extra here.
 			NODE_NO_WARNINGS: "1",
-			// Comms lives at 127.0.0.1:3787 — bindu's webhook layer has
-			// SSRF protection that blocks loopback/RFC-1918 by default
-			// (see bindu/utils/notifications.py:_BLOCKED_NETWORKS). The
-			// agent needs this opt-out to actually deliver lifecycle
-			// webhooks to us. Local-only — never set this in prod env.
-			BINDU_ALLOW_PRIVATE_WEBHOOK_RANGES: "1",
+			// Comms at 127.0.0.1:3787 is this agent's global_webhook_url
+			// (see agent.py above). The operator's global webhook may reach
+			// loopback, so no webhook opt-in is needed here.
 		},
 		stdio: ["ignore", "pipe", "pipe"],
 		detached: false,
