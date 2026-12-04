@@ -80,6 +80,10 @@ class _Webhook:
         self.in_flight = 0
         self.max_in_flight = 0
         self.received = 0
+        # Request paths, so a test can count only its own requests: the
+        # port band is shared, and a sender left over from an earlier test
+        # can still reach a reused port.
+        self.paths: list[str] = []
         self.lock = threading.Lock()
 
 
@@ -90,6 +94,7 @@ def _webhook(hook: _Webhook):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             with hook.lock:
                 hook.received += 1
+                hook.paths.append(self.path)
                 hook.in_flight += 1
                 hook.max_in_flight = max(hook.max_in_flight, hook.in_flight)
                 status = hook.statuses.pop(0) if hook.statuses else 204
@@ -500,7 +505,8 @@ class TestRoundFiveLimits:
             manager = _manager(final_retries=0, cooldown_after=3, drop_report_delay=0.1)
             manager.notification_service.delivery_deadline = 0.3
             task_id = uuid4()
-            await _register(manager, task_id, f"http://n.test:{port}/h")
+            path = f"/h-{task_id}"
+            await _register(manager, task_id, f"http://n.test:{port}{path}")
             with patch("bindu.utils.notifications.logger") as mock_logger:
                 for i in range(12):
                     await manager.notify_lifecycle(task_id, uuid4(), f"s{i}", False)
@@ -519,7 +525,7 @@ class TestRoundFiveLimits:
                 "task's webhook; dropping that webhook's events for 60s"
             ]
             # 3 timed-out attempts of 0.3 s, then the other 9 drop at once.
-            assert stall.received == 3
+            assert stall.paths.count(path) == 3
             assert elapsed < 1.5
             await manager.aclose(timeout=0.1)
 
