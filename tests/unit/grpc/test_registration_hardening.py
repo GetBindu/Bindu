@@ -2322,6 +2322,52 @@ class TestRegistrationConcurrency:
         assert peak == 1
         assert len(service._register_locks) == 0
 
+    def test_unregister_waits_only_briefly_for_a_running_registration(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A registration holding the agent's lock: UNAVAILABLE, thread freed."""
+        import bindu.grpc.service as service_module
+
+        monkeypatch.setattr(service_module, "UNREGISTER_LOCK_WAIT", 0.3)
+        registry = AgentRegistry()
+        registry.register("agent-x", "127.0.0.1:50052", MagicMock(), name="x")
+        service = BinduServiceImpl(registry)
+        holding = threading.Event()
+        release = threading.Event()
+
+        def slow_registration() -> None:
+            with service._register_locks.hold("id:agent-x"):
+                holding.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=slow_registration)
+        holder.start()
+        assert holding.wait(5)
+        try:
+            context = MagicMock()
+            context.invocation_metadata.return_value = ()
+            started = time.monotonic()
+            response = service.UnregisterAgent(
+                agent_handler_pb2.UnregisterAgentRequest(agent_id="agent-x"), context
+            )
+            waited = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=5)
+        assert response.success is False
+        assert "retry" in response.error
+        context.set_code.assert_called_once_with(grpc.StatusCode.UNAVAILABLE)
+        assert 0.25 <= waited < 2
+        # Nothing was removed, no lock slot leaked, and a retry succeeds.
+        assert registry.get("agent-x") is not None
+        assert len(service._register_locks) == 0
+        context = MagicMock()
+        context.invocation_metadata.return_value = ()
+        retry = service.UnregisterAgent(
+            agent_handler_pb2.UnregisterAgentRequest(agent_id="agent-x"), context
+        )
+        assert retry.success is True
+
 
 # ---------------------------------------------------------------------------
 # The token never leaks

@@ -141,6 +141,11 @@ MAX_METADATA_KEY_LENGTH = 64
 #: RESOURCE_EXHAUSTED.
 REGISTRATION_SLOT_WAIT = 2.0
 
+#: Seconds UnregisterAgent waits for a registration of the same agent to
+#: finish before it answers UNAVAILABLE. Bounded so an unregister never ties
+#: up the worker kept free for heartbeats for as long as a registration runs.
+UNREGISTER_LOCK_WAIT = 2.0
+
 #: Longest ``author`` accepted over gRPC (it becomes part of the DID).
 MAX_AUTHOR_LENGTH = 256
 
@@ -277,6 +282,10 @@ def _check_execution_cost(value: Any) -> None:
                 )
 
 
+class _LockWaitTimeout(Exception):
+    """A keyed lock was not free within the requested time."""
+
+
 class _KeyedLocks:
     """One lock per key, created on demand and dropped once nobody uses it.
 
@@ -296,24 +305,44 @@ class _KeyedLocks:
         self._slots: dict[str, _KeyedLocks._Slot] = {}
 
     @contextmanager
-    def hold(self, *keys: str) -> Iterator[None]:
-        """Hold the locks for all ``keys`` (taken in sorted order)."""
+    def hold(self, *keys: str, timeout: float | None = None) -> Iterator[None]:
+        """Hold the locks for all ``keys`` (taken in sorted order).
+
+        Args:
+            keys: Lock names.
+            timeout: Longest wait for each lock, in seconds; None waits
+                for as long as it takes.
+
+        Raises:
+            _LockWaitTimeout: A lock was not free within ``timeout``; no
+                lock is held when this is raised.
+        """
         held: list[tuple[str, _KeyedLocks._Slot]] = []
         try:
             for key in sorted(set(keys)):
                 with self._guard:
                     slot = self._slots.setdefault(key, _KeyedLocks._Slot())
                     slot.users += 1
+                acquired = (
+                    slot.lock.acquire()
+                    if timeout is None
+                    else slot.lock.acquire(timeout=timeout)
+                )
+                if not acquired:
+                    self._leave(key, slot)
+                    raise _LockWaitTimeout(key)
                 held.append((key, slot))
-                slot.lock.acquire()
             yield
         finally:
             for key, slot in reversed(held):
                 slot.lock.release()
-                with self._guard:
-                    slot.users -= 1
-                    if slot.users == 0:
-                        self._slots.pop(key, None)
+                self._leave(key, slot)
+
+    def _leave(self, key: str, slot: "_KeyedLocks._Slot") -> None:
+        with self._guard:
+            slot.users -= 1
+            if slot.users == 0:
+                self._slots.pop(key, None)
 
     def __len__(self) -> int:
         with self._guard:
@@ -994,7 +1023,10 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
         sends the callback address it registered with (metadata
         ``bindu-callback-address``) and the agent is now registered from a
         different callback, nothing is unregistered: success=false with the
-        reason. Requests without that metadata behave as before.
+        reason. Requests without that metadata behave as before. If a
+        registration of the same agent is still running after
+        ``UNREGISTER_LOCK_WAIT`` seconds, the call fails with UNAVAILABLE
+        (retryable) instead of waiting for it.
 
         Args:
             request: UnregisterAgentRequest with agent_id.
@@ -1004,9 +1036,27 @@ class BinduServiceImpl(agent_handler_pb2_grpc.BinduServiceServicer):
             UnregisterAgentResponse with success status.
         """
         # Same per-id lock as RegisterAgent: an unregister never interleaves
-        # with a registration of the same agent.
-        with self._register_locks.hold(f"id:{request.agent_id}"):
-            return self._unregister_locked(request, context)
+        # with a registration of the same agent. The wait is bounded: a
+        # registration can hold the lock for its whole startup, and this
+        # thread is the one kept free for heartbeats.
+        try:
+            with self._register_locks.hold(
+                f"id:{request.agent_id}", timeout=UNREGISTER_LOCK_WAIT
+            ):
+                return self._unregister_locked(request, context)
+        except _LockWaitTimeout:
+            message = (
+                f"Agent {request.agent_id} is being registered right now; "
+                "retry the unregister shortly"
+            )
+            _THROTTLED.warning(
+                "unregister-busy", f"UnregisterAgent: {safe_repr(message, 300)}"
+            )
+            context.set_code(grpc.StatusCode.UNAVAILABLE)
+            context.set_details(message)
+            return agent_handler_pb2.UnregisterAgentResponse(
+                success=False, error=message
+            )
 
     def _unregister_locked(
         self,
