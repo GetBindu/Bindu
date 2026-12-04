@@ -8,6 +8,10 @@ The complete gRPC contract between SDKs and the Bindu core. Defined in `proto/ag
 
 Lives in the Bindu core. SDKs call this to register and manage agents.
 
+**Authentication.** When the core has `GRPC__TOKEN` set, every BinduService call must carry the metadata `authorization: Bearer <token>`; otherwise it fails with `UNAUTHENTICATED`. The TypeScript SDK generates the token and passes it to the core it spawns, so you only set it yourself when you run the core separately. See [SDK development](sdk-development.md#authenticate-every-call-with-a-bearer-token).
+
+Every caller that gets past this check administers the core: it can register any name, heartbeat any agent and unregister any agent. There is no per-agent ownership. With no token on a loopback core, that means every local user.
+
 #### `RegisterAgent`
 
 The main entry point. SDK sends config + skills, core runs the full bindufy pipeline and returns the agent's identity.
@@ -31,6 +35,10 @@ message RegisterAgentRequest {
   "execution_cost": {"amount": "1000000", "token": "USDC"}
 }
 ```
+
+Only agent-level keys are accepted (`author`, `name`, `id`, `description`, `version`, `kind`, `deployment`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `debug_level`, `telemetry`, `monitoring`, `num_history_sessions`, `enable_system_message`, `enable_context_based_history`, `documentation_url`, `agent_trust`; inside `deployment`: `url`, `expose`, `protocol_version`, `cors_origins`). Core-level keys such as `vault`, `auth`, `storage` or `oltp_endpoint` make the registration fail (the error names the core environment setting to use instead); `extra_metadata` only appears in the agent card; other unknown keys are dropped and logged. The call returns once the agent's HTTP server is serving, or fails if it cannot start. `name` is required. Details: [SDK development](sdk-development.md#step-3-implement-binduservice-client).
+
+**Errors:** `INVALID_ARGUMENT` (unusable name or author, core-level keys, oversized metadata keys or execution_cost fields, config not a JSON object or nested deeper than 32 levels), `ALREADY_EXISTS` (a live agent of a *different author* holds the name or agent ID; the same author re-registers fine), `RESOURCE_EXHAUSTED` (too many registrations in progress after a 2-second wait; retry with backoff), `UNAUTHENTICATED` (token).
 
 **Response:**
 ```protobuf
@@ -65,6 +73,8 @@ message HeartbeatResponse {
 }
 ```
 
+Send the callback address you registered with as metadata `bindu-callback-address`. If the agent is now registered from another callback (a newer process of the same agent replaced yours; remembered for 10 minutes), the heartbeat is not counted and the call fails with `FAILED_PRECONDITION`: stop serving. `acknowledged=false` with an OK status means the core does not know the agent (for example it restarted): register again. Without the metadata, behaviour is as before.
+
 #### `UnregisterAgent`
 
 Clean shutdown. SDK calls this before exiting.
@@ -76,6 +86,11 @@ message UnregisterAgentResponse { bool success = 1; string error = 2; }
 ```
 
 ---
+
+With the `bindu-callback-address` metadata, an unregister from a process that a newer registration of the same agent replaced is refused (`success=false` with the reason), so it cannot stop the newer process. Without the metadata, behaviour is as before.
+
+If a registration of the same agent is in progress, the core waits at most 2 seconds for it to finish, then fails the call with `UNAVAILABLE` (nothing is removed; retry). This keeps an unregister from holding the worker that heartbeats rely on.
+
 
 ### AgentHandler (dynamic port)
 
@@ -178,30 +193,36 @@ Environment variables for the gRPC server:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GRPC__ENABLED` | `false` | Enable gRPC server |
-| `GRPC__HOST` | `0.0.0.0` | Bind address |
+| `GRPC__HOST` | `127.0.0.1` | Bind address. Loopback by default; anything else needs `GRPC__TOKEN` |
+| `GRPC__TOKEN` | unset | Shared bearer token. When set, every call must send `authorization: Bearer <token>`. Whitespace is trimmed; at least 32 characters off loopback |
+| `GRPC__ALLOW_INSECURE` | `false` | Start on a non-loopback host without a token (logs a loud warning) |
 | `GRPC__PORT` | `3774` | Server port |
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size |
 | `GRPC__MAX_MESSAGE_LENGTH` | `4194304` | Max message size (4MB) |
 | `GRPC__HANDLER_TIMEOUT` | `30.0` | HandleMessages timeout (seconds) |
+| `GRPC__AGENT_SERVER_STARTUP_TIMEOUT` | `30.0` | How long RegisterAgent waits for the agent's HTTP server to start (seconds) |
+| `GRPC__AGENT_SERVER_STOP_TIMEOUT` | `10.0` | How long an agent's HTTP server may take to exit before it is forced (seconds) |
 | `GRPC__HEALTH_CHECK_INTERVAL` | `30` | Health check interval (seconds) |
 
 ---
 
 ## Testing with grpcurl
 
+If the core has a token, add `-H "authorization: Bearer $GRPC__TOKEN"` to each call below.
+
 ```bash
 # List services
-grpcurl -plaintext -import-path proto -proto agent_handler.proto localhost:3774 list
+grpcurl -plaintext -import-path proto -proto agent_handler.proto 127.0.0.1:3774 list
 
 # Heartbeat
 grpcurl -plaintext -emit-defaults \
   -proto proto/agent_handler.proto -import-path proto \
   -d '{"agent_id": "test", "timestamp": 1711234567890}' \
-  localhost:3774 bindu.grpc.BinduService.Heartbeat
+  127.0.0.1:3774 bindu.grpc.BinduService.Heartbeat
 
 # RegisterAgent
 grpcurl -plaintext -emit-defaults \
   -proto proto/agent_handler.proto -import-path proto \
-  -d '{"config_json": "{\"author\":\"test@example.com\",\"name\":\"test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}", "skills": [], "grpc_callback_address": "localhost:50052"}' \
-  localhost:3774 bindu.grpc.BinduService.RegisterAgent
+  -d '{"config_json": "{\"author\":\"test@example.com\",\"name\":\"test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}", "skills": [], "grpc_callback_address": "127.0.0.1:50052"}' \
+  127.0.0.1:3774 bindu.grpc.BinduService.RegisterAgent
 ```

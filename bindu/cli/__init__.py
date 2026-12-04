@@ -44,6 +44,7 @@ def _handle_serve(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     # Import here to avoid loading heavy dependencies on --help
+    from bindu.grpc.auth import InsecureGrpcBindError
     from bindu.grpc.registry import AgentRegistry
     from bindu.grpc.server import start_grpc_server
 
@@ -52,7 +53,16 @@ def _handle_serve(args: argparse.Namespace) -> None:
 
     logger.info(f"Starting Bindu core with gRPC on port {grpc_port}")
 
-    server = start_grpc_server(registry=registry, port=grpc_port)
+    try:
+        server = start_grpc_server(registry=registry, port=grpc_port)
+    except InsecureGrpcBindError as exc:
+        logger.error(str(exc))
+        sys.exit(2)
+    except RuntimeError as exc:
+        logger.error(
+            f"{exc}. Is another Bindu core already listening on port {grpc_port}?"
+        )
+        sys.exit(1)
 
     def _shutdown(signum: int, frame: object) -> None:
         logger.info("Shutting down gRPC server...")

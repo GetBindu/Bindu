@@ -7,7 +7,7 @@ import re
 
 from pydantic import Field, computed_field, BaseModel, HttpUrl, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AliasChoices
+from pydantic import AliasChoices, SecretStr
 from typing import Literal
 
 
@@ -1211,10 +1211,30 @@ class GrpcSettings(BaseSettings):
         description="Enable gRPC server for language-agnostic SDK support",
     )
 
-    # gRPC server bind address
+    # gRPC server bind address. Loopback by default: the registration port
+    # lets a caller create agents and pick their DID key folder, so it must
+    # not be reachable from the network unless the operator opts in.
     host: str = Field(
-        default="0.0.0.0",
-        description="Host to bind the gRPC server to",
+        default="127.0.0.1",
+        description="Host to bind the gRPC server to (default: loopback only)",
+    )
+
+    # Shared bearer token for BinduService (RegisterAgent, Heartbeat,
+    # UnregisterAgent). When set, every call must carry
+    # ``authorization: Bearer <token>`` metadata. Optional on a loopback bind;
+    # required (at least 32 characters) on any other bind unless
+    # ``allow_insecure`` is set. Surrounding whitespace is ignored, and a
+    # blank value counts as unset. SecretStr keeps it out of reprs and logs.
+    token: SecretStr | None = Field(
+        default=None,
+        description="Bearer token required on every BinduService call",
+    )
+
+    # Escape hatch: start on a non-loopback host without a token. The server
+    # logs a loud warning at startup. Only for networks you fully control.
+    allow_insecure: bool = Field(
+        default=False,
+        description="Allow a non-loopback bind without GRPC__TOKEN (unsafe)",
     )
 
     # gRPC server port (separate from HTTP port 3773)
@@ -1239,6 +1259,21 @@ class GrpcSettings(BaseSettings):
     handler_timeout: float = Field(
         default=30.0,
         description="Timeout in seconds for calling SDK's HandleMessages",
+    )
+
+    # How long RegisterAgent waits for the agent's HTTP server to finish
+    # starting (bind + application startup) before failing the registration.
+    agent_server_startup_timeout: float = Field(
+        default=30.0,
+        gt=0,
+        description="Seconds to wait for an agent's HTTP server to start",
+    )
+
+    # How long stopping an agent's HTTP server may take before it is forced.
+    agent_server_stop_timeout: float = Field(
+        default=10.0,
+        gt=0,
+        description="Seconds for an agent's HTTP server to exit before it is forced",
     )
 
     # Health check interval for registered agents (seconds)

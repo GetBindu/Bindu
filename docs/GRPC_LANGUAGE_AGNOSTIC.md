@@ -320,11 +320,15 @@ flowchart TD
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GRPC__ENABLED` | `false` | Enable gRPC server (set automatically by `bindu serve --grpc`) |
-| `GRPC__HOST` | `0.0.0.0` | gRPC server bind host |
+| `GRPC__HOST` | `127.0.0.1` | gRPC server bind host. Loopback by default; any other host needs `GRPC__TOKEN` |
+| `GRPC__TOKEN` | unset | Bearer token every call must send as `authorization: Bearer <token>` (at least 32 characters off loopback) |
+| `GRPC__ALLOW_INSECURE` | `false` | Start off loopback without a token (logs a loud warning) |
 | `GRPC__PORT` | `3774` | gRPC server port |
 | `GRPC__MAX_WORKERS` | `10` | Thread pool size for gRPC server |
 | `GRPC__MAX_MESSAGE_LENGTH` | `4194304` | Max gRPC message size (4MB) |
 | `GRPC__HANDLER_TIMEOUT` | `30.0` | Timeout for HandleMessages calls (seconds) |
+| `GRPC__AGENT_SERVER_STARTUP_TIMEOUT` | `30.0` | How long RegisterAgent waits for the agent's HTTP server to start (seconds) |
+| `GRPC__AGENT_SERVER_STOP_TIMEOUT` | `10.0` | How long an agent's HTTP server may take to exit before it is forced (seconds) |
 | `GRPC__HEALTH_CHECK_INTERVAL` | `30` | Health check interval (seconds) |
 
 ### Python Settings
@@ -391,7 +395,8 @@ uv run bindu serve --grpc
 You should see:
 
 ```
-INFO  gRPC server started on 0.0.0.0:3774
+WARNING  gRPC registration port on 127.0.0.1 has no GRPC__TOKEN: any user or process on this machine can register, heartbeat and unregister agents on this core. ...
+INFO  gRPC server started on grpc://127.0.0.1:3774 (bearer token not configured)
 INFO  Waiting for SDK agent registrations...
 ```
 
@@ -411,7 +416,7 @@ brew install grpcurl
 grpcurl -plaintext \
   -import-path /path/to/Bindu/proto \
   -proto agent_handler.proto \
-  localhost:3774 list
+  127.0.0.1:3774 list
 ```
 
 **Expected output:**
@@ -427,7 +432,7 @@ bindu.grpc.BinduService
 grpcurl -plaintext \
   -import-path /path/to/Bindu/proto \
   -proto agent_handler.proto \
-  localhost:3774 list bindu.grpc.BinduService
+  127.0.0.1:3774 list bindu.grpc.BinduService
 ```
 
 **Expected output:**
@@ -445,7 +450,7 @@ grpcurl -plaintext -emit-defaults \
   -proto '/path/to/Bindu/proto/agent_handler.proto' \
   -import-path '/path/to/Bindu/proto' \
   -d '{"agent_id": "test-123", "timestamp": 1711234567890}' \
-  'localhost:3774' \
+  '127.0.0.1:3774' \
   bindu.grpc.BinduService.Heartbeat
 ```
 
@@ -469,9 +474,9 @@ grpcurl -plaintext -emit-defaults \
   -d '{
     "config_json": "{\"author\":\"test@example.com\",\"name\":\"grpc-test-agent\",\"description\":\"Testing gRPC registration\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}",
     "skills": [],
-    "grpc_callback_address": "localhost:50052"
+    "grpc_callback_address": "127.0.0.1:50052"
   }' \
-  'localhost:3774' \
+  '127.0.0.1:3774' \
   bindu.grpc.BinduService.RegisterAgent
 ```
 
@@ -494,7 +499,7 @@ This confirms the **full bindufy flow** ran successfully over gRPC:
 | Config validation | ✅ Passed |
 | Agent ID generation (SHA256 of author+name) | ✅ `91547067...` |
 | DID creation (Ed25519 keys) | ✅ `did:bindu:test_at_example_com:...` |
-| Manifest creation with GrpcAgentClient | ✅ Handler points to `localhost:50052` |
+| Manifest creation with GrpcAgentClient | ✅ Handler points to `127.0.0.1:50052` |
 | A2A HTTP server started | ✅ Running on `http://localhost:3773` |
 
 #### 5. Verify the A2A server is alive
@@ -514,7 +519,7 @@ grpcurl -plaintext -emit-defaults \
   -proto '/path/to/Bindu/proto/agent_handler.proto' \
   -import-path '/path/to/Bindu/proto' \
   -d '{"agent_id": "91547067-c183-e0fd-c150-27a3ca4135ed", "timestamp": 1711234567890}' \
-  'localhost:3774' \
+  '127.0.0.1:3774' \
   bindu.grpc.BinduService.Heartbeat
 ```
 
@@ -536,7 +541,7 @@ grpcurl -plaintext -emit-defaults \
   -proto '/path/to/Bindu/proto/agent_handler.proto' \
   -import-path '/path/to/Bindu/proto' \
   -d '{"agent_id": "91547067-c183-e0fd-c150-27a3ca4135ed"}' \
-  'localhost:3774' \
+  '127.0.0.1:3774' \
   bindu.grpc.BinduService.UnregisterAgent
 ```
 
@@ -552,7 +557,7 @@ lsof -ti:3773 -ti:3774 | xargs kill 2>/dev/null
 
 1. Open Postman
 2. Click **+** (new tab) → change the dropdown from **HTTP** to **gRPC**
-3. Enter URL: `localhost:3774`
+3. Enter URL: `127.0.0.1:3774`
 4. Click **Import .proto file** → select `proto/agent_handler.proto`
 5. The method dropdown will show all available RPCs
 
@@ -580,7 +585,7 @@ lsof -ti:3773 -ti:3774 | xargs kill 2>/dev/null
 {
   "config_json": "{\"author\":\"test@example.com\",\"name\":\"postman-agent\",\"description\":\"Testing from Postman\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}",
   "skills": [],
-  "grpc_callback_address": "localhost:50052"
+  "grpc_callback_address": "127.0.0.1:50052"
 }
 ```
 
