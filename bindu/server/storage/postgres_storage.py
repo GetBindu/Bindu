@@ -920,11 +920,14 @@ class PostgresStorage(Storage[dict[str, Any]]):
     # Utility Operations
     # -------------------------------------------------------------------------
 
-    async def clear_context(self, context_id: UUID) -> None:
+    async def clear_context(self, context_id: UUID) -> list[UUID]:
         """Clear all tasks associated with a specific context.
 
         Args:
             context_id: The context ID to clear
+
+        Returns:
+            The IDs of the tasks deleted, read from the DELETE itself.
 
         Raises:
             TypeError: If context_id is not UUID
@@ -950,11 +953,14 @@ class PostgresStorage(Storage[dict[str, Any]]):
                         raise ValueError(f"Context {context_id} not found")
 
                     # Delete tasks (cascade will delete feedback)
-                    stmt = delete(tasks_table).where(
-                        tasks_table.c.context_id == context_id
+                    stmt = (
+                        delete(tasks_table)
+                        .where(tasks_table.c.context_id == context_id)
+                        .returning(tasks_table.c.id)
                     )
                     result = await session.execute(stmt)
-                    deleted_count = result.rowcount
+                    deleted_ids = [row[0] for row in result.all()]
+                    deleted_count = len(deleted_ids)
 
                     # Delete context
                     stmt = delete(contexts_table).where(
@@ -965,8 +971,9 @@ class PostgresStorage(Storage[dict[str, Any]]):
                     logger.info(
                         f"Cleared context {context_id}: removed {deleted_count} tasks"
                     )
+                    return deleted_ids
 
-        await self._retry_on_connection_error(_clear)
+        return await self._retry_on_connection_error(_clear)
 
     async def clear_all(self) -> None:
         """Clear all tasks and contexts from storage.

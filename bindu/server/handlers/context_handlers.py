@@ -113,8 +113,7 @@ class ContextHandlers:
             )
 
         try:
-            removed = await self.storage.list_tasks_by_context(context_id)
-            await self.storage.clear_context(context_id)
+            removed = await self.storage.clear_context(context_id)
         except ValueError as e:
             # Context not found (e.g. in-memory impl raises for missing ID)
             return self.error_response_creator(
@@ -122,9 +121,11 @@ class ContextHandlers:
             )
 
         # Cleared tasks lose their webhooks too: config, stored copy, queue.
+        # The IDs come from the deletion itself, so a task submitted while
+        # the context was being cleared is covered too.
         if self.push_manager is not None:
-            for task in removed:
-                await self.push_manager.forget_task(task["id"])
+            for task_id in removed or []:
+                await self.push_manager.forget_task(task_id)
 
         # The declared response type is `JSONRPCResponse[Context, ...]` but
         # this endpoint returns a simple success message rather than a Context

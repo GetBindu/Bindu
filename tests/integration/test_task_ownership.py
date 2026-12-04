@@ -1177,3 +1177,25 @@ class TestOwnershipWithRunningWorker:
         _assert_no_task_data(resp, atid, actx, OWNER_TEXT)
         await anyio.sleep(0.05)
         assert len(manifest.inputs) == runs
+
+
+class TestClearContextReturnsDeletedTasks:
+    """clear_context reports the tasks it deleted, so callers clean up exactly
+    those (webhooks included) rather than a listing taken earlier."""
+
+    @pytest.mark.asyncio
+    async def test_returns_every_deleted_task_id(self, backend_manager):
+        mgr = backend_manager
+        ctx, first, second = uuid4(), uuid4(), uuid4()
+        for tid in (first, second):
+            resp = await mgr.send_message(
+                _send_request(uuid4(), ctx, tid), caller_did=ALICE
+            )
+            assert "result" in resp
+            await mgr.storage.update_task(tid, state="completed")
+
+        deleted = await mgr.storage.clear_context(ctx)
+
+        assert sorted(deleted, key=str) == sorted([first, second], key=str)
+        assert await mgr.storage.load_task(first) is None
+        assert await mgr.storage.load_task(second) is None
