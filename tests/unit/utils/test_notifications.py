@@ -167,22 +167,26 @@ class TestNotificationService:
                 service.validate_config(config)
 
     @pytest.mark.parametrize(
-        "allowed_ip",
+        "internal_ip",
         [
-            "127.0.0.1",  # loopback — operator inbox lives here
+            "127.0.0.1",  # loopback
             "10.0.0.5",  # private LAN
             "192.168.1.20",  # private LAN
             "172.16.0.1",  # private LAN
+            "100.64.0.1",  # CGNAT
+            "0.0.0.0",  # unspecified: connects to this host
+            "224.0.0.1",  # multicast
             "::1",  # IPv6 loopback
+            "fc00::1",  # IPv6 unique local
             "::ffff:127.0.0.1",  # IPv4-mapped loopback
-            "100.64.0.1",  # other CGNAT addresses are not metadata
-            "93.184.216.34",  # public
-            "64:ff9b::5db8:d822",  # NAT64 -> 93.184.216.34 (public)
+            "::ffff:10.0.0.5",  # IPv4-mapped private
+            "2002:7f00:1::",  # 6to4 form of 127.0.0.1
+            "64:ff9b::a00:5",  # NAT64 form of 10.0.0.5
         ],
     )
-    def test_validate_config_allows_loopback_and_private(self, allowed_ip):
-        """Validation allows loopback/private/public (non-metadata) targets."""
-        service = NotificationService()
+    def test_validate_config_refuses_internal_addresses(self, internal_ip):
+        """By default a client's webhook may not reach internal addresses."""
+        service = NotificationService(allowed_networks=())
         config = cast(
             PushNotificationConfig,
             {"id": uuid4(), "url": "http://webhook.example/hook"},
@@ -190,9 +194,132 @@ class TestNotificationService:
 
         with patch(
             "socket.getaddrinfo",
-            return_value=[("", "", "", "", (allowed_ip, 0))],
+            return_value=[("", "", "", "", (internal_ip, 0))],
         ):
-            assert service.validate_config(config) == allowed_ip
+            with pytest.raises(InvalidPushConfigError, match="internal address"):
+                service.validate_config(config)
+
+    @pytest.mark.parametrize(
+        "public_ip",
+        [
+            "93.184.216.34",
+            "2606:2800:220:1::1",
+            "64:ff9b::5db8:d822",  # NAT64 -> 93.184.216.34
+        ],
+    )
+    def test_validate_config_allows_public_addresses(self, public_ip):
+        """Public unicast addresses are accepted."""
+        service = NotificationService(allowed_networks=())
+        config = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://webhook.example/hook"},
+        )
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[("", "", "", "", (public_ip, 0))],
+        ):
+            assert service.validate_config(config) == public_ip
+
+    def test_validate_config_refuses_if_any_record_is_internal(self):
+        """A public record can't carry an internal one past the check."""
+        service = NotificationService(allowed_networks=())
+        config = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://rebind.example/hook"},
+        )
+        records = [
+            (socket.AF_INET, 0, 0, "", ("93.184.216.34", 0)),
+            (socket.AF_INET, 0, 0, "", ("127.0.0.1", 0)),
+        ]
+
+        with patch("socket.getaddrinfo", return_value=records):
+            with pytest.raises(InvalidPushConfigError, match="internal address"):
+                service.validate_config(config)
+
+    @pytest.mark.parametrize(
+        ("address", "accepted"),
+        [
+            ("10.0.0.5", True),
+            ("127.0.0.1", True),
+            ("::ffff:127.0.0.1", True),  # matched by its IPv4 form
+            ("::1", True),
+            ("192.168.1.20", False),  # not in the allowed networks
+        ],
+    )
+    def test_allowed_networks_admit_internal_addresses(self, address, accepted):
+        """The operator's allowed networks open those ranges, and only those."""
+        service = NotificationService(
+            allowed_networks=(
+                ipaddress.ip_network("10.0.0.0/8"),
+                ipaddress.ip_network("127.0.0.0/8"),
+                ipaddress.ip_network("::1/128"),
+            )
+        )
+        config = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://webhook.example/hook"},
+        )
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[("", "", "", "", (address, 0))],
+        ):
+            if accepted:
+                assert service.validate_config(config) == address
+            else:
+                with pytest.raises(InvalidPushConfigError, match="internal"):
+                    service.validate_config(config)
+
+    def test_allowed_networks_never_admit_metadata(self):
+        """Allowing link-local doesn't open the metadata endpoints."""
+        service = NotificationService(
+            allowed_networks=(ipaddress.ip_network("169.254.0.0/16"),)
+        )
+        config = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://webhook.example/hook"},
+        )
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[("", "", "", "", ("169.254.169.254", 0))],
+        ):
+            with pytest.raises(InvalidPushConfigError, match="cloud-metadata"):
+                service.validate_config(config)
+
+    def test_allowed_networks_come_from_settings(self, monkeypatch):
+        """A new service reads NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS."""
+        from bindu.settings import app_settings
+
+        monkeypatch.setattr(
+            app_settings.notifications,
+            "allowed_webhook_networks",
+            ["10.20.0.0/16"],
+        )
+        assert NotificationService().allowed_networks == (
+            ipaddress.ip_network("10.20.0.0/16"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_operator_webhook_may_reach_internal_addresses(self):
+        """The global webhook (reserved) is the operator's: loopback works,
+        metadata is still refused."""
+        service = NotificationService(allowed_networks=())
+        inbox = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://127.0.0.1:3787/webhooks/bindu"},
+        )
+        metadata = cast(
+            PushNotificationConfig,
+            {"id": uuid4(), "url": "http://169.254.169.254/latest"},
+        )
+
+        assert await service.resolve_config(inbox, reserved=True) == "127.0.0.1"
+        with pytest.raises(InvalidPushConfigError, match="internal address"):
+            await service.resolve_config(inbox)
+        with pytest.raises(InvalidPushConfigError, match="cloud-metadata"):
+            await service.resolve_config(metadata, reserved=True)
 
     @pytest.mark.parametrize(
         ("mapped", "embedded"),
@@ -255,7 +382,9 @@ class TestNotificationService:
 
     def test_validate_config_returns_first_record_when_all_allowed(self):
         """With only allowed records, the first one is pinned for the connect."""
-        service = NotificationService()
+        service = NotificationService(
+            allowed_networks=(ipaddress.ip_network("10.0.0.0/8"),)
+        )
         config = cast(
             PushNotificationConfig,
             {"id": uuid4(), "url": "http://multi.example/hook"},
@@ -316,8 +445,11 @@ class TestNotificationService:
         ids=["private-first", "link-local-first"],
     )
     def test_ipv6_link_local_records_are_skipped(self, records):
-        """A .local name with an fe80:: record next to a LAN address still works."""
-        service = NotificationService()
+        """A .local name with an fe80:: record next to an allowed LAN address
+        still works."""
+        service = NotificationService(
+            allowed_networks=(ipaddress.ip_network("192.168.0.0/16"),)
+        )
         config = cast(
             PushNotificationConfig,
             {"id": uuid4(), "url": "http://printer.local/hook"},
@@ -711,7 +843,10 @@ class TestNotificationService:
                 except OSError:
                     pass
 
-        service = NotificationService(delivery_deadline=1.0)
+        service = NotificationService(
+            delivery_deadline=1.0,
+            allowed_networks=(ipaddress.ip_network("127.0.0.0/8"),),
+        )
         with _loopback_server(TrickleHandler) as port:
             config = cast(
                 PushNotificationConfig,
@@ -958,12 +1093,12 @@ class TestResolverFairness:
                 )
                 calls_before = mock_getaddrinfo.call_count
                 assert (
-                    await service.resolve_config(self._config("10.0.0.5:8080"))
-                    == "10.0.0.5"
+                    await service.resolve_config(self._config("93.184.216.35:8080"))
+                    == "93.184.216.35"
                 )
                 assert (
-                    await service.resolve_config(self._config("[2001:db8::7]"))
-                    == "2001:db8::7"
+                    await service.resolve_config(self._config("[2606:2800:220:1::7]"))
+                    == "2606:2800:220:1::7"
                 )
                 assert mock_getaddrinfo.call_count == calls_before
         finally:

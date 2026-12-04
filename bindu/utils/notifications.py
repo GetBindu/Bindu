@@ -17,11 +17,13 @@ from typing import Any, cast
 from urllib.parse import urlparse
 
 from bindu.common.protocol.types import PushNotificationConfig
+from bindu.settings import app_settings
 from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.utils.notifications")
 
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 class InvalidPushConfigError(ValueError):
@@ -103,9 +105,9 @@ def _is_cloud_metadata_address(ip: _IPAddress) -> bool:
     addresses written in IPv4-mapped or NAT64 form.
 
     IPv6 link-local (fe80::/10) is *not* treated as metadata; see
-    ``_select_address``. Loopback and private LAN ranges are intentionally
-    allowed: the operator inbox delivers webhooks to http://127.0.0.1, and
-    private networks are a legitimate single-tenant deployment target.
+    ``_select_address``. Metadata addresses are refused for every webhook,
+    the operator's own included. Loopback and private ranges are a separate
+    rule (``_is_internal_address``) that applies to client-supplied webhooks.
     """
     embedded = _embedded_ipv4(ip)
     if embedded is not None:
@@ -115,12 +117,51 @@ def _is_cloud_metadata_address(ip: _IPAddress) -> bool:
     return any(ip in network for network in _CLOUD_METADATA_NETWORKS)
 
 
+def _is_internal_address(ip: _IPAddress) -> bool:
+    """Return True if *ip* is not a public unicast address.
+
+    Loopback, private (RFC 1918, IPv6 ULA), CGNAT, unspecified, reserved,
+    documentation and multicast addresses all count, including when written
+    in an IPv4-mapped, 6to4 or NAT64 form.
+    """
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None:
+        ip = embedded
+    return ip.is_multicast or not ip.is_global
+
+
+def _in_networks(ip: _IPAddress, networks: tuple[_IPNetwork, ...]) -> bool:
+    """Return True if *ip*, or the IPv4 address it embeds, is in *networks*."""
+    candidates = [ip]
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None:
+        candidates.append(embedded)
+    return any(
+        candidate.version == network.version and candidate in network
+        for candidate in candidates
+        for network in networks
+    )
+
+
+def _configured_networks() -> tuple[_IPNetwork, ...]:
+    """Networks client-supplied webhooks may reach, from the operator's settings."""
+    return tuple(
+        ipaddress.ip_network(network)
+        for network in app_settings.notifications.allowed_webhook_networks
+    )
+
+
 def _is_ipv6_link_local(ip: _IPAddress) -> bool:
     """Return True for fe80::/10 addresses (not metadata, but not routable)."""
     return isinstance(ip, ipaddress.IPv6Address) and ip.is_link_local
 
 
-def _select_address(results: list[Any]) -> str:
+def _select_address(
+    results: list[Any],
+    *,
+    trusted: bool = False,
+    allowed_networks: tuple[_IPNetwork, ...] = (),
+) -> str:
     """Pick the address to connect to from ``getaddrinfo`` *results*.
 
     Every result is classified:
@@ -130,11 +171,15 @@ def _select_address(results: list[Any]) -> str:
       differs from ours.
     - IPv6 link-local results (common for ``.local`` names next to a private
       IPv4 address) are skipped, not rejected.
+    - Unless *trusted* (the operator's own global webhook), if *any* result is
+      an internal address (loopback, private, CGNAT and other non-global
+      ranges) outside *allowed_networks*, the hostname is rejected.
     - The first remaining address is returned so the caller can pin to it.
 
     Raises:
         InvalidPushConfigError: If there are no results, any result is a
-            metadata address, or only IPv6 link-local addresses remain.
+            metadata address or a refused internal address, or only IPv6
+            link-local addresses remain.
     """
     addresses = [str(result[4][0]) for result in results]
     if not addresses:
@@ -142,16 +187,31 @@ def _select_address(results: list[Any]) -> str:
             "Push notification URL hostname resolved to no addresses."
         )
 
-    usable: list[str] = []
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
+    parsed = [(address, ipaddress.ip_address(address)) for address in addresses]
+    # Metadata first, over every record, so its refusal never depends on
+    # record order.
+    for address, ip in parsed:
         if _is_cloud_metadata_address(ip):
             raise InvalidPushConfigError(
                 "Push notification URL resolves to a cloud-metadata address "
                 f"({address}), which is not an allowed webhook destination."
             )
+
+    usable: list[str] = []
+    for address, ip in parsed:
         if _is_ipv6_link_local(ip):
             continue
+        if (
+            not trusted
+            and _is_internal_address(ip)
+            and not _in_networks(ip, allowed_networks)
+        ):
+            raise InvalidPushConfigError(
+                f"Push notification URL resolves to an internal address "
+                f"({address}). Client-supplied webhooks may only reach public "
+                "addresses unless the operator allows the network in "
+                "NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS."
+            )
         usable.append(address)
 
     if not usable:
@@ -162,10 +222,12 @@ def _select_address(results: list[Any]) -> str:
     return usable[0]
 
 
-def _resolve_and_check_ip(hostname: str) -> str:
+def _resolve_and_check_ip(
+    hostname: str, allowed_networks: tuple[_IPNetwork, ...] = ()
+) -> str:
     """Resolve *hostname* (blocking) and return the address to pin to.
 
-    See ``_select_address`` for the classification rules.
+    Applies the rules for a client-supplied webhook; see ``_select_address``.
 
     Raises:
         InvalidPushConfigError: If the hostname cannot be resolved or no
@@ -177,7 +239,7 @@ def _resolve_and_check_ip(hostname: str) -> str:
         raise InvalidPushConfigError(
             f"Push notification URL hostname could not be resolved: {exc}"
         ) from exc
-    return _select_address(results)
+    return _select_address(results, allowed_networks=allowed_networks)
 
 
 def _check_config(config: PushNotificationConfig) -> str:
@@ -557,6 +619,11 @@ class NotificationService:
     reserved_resolver: _Resolver = field(
         default_factory=lambda: _Resolver(max_active=2, max_threads=4), repr=False
     )
+    # Internal networks client-supplied webhooks may reach
+    # (NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS). Empty: public addresses only.
+    allowed_networks: tuple[_IPNetwork, ...] = field(
+        default_factory=_configured_networks
+    )
 
     # --- Metrics ---
     total_sent: int = 0
@@ -610,7 +677,7 @@ class NotificationService:
             InvalidPushConfigError: If the config is not an accepted webhook.
         """
         hostname = _check_config(config)
-        return _resolve_and_check_ip(hostname)
+        return _resolve_and_check_ip(hostname, self.allowed_networks)
 
     async def resolve_config(
         self,
@@ -621,10 +688,11 @@ class NotificationService:
     ) -> str:
         """Validate *config* and resolve its hostname off the event loop.
 
-        Applies the same rules as ``validate_config``. The lookup runs on the
-        resolver's own threads (the reserved resolver when *reserved* is set),
-        is bounded by ``resolve_timeout``, and is charged to the hostname and,
-        when given, to *caller*.
+        *reserved* marks the operator's own global webhook: it resolves on
+        the reserved resolver and may reach internal addresses. Every other
+        config is client-supplied and gets the same rules as
+        ``validate_config``. The lookup is bounded by ``resolve_timeout`` and
+        charged to the hostname and, when given, to *caller*.
 
         Returns:
             The resolved IP address to connect to.
@@ -650,7 +718,9 @@ class NotificationService:
             raise WebhookLookupError(
                 f"Push notification URL hostname could not be resolved: {exc}"
             ) from exc
-        return _select_address(results)
+        return _select_address(
+            results, trusted=reserved, allowed_networks=self.allowed_networks
+        )
 
     async def check_push_config(
         self, config: PushNotificationConfig, caller: str | None = None

@@ -32,8 +32,12 @@ from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
 from bindu.server.workers import manifest_worker as manifest_worker_module
 from bindu.server.workers.manifest_worker import ManifestWorker
+
 from tests.integration.postgres_helpers import did_schema_storage
 from tests.mocks import MockManifest
+
+# Push configs here point at TEST-NET-3 or loopback; ownership is what is tested.
+pytestmark = pytest.mark.usefixtures("allow_test_webhook_networks")
 
 # Opt-in Postgres backend for the tests that take ``backend_manager`` or
 # run a worker via ``_running_manager``. Point it at a throwaway database; each test gets its own

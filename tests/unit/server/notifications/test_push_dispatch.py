@@ -19,6 +19,9 @@ import pytest
 from bindu.server.notifications.push_manager import PushNotificationManager
 from bindu.utils.notifications import NotificationDispatcher, _Resolver
 
+# Webhooks in these tests point at local stub servers or TEST-NET-3.
+pytestmark = pytest.mark.usefixtures("allow_test_webhook_networks")
+
 # Port band reserved for this workstream's loopback listeners.
 _PORT_BAND = range(3850, 3860)
 _LOOPBACK = {"127.0.0.1", "::1"}

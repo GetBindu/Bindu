@@ -196,7 +196,21 @@ A webhook URL comes from the client, but your agent is the one that sends the re
 
 - The URL must be `http` or `https`, with a hostname and a port from 1 to 65535.
 - The token must fit on one header line: no CR, LF or NUL characters, and only latin-1 characters.
-- The hostname is resolved off the event loop, with a 5 second limit. Every address the resolver returns is checked, and if any one of them is in the table below, the config is rejected.
+- The hostname is resolved off the event loop, with a 5 second limit. Every address the resolver returns is checked. If any one of them is internal (see the next paragraph) or in the metadata table below, the config is rejected.
+
+**Internal addresses are refused for client webhooks.** A webhook from a client may only point at public addresses. Loopback (`127.0.0.0/8`, `::1`), private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`), CGNAT (`100.64.0.0/10`), `0.0.0.0`, multicast and the other non-global ranges are refused, also when written in IPv4-mapped, 6to4 or NAT64 form. The same check runs again before every delivery, so a name that later resolves to an internal address gets no POST.
+
+If a receiver of yours lives on a private network, allow its network:
+
+```bash
+NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS=10.20.0.0/16,192.168.1.10/32
+```
+
+Client webhooks may then reach those networks, and only those. A JSON list (`'["10.20.0.0/16"]'`) works too, and an entry that isn't a valid network stops the agent at startup.
+
+**The operator's global webhook is trusted.** The global webhook (`WEBHOOK_URL` or `global_webhook_url`) comes from you, not from a client, so it may point at loopback or a private address. The operator inbox at `http://127.0.0.1:3787` keeps working with no extra setting.
+
+**Metadata addresses are refused for every webhook**, the global one included, whatever the allowed networks say:
 
 | Blocked | Why |
 |---|---|
@@ -261,9 +275,7 @@ Delivery and lookup threads are daemon threads, so even one stuck in the OS reso
 4. Each socket operation times out after 5 seconds, and the whole attempt (lookup, connect, TLS, request and response) is cut off after 10 seconds of wall-clock time. A receiver that trickles one byte at a time is disconnected at the 10 second mark.
 5. If the response isn't a `2xx`, Bindu reads at most 4 KB of its body for the log.
 
-**What Bindu allows on purpose.** Loopback (`127.0.0.0/8`, `::1`) and private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are allowed. The operator inbox receives webhooks at `http://127.0.0.1:3787`, and many single-tenant deployments run their receiver on a private network. The A2A v1.0 spec suggests rejecting these ranges. Bindu doesn't, because doing so would break the inbox.
-
-**What this means if your agent is reachable with auth off.** Anyone who can reach port 3773 can make your agent send `POST` requests to any loopback or private `host:port` on its network: a database admin port, an internal API, a sidecar. The caller controls:
+**What is still reachable.** Any public `host:port`, and any network you list in `NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS`. If you allow a private network, anyone who can call your agent with auth off can make it send `POST` requests to any `host:port` in that network: a database admin port, an internal API, a sidecar. For those destinations the caller controls:
 
 - the scheme, host and port,
 - the path and query string,
@@ -278,7 +290,8 @@ If you expose an agent beyond your own machine, do one of these:
 
 1. **Turn auth on.** See [AUTHENTICATION.md](./AUTHENTICATION.md). Then only authenticated callers can register webhooks, and only on tasks they own.
 2. **Turn push off if you don't use it.** With `"capabilities": {"push_notifications": False}`, a `message/send` that carries a `push_notification_config` still succeeds. The config is ignored with a warning: it's never resolved and never stored, and the client polls `tasks/get` instead. `tasks/pushNotificationConfig/set` returns error `-32005`.
-3. **Restrict egress at the network layer.** A security group, firewall rule or Kubernetes `NetworkPolicy` that only lets the agent reach your real webhook receivers is the only control that covers every port and every internal host.
+3. **Keep the allowed networks narrow.** List single receivers (`/32`) rather than whole ranges.
+4. **Restrict egress at the network layer.** A security group, firewall rule or Kubernetes `NetworkPolicy` that only lets the agent reach your real webhook receivers is the only control that covers every port and every host.
 
 ### Tracebacks Can Contain Tokens
 

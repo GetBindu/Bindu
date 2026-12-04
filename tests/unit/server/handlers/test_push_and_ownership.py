@@ -23,6 +23,9 @@ from bindu.server.storage.base import MAX_REFERENCE_TASK_IDS
 from bindu.server.storage.memory_storage import InMemoryStorage
 from bindu.server.task_manager import TaskManager
 
+# Webhooks in these tests point at local stub servers or TEST-NET-3.
+pytestmark = pytest.mark.usefixtures("allow_test_webhook_networks")
+
 ALICE = "did:bindu:alice"
 BOB = "did:bindu:bob"
 # TEST-NET-3: never contacted here, and validation needs no lookup.
@@ -281,3 +284,54 @@ class TestClearAndDeleteForgetWebhooks:
         )
         await restarted.initialize()
         assert restarted.get_push_config(task_id) is None
+
+
+class TestClientWebhookDestinations:
+    """Without an operator allowlist, a client's webhook can't reach internal
+    addresses; the request is refused before anything is stored."""
+
+    @staticmethod
+    async def _send(monkeypatch, allowed, url):
+        from bindu.settings import app_settings
+
+        monkeypatch.setattr(
+            app_settings.notifications, "allowed_webhook_networks", allowed
+        )
+        mgr = TaskManager(
+            scheduler=InMemoryScheduler(), storage=InMemoryStorage(), manifest=None
+        )
+        setattr(mgr._push_manager, "is_push_supported", lambda: True)
+        context_id, task_id = uuid4(), uuid4()
+        async with mgr:
+            response = await mgr.send_message(
+                _with_url(_request(context_id, task_id), url, str(uuid4())),
+                caller_did=ALICE,
+            )
+            stored = await mgr.storage.load_task(task_id)
+        return response, stored
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.0.0.1:5432/",
+            "http://[::1]:6379/",
+            "http://10.0.0.5:8080/admin",
+            "http://192.168.1.1/",
+            "http://[::ffff:127.0.0.1]:9200/",
+        ],
+    )
+    async def test_internal_destination_refused_by_default(self, monkeypatch, url):
+        response, stored = await self._send(monkeypatch, [], url)
+
+        assert response["error"]["code"] == -32602
+        assert stored is None
+
+    @pytest.mark.asyncio
+    async def test_allowed_network_is_accepted(self, monkeypatch):
+        response, stored = await self._send(
+            monkeypatch, ["10.0.0.0/8"], "http://10.0.0.5:8080/hook"
+        )
+
+        assert "result" in response
+        assert stored is not None
