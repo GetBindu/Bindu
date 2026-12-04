@@ -7,6 +7,7 @@ from bindu.server.middleware.metrics import (
     MetricsMiddleware,
     UUID_PATTERN,
     NUMERIC_ID_PATTERN,
+    endpoint_label,
 )
 
 
@@ -96,3 +97,20 @@ class TestMetricsMiddleware:
 
         mock_metrics.increment_requests_in_flight.assert_called_once()
         mock_metrics.decrement_requests_in_flight.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("path", "label"),
+    [
+        ("/api/payment-status/Xq3_secret-session", "/api/payment-status/{id}"),
+        ("/api/payment-status/Xq3_secret-session/", "/api/payment-status/{id}"),
+        ("/api/payment-status/a/b", "/api/payment-status/{id}"),
+        ("/agent/skills/summarize", "/agent/skills/{id}"),
+        ("/agent/skills/summarize/documentation", "/agent/skills/{id}/documentation"),
+        ("/agent/skills", "/agent/skills"),
+        ("/tasks/550e8400-e29b-41d4-a716-446655440000", "/tasks/:id"),
+        ("/health", "/health"),
+    ],
+)
+def test_endpoint_label_replaces_path_ids(path, label):
+    assert endpoint_label(path) == label
