@@ -56,7 +56,7 @@ When you press `Ctrl+C`, the SDK kills the Python core and exits.
 
 **Two agents on one machine.** When `bindufy()` starts a core and that core is up, it writes the core's token and process id to `~/.bindu/core-<port>.token`. The file is mode 0600 (only you can read it), and the `~/.bindu` folder is created with mode 0700 if it does not exist yet. The SDK never follows a symlink there and never logs the token, and the file is removed when that agent or its core exits. A second agent of yours with the default settings finds the core already on the port, reads the token from that file and registers with the same core, as on earlier releases. This also works when both agents start at the same moment: one core wins the port, and the other agent uses it. The file is ignored if the core it names is no longer running (a crash), and it is never written when you set `GRPC__TOKEN` yourself. If there is no usable file (another user started the core, or it was started by hand), `bindufy()` stops with a message giving the two options: set the same `GRPC__TOKEN` for both agents (and the core), or give this agent another `coreAddress`.
 
-**When the agent that started the core exits**, the core stops with it. An agent that was sharing it waits up to 10 seconds for a new core of yours on that port (for example the first agent restarting), reads its token from the file and registers again; if none comes, it exits with code 1 and says so. Start it again then, and it starts its own core.
+**When the agent that started the core exits**, the core stops with it. An agent that was sharing it waits up to 10 seconds for a new core of yours on that port (for example the first agent restarting), reads its token from the file and registers again; if none comes, it exits with code 1 and says so. A heartbeat that fails while the same core is still running (same token in the file) is only reported; the agent does not register again until the core forgets it or a new core takes its place. Start it again then, and it starts its own core.
 
 **Starting the same agent twice.** A new process of the same agent (same author and name) takes over from the old one. The old process notices at its next heartbeat (within 30 seconds) and stops serving; if you stop it before that, its unregister is refused, so it never takes the new one down. The core remembers for 10 minutes that it was replaced, so it does not take the agent back even if the new process has stopped in the meantime. An old process that started the core other agents use keeps running (it says so) so that core stays up; stop it with Ctrl+C when they no longer need it. If the core forgets the agent (for example, it restarted), the SDK registers again once, and exits with code 1 if that fails.
 
@@ -176,6 +176,7 @@ bindufy({
   // Advanced
   coreAddress: "127.0.0.1:3774",     // Override core gRPC address
   callbackPort: 0,                   // 0 = auto-assign
+  // callbackHost: "10.0.0.7",       // required when coreAddress is another machine: an address of this machine it can reach
   debug_mode: false,
   telemetry: true,
   num_history_sessions: 10,

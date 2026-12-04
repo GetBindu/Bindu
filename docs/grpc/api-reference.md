@@ -89,6 +89,8 @@ message UnregisterAgentResponse { bool success = 1; string error = 2; }
 
 With the `bindu-callback-address` metadata, an unregister from a process that a newer registration of the same agent replaced is refused (`success=false` with the reason), so it cannot stop the newer process. Without the metadata, behaviour is as before.
 
+If a registration of the same agent is in progress, the core waits at most 2 seconds for it to finish, then fails the call with `UNAVAILABLE` (nothing is removed; retry). This keeps an unregister from holding the worker that heartbeats rely on.
+
 
 ### AgentHandler (dynamic port)
 
