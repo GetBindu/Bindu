@@ -24,6 +24,7 @@ from uuid import UUID
 
 from bindu.common.protocol.types import (
     ContextNotFoundError,
+    InternalError,
     InvalidParamsError,
     SendMessageRequest,
     SendMessageResponse,
@@ -34,6 +35,14 @@ from bindu.common.protocol.types import (
 from bindu.settings import app_settings
 
 from bindu.utils.logging import get_logger
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
+    InvalidPushConfigError,
+    WebhookBusyError,
+    describe_destination,
+    shown_for_log,
+)
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
 from bindu.server.errors import MalformedContextIdError
@@ -43,12 +52,20 @@ from bindu.server.storage.base import OwnershipError, ReferenceLimitError
 
 # JSON-RPC 2.0 "Invalid params" — https://www.jsonrpc.org/specification#error_object
 INVALID_PARAMS_CODE = -32602
+# Fixed text for a ValueError from storage.submit_task; never echo its message.
+STORAGE_REJECTED_MESSAGE = "Invalid params: the task cannot accept this message"
+# JSON-RPC 2.0 "Internal error", used when the webhook pool is full.
+WEBHOOK_BUSY_CODE = -32603
 
 logger = get_logger("bindu.server.handlers.message_handlers")
 
 # Constants
 PAUSED_STATES = ("input-required", "auth-required")
 SSE_HEADERS = {"Cache-Control": "no-cache"}
+
+
+class StorageRejectedError(Exception):
+    """``storage.submit_task`` refused the message; the cause is chained."""
 
 
 @dataclass
@@ -137,7 +154,22 @@ class MessageHandlers:
         request_params: Mapping[str, Any],
         caller_did: str | None = None,
     ) -> tuple[Task, UUID]:
-        """Submit task to storage and schedule it with shared send/stream logic."""
+        """Submit task to storage and schedule it with shared send/stream logic.
+
+        Order matters:
+
+        1. Message metadata is normalised and ``_payment_context`` is removed
+           *before* the message is stored, so payment authorizations never
+           reach task history.
+        2. A push config is validated before the task is stored, so a rejected
+           webhook leaves no orphaned task behind.
+        3. The push config is registered only *after* ``submit_task``, which
+           enforces task ownership.
+
+        Raises:
+            InvalidPushConfigError: If the push config is not an accepted
+                webhook (raised before anything is stored).
+        """
         message = request_params["message"]
         context_id = self.context_id_parser(message.get("context_id"))
 
@@ -155,12 +187,29 @@ class MessageHandlers:
             message["metadata"] = {}
             message_metadata = message["metadata"]
 
-        # ✅ SAFE payment context handling
+        # ✅ SAFE payment context handling: pop before storage sees the message
         payment_context = message_metadata.pop("_payment_context", None)
 
-        task: Task = await self.storage.submit_task(
-            context_id, message, caller_did=caller_did
-        )
+        config = request_params.get("configuration", {})
+        push_config = config.get("push_notification_config")
+        if push_config and self.push_manager and self.push_manager.is_push_supported():
+            # The returned config is marked as checked, so registration below
+            # doesn't resolve the hostname a second time.
+            push_config = await self.push_manager.validate_push_config(
+                push_config, caller=caller_did
+            )
+
+        try:
+            task: Task = await self.storage.submit_task(
+                context_id, message, caller_did=caller_did
+            )
+        except ReferenceLimitError:
+            # Its message states the limit and is safe to return as is.
+            raise
+        except ValueError as exc:
+            # Only storage refusals map to a client error; a ValueError from
+            # anything later (e.g. the scheduler) keeps its normal handling.
+            raise StorageRejectedError() from exc
 
         scheduler_params: TaskSendParams = TaskSendParams(
             task_id=task["id"],
@@ -168,21 +217,52 @@ class MessageHandlers:
             message=message,
         )
 
-        config = request_params.get("configuration", {})
         if history_length := config.get("history_length"):
             scheduler_params["history_length"] = history_length
 
-        push_config = config.get("push_notification_config")
         if push_config and self.push_manager:
+            # register_push_config ignores the config (with a warning) when
+            # push notifications are off for this agent.
             is_long_running = config.get("long_running", False)
-            await self.push_manager.register_push_config(
-                task["id"], push_config, persist=is_long_running
-            )
+            try:
+                await self.push_manager.register_push_config(
+                    task["id"], push_config, persist=is_long_running
+                )
+            except (InvalidPushConfigError, WebhookBusyError) as exc:
+                # Normally validated above, so this only happens when push
+                # support changed in between. The task is already stored:
+                # run it without push.
+                logger.warning(
+                    f"Push notification config for task {task['id']} to "
+                    f"{describe_destination(push_config)} rejected after submit: "
+                    f"{shown_for_log(str(exc))}"
+                )
 
         if payment_context is not None:
             scheduler_params["payment_context"] = payment_context
         await self.scheduler.run_task(scheduler_params)
         return task, context_id
+
+    @staticmethod
+    def _push_config_of(request: Mapping[str, Any]) -> Any:
+        """Return the request's push config (or an empty URL) for log text."""
+        params = request.get("params") or {}
+        configuration = params.get("configuration") or {}
+        return configuration.get("push_notification_config") or ""
+
+    def _rejected_by_storage(self, request_id: Any, exc: BaseException) -> Any:
+        """Log a storage ``ValueError`` briefly; return a fixed invalid-params error."""
+        logger.warning(
+            f"Message rejected by storage: {type(exc).__name__}: "
+            f"{shown_for_log(str(exc))}"
+        )
+        return self.error_response_creator(
+            SendMessageResponse,
+            request_id,
+            InvalidParamsError,
+            STORAGE_REJECTED_MESSAGE,
+            INVALID_PARAMS_CODE,
+        )
 
     @staticmethod
     def _to_jsonable(value: Any) -> Any:
@@ -246,6 +326,32 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
+            )
+        except InvalidPushConfigError as exc:
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
+            )
+        except StorageRejectedError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
         return SendMessageResponse(jsonrpc="2.0", id=request["id"], result=task)
 
     @trace_task_operation("stream_message")
@@ -291,6 +397,32 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
+            )
+        except InvalidPushConfigError as exc:
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
+            )
+        except StorageRejectedError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
 
         async def stream_generator():
             """Stream task status and artifact events from storage updates."""

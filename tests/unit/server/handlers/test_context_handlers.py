@@ -119,3 +119,46 @@ class TestContextHandlers:
         mock_error_creator.assert_called_once()
         # storage.clear_context must NOT have been called
         mock_storage.clear_context.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clear_context_forgets_webhooks_of_the_deleted_tasks(self):
+        """Webhook cleanup follows the IDs the deletion returned.
+
+        A task submitted after an earlier listing but before the delete is
+        deleted too; its webhook must go with it.
+        """
+        late_task, early_task = "task-late", "task-early"
+        mock_storage = AsyncMock()
+        mock_storage.get_context_owner.return_value = None
+        mock_storage.list_tasks_by_context.return_value = [{"id": early_task}]
+        mock_storage.clear_context.return_value = [early_task, late_task]
+        push_manager = AsyncMock()
+
+        handler = ContextHandlers(storage=mock_storage, push_manager=push_manager)
+        request: Any = {"jsonrpc": "2.0", "id": "9", "params": {"contextId": "ctx"}}
+
+        response = await handler.clear_context(request)
+
+        assert "result" in response
+        forgotten = [c.args[0] for c in push_manager.forget_task.await_args_list]
+        assert forgotten == [early_task, late_task]
+        mock_storage.list_tasks_by_context.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clear_context_keeps_forgetting_after_a_storage_error(self):
+        """One task's stored webhook failing to delete doesn't stop the others."""
+        first, second = "task-1", "task-2"
+        mock_storage = AsyncMock()
+        mock_storage.get_context_owner.return_value = None
+        mock_storage.clear_context.return_value = [first, second]
+        push_manager = AsyncMock()
+        push_manager.forget_task.side_effect = [RuntimeError("db down"), None]
+
+        handler = ContextHandlers(storage=mock_storage, push_manager=push_manager)
+        request: Any = {"jsonrpc": "2.0", "id": "9", "params": {"contextId": "ctx"}}
+
+        response = await handler.clear_context(request)
+
+        assert "result" in response  # the context and its tasks are gone
+        forgotten = [c.args[0] for c in push_manager.forget_task.await_args_list]
+        assert forgotten == [first, second]

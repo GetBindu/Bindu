@@ -330,11 +330,16 @@ class Storage(ABC, Generic[ContextT]):
     # -------------------------------------------------------------------------
 
     @abstractmethod
-    async def clear_context(self, context_id: UUID) -> None:
+    async def clear_context(self, context_id: UUID) -> list[UUID]:
         """Clear all tasks associated with a specific context.
 
         Args:
             context_id: The context ID to clear
+
+        Returns:
+            The IDs of the tasks this call deleted. Callers clean up per-task
+            state (such as webhooks) from this list, not from a listing taken
+            earlier, so a task submitted in between isn't missed.
 
         Warning: This is a destructive operation.
         """

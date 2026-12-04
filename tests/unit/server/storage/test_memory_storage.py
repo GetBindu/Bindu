@@ -109,10 +109,11 @@ class TestTaskOperations:
     @pytest.mark.asyncio
     async def test_clear_context(self, storage, sample_context_id, sample_message):
         """Test clearing a context."""
-        await storage.submit_task(sample_context_id, sample_message)
+        task = await storage.submit_task(sample_context_id, sample_message)
 
-        await storage.clear_context(sample_context_id)
+        deleted = await storage.clear_context(sample_context_id)
 
+        assert deleted == [task["id"]]
         contexts = await storage.list_contexts()
         assert sample_context_id not in contexts
 

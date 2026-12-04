@@ -3,12 +3,14 @@
 This module defines the configuration settings for the application using pydantic models.
 """
 
+import ipaddress
+import json
 import re
 
 from pydantic import Field, computed_field, BaseModel, HttpUrl, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from pydantic import AliasChoices, SecretStr
-from typing import Literal
+from typing import Annotated, Literal
 
 
 class ExtraNetwork(BaseModel):
@@ -283,7 +285,10 @@ class LoggingSettings(BaseSettings):
 
     # Rich Console Settings
     traceback_width: int = 120
-    show_locals: bool = True
+    # LOGGING__SHOW_LOCALS=true prints every local variable's value in
+    # uncaught-exception tracebacks, including secrets such as tokens and key
+    # passwords. Unsafe outside local debugging; leave it off in deployments.
+    show_locals: bool = False
 
 
 class ObservabilitySettings(BaseSettings):
@@ -611,6 +616,51 @@ CRITICAL
 
     # Enable/disable structured response system
     enable_structured_responses: bool = True
+
+
+class NotificationSettings(BaseSettings):
+    """Push notification (webhook) settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="NOTIFICATIONS__",
+        extra="allow",
+    )
+
+    # Internal networks that client-supplied webhooks may reach. By default a
+    # webhook from a client (message/send, tasks/pushNotificationConfig/set)
+    # may only point at public addresses: loopback, private, CGNAT and other
+    # non-global ranges are refused, at registration and on every delivery.
+    # List CIDRs here to allow some, e.g. a receiver on your private network:
+    #   NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS=10.20.0.0/16,192.168.1.10/32
+    # Cloud metadata addresses are refused whatever this says. The operator's
+    # own global webhook (WEBHOOK_URL / global_webhook_url) is not affected.
+    allowed_webhook_networks: Annotated[list[str], NoDecode] = []
+
+    @field_validator("allowed_webhook_networks", mode="before")
+    @classmethod
+    def _parse_networks(cls, value: object) -> object:
+        """Accept a comma-separated string or a JSON list; check each CIDR."""
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+            else:
+                value = [part for part in text.split(",") if part.strip()]
+        if not isinstance(value, list):
+            return value
+        networks = []
+        for item in value:
+            try:
+                networks.append(
+                    str(ipaddress.ip_network(str(item).strip(), strict=False))
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS: {item!r} is not a "
+                    "network (use CIDR form such as 10.0.0.0/8)"
+                ) from exc
+        return networks
 
 
 class AuthSettings(BaseSettings):
@@ -1301,6 +1351,7 @@ class Settings(BaseSettings):
     observability: ObservabilitySettings = ObservabilitySettings()
     x402: X402Settings = X402Settings()
     agent: AgentSettings = AgentSettings()
+    notifications: NotificationSettings = NotificationSettings()
     auth: AuthSettings = AuthSettings()
     hydra: HydraSettings = HydraSettings()
     mtls: MTLSSettings = MTLSSettings()

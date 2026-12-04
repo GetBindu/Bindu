@@ -572,11 +572,14 @@ class InMemoryStorage(Storage[dict[str, Any]]):
 
         return contexts
 
-    async def clear_context(self, context_id: UUID) -> None:
+    async def clear_context(self, context_id: UUID) -> list[UUID]:
         """Clear all tasks associated with a specific context.
 
         Args:
             context_id: The context ID to clear
+
+        Returns:
+            The IDs of the tasks removed.
 
         Raises:
             TypeError: If context_id is not UUID
@@ -590,8 +593,8 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         if context_id not in self.contexts:
             raise ValueError(f"Context {context_id} not found")
 
-        # Get task IDs from the context
-        task_ids = self.contexts.get(context_id, [])
+        # Get task IDs from the context (a copy: the list is deleted below)
+        task_ids = list(self.contexts.get(context_id, []))
 
         # Remove all tasks associated with this context
         for task_id in task_ids:
@@ -607,6 +610,7 @@ class InMemoryStorage(Storage[dict[str, Any]]):
         self._context_owners.pop(context_id, None)
 
         logger.info(f"Cleared context {context_id}: removed {len(task_ids)} tasks")
+        return task_ids
 
     async def clear_all(self) -> None:
         """Clear all tasks and contexts from storage.

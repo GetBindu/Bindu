@@ -1,7 +1,9 @@
 """Minimal tests for message handler utilities."""
 
 import json
-from unittest.mock import AsyncMock, Mock
+import copy
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from datetime import datetime, timezone
 from typing import cast
@@ -10,7 +12,17 @@ from uuid import UUID, uuid4
 from bindu.common.protocol.types import Task
 from bindu.server.errors import MalformedContextIdError
 from bindu.settings import app_settings
-from bindu.server.handlers.message_handlers import MessageHandlers
+from bindu.server.handlers.message_handlers import (
+    STORAGE_REJECTED_MESSAGE,
+    MessageHandlers,
+)
+from bindu.server.storage.memory_storage import InMemoryStorage
+from bindu.server.notifications.push_manager import PushNotificationManager
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
+    WebhookBusyError,
+)
 
 
 class TestMessageHandlers:
@@ -180,6 +192,7 @@ class TestMessageHandlers:
         mock_storage = AsyncMock()
         mock_scheduler = AsyncMock()
         mock_push_manager = AsyncMock()
+        mock_push_manager.is_push_supported = Mock(return_value=True)
         task_id = uuid4()
         context_id = uuid4()
 
@@ -211,9 +224,91 @@ class TestMessageHandlers:
 
         await handler._submit_and_schedule_task(request_params)
 
-        mock_push_manager.register_push_config.assert_called_once_with(
-            task_id, push_config, persist=True
+        # Registration gets the config validate_push_config returned (marked
+        # as checked), not the raw request dict.
+        mock_push_manager.validate_push_config.assert_awaited_once_with(
+            push_config, caller=None
         )
+        mock_push_manager.register_push_config.assert_called_once_with(
+            task_id,
+            mock_push_manager.validate_push_config.return_value,
+            persist=True,
+        )
+
+    @staticmethod
+    def _handler_with_real_push_manager(push_enabled: bool):
+        """Build a handler wired to a real PushNotificationManager."""
+        mock_storage = AsyncMock()
+        task_id = uuid4()
+        context_id = uuid4()
+        mock_storage.submit_task.return_value = {
+            "id": task_id,
+            "context_id": context_id,
+            "status": {
+                "state": "pending",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        manifest = Mock()
+        manifest.capabilities = {"push_notifications": push_enabled}
+        push_manager = PushNotificationManager(manifest=manifest, storage=mock_storage)
+        handler = MessageHandlers(
+            scheduler=AsyncMock(),
+            storage=mock_storage,
+            context_id_parser=lambda x: context_id,
+            push_manager=push_manager,
+        )
+        request_params = {
+            "message": {"content": "test", "context_id": str(context_id)},
+            "configuration": {
+                "push_notification_config": {
+                    "id": uuid4(),
+                    "url": "http://hooks.example/hook",
+                },
+                "long_running": True,
+            },
+        }
+        return handler, push_manager, mock_storage, request_params, task_id
+
+    @pytest.mark.asyncio
+    async def test_push_config_ignored_when_push_disabled(self):
+        """Push capability off: no DNS lookup, nothing stored, warning logged."""
+        handler, push_manager, storage, request_params, task_id = (
+            self._handler_with_real_push_manager(push_enabled=False)
+        )
+
+        with (
+            patch("socket.getaddrinfo") as mock_getaddrinfo,
+            patch("bindu.server.notifications.push_manager.logger") as mock_logger,
+        ):
+            task, _ = await handler._submit_and_schedule_task(request_params)
+
+        assert task["id"] == task_id
+        mock_getaddrinfo.assert_not_called()
+        assert push_manager.get_push_config(task_id) is None
+        storage.save_webhook_config.assert_not_called()
+        mock_logger.warning.assert_called_once()
+        assert "push notifications are disabled" in mock_logger.warning.call_args[0][0]
+        # The send itself still goes through; the client just has to poll.
+        handler.scheduler.run_task.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_push_config_registered_when_push_enabled(self):
+        """Push capability on: the config is validated and stored as before."""
+        handler, push_manager, storage, request_params, task_id = (
+            self._handler_with_real_push_manager(push_enabled=True)
+        )
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[("", "", "", "", ("93.184.216.34", 0))],
+        ) as mock_getaddrinfo:
+            await handler._submit_and_schedule_task(request_params)
+
+        # Checked once, before the task is stored; registration reuses it.
+        assert mock_getaddrinfo.call_count == 1
+        assert push_manager.get_push_config(task_id) is not None
+        storage.save_webhook_config.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_submit_and_schedule_task_with_payment_context(self):
@@ -738,3 +833,299 @@ class TestStreamEventOrdering:
             ("artifact-update", _REPLY_ARTIFACT["artifact_id"]),
         ]
         assert not any(e.get("final") for e in events)
+
+
+class _SnapshotStorage:
+    """Storage double that deep-copies each message the moment it is stored.
+
+    Mimics a database: later mutation of the caller's dict can't change what
+    was persisted.
+    """
+
+    def __init__(self):
+        self.tasks: dict = {}
+        self.stored_messages: list = []
+
+    async def submit_task(self, context_id, message, caller_did=None):
+        snapshot = copy.deepcopy(message)
+        self.stored_messages.append(snapshot)
+        task_id = message["task_id"]
+        task: dict[str, Any] | None = self.tasks.get(task_id)
+        if task is None:
+            task = {
+                "id": task_id,
+                "context_id": context_id,
+                "status": {
+                    "state": "submitted",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
+                "history": [],
+            }
+            self.tasks[task_id] = task
+        task["history"].append(snapshot)
+        return copy.deepcopy(task)
+
+
+class TestPaymentContextNeverStored:
+    """The x402 payment context goes to the scheduler, never to storage."""
+
+    @staticmethod
+    def _request(task_id, context_id, payment_context):
+        return {
+            "message": {
+                "message_id": str(uuid4()),
+                "task_id": task_id,
+                "context_id": str(context_id),
+                "parts": [{"kind": "text", "text": "hi"}],
+                "metadata": {"_payment_context": payment_context, "keep": "me"},
+            },
+            "configuration": {},
+        }
+
+    @pytest.mark.asyncio
+    async def test_new_task_and_continuation(self):
+        """Neither stored history nor the returned task holds _payment_context."""
+        storage = _SnapshotStorage()
+        scheduler = AsyncMock()
+        task_id, context_id = uuid4(), uuid4()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=cast(Any, storage),
+            context_id_parser=lambda x: context_id,
+        )
+        first = {"payment_payload": {"signature": "0xsigned-1"}}
+        second = {"payment_payload": {"signature": "0xsigned-2"}}
+
+        new_task, _ = await handler._submit_and_schedule_task(
+            self._request(task_id, context_id, first)
+        )
+        continued, _ = await handler._submit_and_schedule_task(
+            self._request(task_id, context_id, second)
+        )
+
+        assert len(storage.stored_messages) == 2
+        for stored in storage.stored_messages:
+            assert "_payment_context" not in stored["metadata"]
+            assert stored["metadata"]["keep"] == "me"
+        for returned in (new_task, continued):
+            assert "_payment_context" not in json.dumps(returned, default=str)
+        assert len(continued["history"]) == 2
+
+        scheduled = [c.args[0] for c in scheduler.run_task.call_args_list]
+        assert [p["payment_context"] for p in scheduled] == [first, second]
+
+
+class TestPushConfigValidatedBeforeSubmit:
+    """A rejected webhook is refused before anything is stored."""
+
+    @staticmethod
+    def _handler(storage, scheduler):
+        manifest = Mock()
+        manifest.capabilities = {"push_notifications": True}
+        context_id = uuid4()
+
+        def error_response_creator(
+            response_class, request_id, error_class, message, code
+        ):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": code, "message": message},
+            }
+
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            push_manager=PushNotificationManager(manifest=manifest, storage=storage),
+            error_response_creator=error_response_creator,
+        )
+        request = {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": "message/send",
+            "params": {
+                "message": {"content": "test", "context_id": str(context_id)},
+                "configuration": {
+                    "push_notification_config": {
+                        "id": uuid4(),
+                        "url": "http://hooks.example/hook",
+                    }
+                },
+            },
+        }
+        return handler, request
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_rejected_push_config_leaves_no_task(self, method):
+        """Invalid params with a generic message, and no task is stored."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        handler, request = self._handler(storage, scheduler)
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("169.254.169.254", 0))],
+        ):
+            response = await getattr(handler, method)(request)
+
+        assert response["error"]["code"] == -32602
+        assert response["error"]["message"] == INVALID_PUSH_CONFIG_MESSAGE
+        assert "169.254" not in json.dumps(response)
+        storage.submit_task.assert_not_called()
+        scheduler.run_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_full_webhook_pool_rejects_before_submit(self, method):
+        """A full webhook pool gets a clean, retryable error and stores nothing."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        handler, request = self._handler(storage, scheduler)
+        handler.push_manager.validate_push_config = AsyncMock(
+            side_effect=WebhookBusyError("All webhook lookup slots are in use.")
+        )
+
+        response = await getattr(handler, method)(request)
+
+        assert response["error"]["code"] == -32603
+        assert response["error"]["message"] == WEBHOOK_BUSY_MESSAGE
+        storage.submit_task.assert_not_called()
+        scheduler.run_task.assert_not_called()
+
+
+def _error_response_creator(response_class, request_id, error_class, message, code):
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+class TestStorageValueErrorMapping:
+    """A ValueError from storage.submit_task becomes a fixed invalid-params error."""
+
+    @staticmethod
+    def _request(task_id, context_id, method="message/send"):
+        return {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "method": method,
+            "params": {
+                "message": {
+                    "message_id": str(uuid4()),
+                    "task_id": task_id,
+                    "context_id": str(context_id),
+                    "role": "user",
+                    "parts": [{"kind": "text", "text": "hi"}],
+                },
+                "configuration": {},
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_storage_value_error_text_never_reaches_client(self, method):
+        """Neither the storage message nor any of its text is echoed."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        storage.submit_task.side_effect = ValueError("x" * 500 + " SELECT secret")
+        context_id = uuid4()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+
+        with patch("bindu.server.handlers.message_handlers.logger") as mock_logger:
+            response = await getattr(handler, method)(
+                self._request(uuid4(), context_id)
+            )
+
+        # A plain JSON-RPC error, returned before any SSE stream starts.
+        assert isinstance(response, dict)
+        assert response["error"] == {
+            "code": -32602,
+            "message": STORAGE_REJECTED_MESSAGE,
+        }
+        body = json.dumps(response)
+        assert "SELECT" not in body and "secret" not in body and "xxxx" not in body
+        scheduler.run_task.assert_not_called()
+
+        mock_logger.warning.assert_called_once()
+        logged = mock_logger.warning.call_args
+        assert logged.kwargs == {}  # all in the text, which every sink prints
+        assert logged.args[0].startswith("Message rejected by storage: ValueError: ")
+        assert len(logged.args[0]) <= 260
+        mock_logger.opt.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_continuing_terminal_task_is_invalid_params(self, method):
+        """InMemoryStorage refuses to continue a completed task: -32602, not 500."""
+        storage = InMemoryStorage()
+        scheduler = AsyncMock()
+        context_id, task_id = uuid4(), uuid4()
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+        first = await handler.send_message(self._request(task_id, context_id))
+        assert "result" in first
+        await storage.update_task(task_id, state="completed")
+
+        response = await getattr(handler, method)(self._request(task_id, context_id))
+
+        assert isinstance(response, dict)
+        assert response["error"] == {
+            "code": -32602,
+            "message": STORAGE_REJECTED_MESSAGE,
+        }
+        assert str(task_id) not in json.dumps(response)
+        assert scheduler.run_task.call_count == 1  # only the first send ran
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    async def test_scheduler_value_error_keeps_its_normal_handling(self, method):
+        """Only storage refusals map to invalid params; a scheduler error propagates."""
+        storage, scheduler = AsyncMock(), AsyncMock()
+        task_id, context_id = uuid4(), uuid4()
+        storage.submit_task.return_value = {
+            "id": task_id,
+            "context_id": context_id,
+            "status": {"state": "submitted", "timestamp": "2026-01-01T00:00:00Z"},
+        }
+        scheduler.run_task.side_effect = ValueError("scheduler broke")
+        handler = MessageHandlers(
+            scheduler=scheduler,
+            storage=storage,
+            context_id_parser=lambda x: context_id,
+            error_response_creator=_error_response_creator,
+        )
+
+        with pytest.raises(ValueError, match="scheduler broke"):
+            await getattr(handler, method)(self._request(task_id, context_id))
+        storage.submit_task.assert_awaited_once()
+
+
+class TestUnparseablePushUrl:
+    """URLs that urlparse rejects get the generic invalid-params answer."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["send_message", "stream_message"])
+    @pytest.mark.parametrize("url", ["http://[::1/x", "http://[zz]/x"])
+    async def test_unparseable_url_is_invalid_params(self, method, url):
+        storage, scheduler = AsyncMock(), AsyncMock()
+        handler, request = TestPushConfigValidatedBeforeSubmit._handler(
+            storage, scheduler
+        )
+        request["params"]["configuration"]["push_notification_config"]["url"] = url
+
+        response = await getattr(handler, method)(request)
+
+        assert response["error"] == {
+            "code": -32602,
+            "message": INVALID_PUSH_CONFIG_MESSAGE,
+        }
+        storage.submit_task.assert_not_called()
