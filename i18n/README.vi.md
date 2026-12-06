@@ -285,7 +285,7 @@ Nếu nhà cung cấp model của bạn hỗ trợ OpenAI API hoặc Anthropic A
 - [Private skills](../docs/PRIVATE_SKILLS.md) — ẩn danh mục thương mại khỏi public catalog; chỉ hiển thị cho các DID đối tác trong allowlist
 - [Kiến trúc gRPC](../docs/grpc/) — dành cho bất kỳ ai muốn xây dựng SDK cho một ngôn ngữ mới
 - [Các lỗi đã biết](../bugs/known-issues.md) — hãy đọc kỹ trước khi đưa lên production
-- [Xử lý sự cố](../docs/AUTHENTICATION.md#what-can-i-go-wrong-and-what-each-error-means) — các lỗi bạn có thể gặp và cách khắc phục
+- [Xử lý sự cố](../docs/AUTHENTICATION.md#what-can-go-wrong-and-what-each-error-means) — các lỗi bạn có thể gặp và cách khắc phục
 
 <br/>
 
