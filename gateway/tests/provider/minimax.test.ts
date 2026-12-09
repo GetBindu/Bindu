@@ -40,21 +40,25 @@ function response(protocol: string) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe("MiniMax provider", () => {
-  it("offers Flash first and M3 second with current metadata", () => {
+  it("offers MiniMax M4 alongside the Flash default", () => {
     expect(DEFAULT_MINIMAX_MODEL).toBe("MiniMax-M3.1-Flash")
-    expect(MINIMAX_MODELS.map((model) => model.id)).toEqual(["MiniMax-M3.1-Flash", "MiniMax-M3"])
+    expect(MINIMAX_MODELS.map((model) => model.id)).toEqual(["MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3"])
     expect(MINIMAX_MODELS[0]).toMatchObject({
       contextWindow: 1_000_000, maxOutputTokens: 524_288, thinking: ["adaptive"],
       pricingUsdPerMillionTokens: { input: 0.15, output: 0.6, cacheRead: 0.015, cacheWrite: null },
     })
-    expect(MINIMAX_MODELS[1].pricingUsdPerMillionTokens).toMatchObject({ input: 0.3, output: 1.2 })
+    expect(MINIMAX_MODELS[1]).toMatchObject({
+      id: "MiniMax-M4", contextWindow: 1_000_000, maxOutputTokens: 262_144,
+      pricingUsdPerMillionTokens: { input: 0.8, output: 3.1, cacheRead: 0.05 },
+    })
+    expect(MINIMAX_MODELS[2].pricingUsdPerMillionTokens).toMatchObject({ input: 0.3, output: 1.2 })
     expect(normalizeMiniMaxModelId("minimax-m2.7")).toBe("MiniMax-M2.7")
     expect(normalizeMiniMaxModelId("custom/deployment")).toBe("custom/deployment")
   })
 
   for (const region of ["global_en", "cn_zh"] as const) {
     for (const protocol of ["openai", "anthropic"] as const) {
-      for (const id of ["", "minimax-m3.1-flash", "MiniMax-M3", "MiniMax-M2.7", "custom-deployment"]) {
+      for (const id of ["", "minimax-m3.1-flash", "MiniMax-M4", "MiniMax-M3", "MiniMax-M2.7", "custom-deployment"]) {
         it(`serializes ${region}/${protocol}/${id || "default"} through the SDK`, async () => {
           let sent: any
           let url = ""
@@ -80,13 +84,13 @@ describe("MiniMax provider", () => {
   }
 
   for (const protocol of ["openai", "anthropic"] as const) {
-    it(`serializes supported Flash effort using the ${protocol} contract`, async () => {
+    it.each(["minimax/", "minimax/MiniMax-M4"])(`serializes %s effort using the ${protocol} contract`, async (id) => {
       let sent: any
       vi.stubGlobal("fetch", vi.fn(async (_input, init) => {
         sent = JSON.parse(init.body)
         return Response.json(response(protocol))
       }))
-      const model = await resolve("minimax/", { protocol })
+      const model = await resolve(id, { protocol })
       for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
         await generateText({ model, prompt: "hello", maxRetries: 0,
           providerOptions: protocol === "openai" ? { minimax: { reasoningEffort: effort } } : { anthropic: { effort } },

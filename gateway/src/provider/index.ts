@@ -183,7 +183,7 @@ export const layer = Layer.effect(
             baseURL: baseURL.endsWith("/v1") ? baseURL : `${baseURL}/v1`,
           })
           const model = p(resolvedModelId)
-          return resolvedModelId === "MiniMax-M3.1-Flash"
+          return resolvedModelId === "MiniMax-M3.1-Flash" || resolvedModelId === "MiniMax-M4"
             ? wrapLanguageModel({
                 model,
                 middleware: defaultSettingsMiddleware({

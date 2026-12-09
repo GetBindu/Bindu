@@ -35,6 +35,21 @@ export const MINIMAX_MODELS = [
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
   },
   {
+    id: "MiniMax-M4",
+    aliases: ["minimax-m4"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 262_144,
+    pricingUsdPerMillionTokens: {
+      input: 0.8,
+      output: 3.1,
+      cacheRead: 0.05,
+      cacheWrite: null,
+    },
+    inputModalities: ["text", "image", "video"],
+    thinking: ["adaptive"],
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+  },
+  {
     id: "MiniMax-M3",
     aliases: ["minimax-m3"],
     contextWindow: 1_000_000,
