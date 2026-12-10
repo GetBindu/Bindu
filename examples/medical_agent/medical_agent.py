@@ -4,6 +4,7 @@ Run:
     python medical_agent.py
 """
 
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -12,11 +13,10 @@ from agno.agent import Agent
 from agno.models.openrouter import OpenRouter
 from agno.tools.duckduckgo import DuckDuckGoTools
 from bindu.penguin.bindufy import bindufy
-from bindu.settings import app_settings
 
 load_dotenv(Path(__file__).parent / ".env")
 
-OPENROUTER_API_KEY = app_settings.OPENROUTER_API_KEY
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 if not OPENROUTER_API_KEY:
     raise RuntimeError(
@@ -50,7 +50,9 @@ Response style:
 - End with: "Disclaimer: This is general health information, not professional medical advice."
 """,
     model=OpenRouter(
-        id="google/gemini-2.0-flash-001",
+        # Any OpenRouter model id; set OPENROUTER_MODEL to a ":free" model
+        # to run without credits (free models rotate, so none is pinned).
+        id=os.getenv("OPENROUTER_MODEL", "openai/gpt-4o-mini"),
         api_key=OPENROUTER_API_KEY,
     ),
     tools=[DuckDuckGoTools()],
@@ -84,7 +86,15 @@ def handler(messages: list[dict[str, str]]) -> str:
     latest_message = messages[-1]
 
     if isinstance(latest_message, dict):
-        user_message = latest_message.get("content", "")
+        # A2A contract: the message text lives in parts. Fall back to "content"
+        # so the example also works against older bindu releases that flattened
+        # history to chat format.
+        text = " ".join(
+            p.get("text", "")
+            for p in latest_message.get("parts", [])
+            if p.get("kind") == "text"
+        )
+        user_message = text or latest_message.get("content", "")
     else:
         user_message = latest_message
 

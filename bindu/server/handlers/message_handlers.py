@@ -24,6 +24,7 @@ from uuid import UUID
 
 from bindu.common.protocol.types import (
     ContextNotFoundError,
+    InternalError,
     InvalidParamsError,
     SendMessageRequest,
     SendMessageResponse,
@@ -34,21 +35,37 @@ from bindu.common.protocol.types import (
 from bindu.settings import app_settings
 
 from bindu.utils.logging import get_logger
+from bindu.utils.notifications import (
+    INVALID_PUSH_CONFIG_MESSAGE,
+    WEBHOOK_BUSY_MESSAGE,
+    InvalidPushConfigError,
+    WebhookBusyError,
+    describe_destination,
+    shown_for_log,
+)
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
 from bindu.server.errors import MalformedContextIdError
 from bindu.server.scheduler import Scheduler
 from bindu.server.storage import Storage
-from bindu.server.storage.base import OwnershipError
+from bindu.server.storage.base import OwnershipError, ReferenceLimitError
 
 # JSON-RPC 2.0 "Invalid params" — https://www.jsonrpc.org/specification#error_object
 INVALID_PARAMS_CODE = -32602
+# Fixed text for a ValueError from storage.submit_task; never echo its message.
+STORAGE_REJECTED_MESSAGE = "Invalid params: the task cannot accept this message"
+# JSON-RPC 2.0 "Internal error", used when the webhook pool is full.
+WEBHOOK_BUSY_CODE = -32603
 
 logger = get_logger("bindu.server.handlers.message_handlers")
 
 # Constants
 PAUSED_STATES = ("input-required", "auth-required")
 SSE_HEADERS = {"Cache-Control": "no-cache"}
+
+
+class StorageRejectedError(Exception):
+    """``storage.submit_task`` refused the message; the cause is chained."""
 
 
 @dataclass
@@ -98,7 +115,19 @@ class MessageHandlers:
             timestamp = loaded_task["status"]["timestamp"]
             if current_state not in terminal_states:
                 try:
-                    updated = await self.storage.update_task(task["id"], state="failed")
+                    # Guarded: the read above is racy; the precondition makes
+                    # sure a concurrent terminal transition is not overwritten.
+                    updated = await self.storage.update_task(
+                        task["id"],
+                        state="failed",
+                        expected_states=app_settings.agent.non_terminal_states,
+                    )
+                    if updated is None:
+                        # The guard lost to a concurrent terminal transition
+                        # (e.g. cancel). Report that state — not the stale
+                        # 'working' read above, which would end the stream
+                        # on a non-final event.
+                        updated = await self.storage.load_task(task["id"])
                     if updated and "status" in updated:
                         current_state = updated["status"]["state"]
                         timestamp = updated["status"]["timestamp"]
@@ -125,30 +154,24 @@ class MessageHandlers:
         request_params: Mapping[str, Any],
         caller_did: str | None = None,
     ) -> tuple[Task, UUID]:
-        """Submit task to storage and schedule it with shared send/stream logic."""
+        """Submit task to storage and schedule it with shared send/stream logic.
+
+        Order matters:
+
+        1. Message metadata is normalised and ``_payment_context`` is removed
+           *before* the message is stored, so payment authorizations never
+           reach task history.
+        2. A push config is validated before the task is stored, so a rejected
+           webhook leaves no orphaned task behind.
+        3. The push config is registered only *after* ``submit_task``, which
+           enforces task ownership.
+
+        Raises:
+            InvalidPushConfigError: If the push config is not an accepted
+                webhook (raised before anything is stored).
+        """
         message = request_params["message"]
         context_id = self.context_id_parser(message.get("context_id"))
-
-        task: Task = await self.storage.submit_task(
-            context_id, message, caller_did=caller_did
-        )
-
-        scheduler_params: TaskSendParams = TaskSendParams(
-            task_id=task["id"],
-            context_id=context_id,
-            message=message,
-        )
-
-        config = request_params.get("configuration", {})
-        if history_length := config.get("history_length"):
-            scheduler_params["history_length"] = history_length
-
-        push_config = config.get("push_notification_config")
-        if push_config and self.push_manager:
-            is_long_running = config.get("long_running", False)
-            await self.push_manager.register_push_config(
-                task["id"], push_config, persist=is_long_running
-            )
 
         message_metadata = message.get("metadata")
 
@@ -164,12 +187,82 @@ class MessageHandlers:
             message["metadata"] = {}
             message_metadata = message["metadata"]
 
-        # ✅ SAFE payment context handling
+        # ✅ SAFE payment context handling: pop before storage sees the message
         payment_context = message_metadata.pop("_payment_context", None)
+
+        config = request_params.get("configuration", {})
+        push_config = config.get("push_notification_config")
+        if push_config and self.push_manager and self.push_manager.is_push_supported():
+            # The returned config is marked as checked, so registration below
+            # doesn't resolve the hostname a second time.
+            push_config = await self.push_manager.validate_push_config(
+                push_config, caller=caller_did
+            )
+
+        try:
+            task: Task = await self.storage.submit_task(
+                context_id, message, caller_did=caller_did
+            )
+        except ReferenceLimitError:
+            # Its message states the limit and is safe to return as is.
+            raise
+        except ValueError as exc:
+            # Only storage refusals map to a client error; a ValueError from
+            # anything later (e.g. the scheduler) keeps its normal handling.
+            raise StorageRejectedError() from exc
+
+        scheduler_params: TaskSendParams = TaskSendParams(
+            task_id=task["id"],
+            context_id=context_id,
+            message=message,
+        )
+
+        if history_length := config.get("history_length"):
+            scheduler_params["history_length"] = history_length
+
+        if push_config and self.push_manager:
+            # register_push_config ignores the config (with a warning) when
+            # push notifications are off for this agent.
+            is_long_running = config.get("long_running", False)
+            try:
+                await self.push_manager.register_push_config(
+                    task["id"], push_config, persist=is_long_running
+                )
+            except (InvalidPushConfigError, WebhookBusyError) as exc:
+                # Normally validated above, so this only happens when push
+                # support changed in between. The task is already stored:
+                # run it without push.
+                logger.warning(
+                    f"Push notification config for task {task['id']} to "
+                    f"{describe_destination(push_config)} rejected after submit: "
+                    f"{shown_for_log(str(exc))}"
+                )
+
         if payment_context is not None:
             scheduler_params["payment_context"] = payment_context
         await self.scheduler.run_task(scheduler_params)
         return task, context_id
+
+    @staticmethod
+    def _push_config_of(request: Mapping[str, Any]) -> Any:
+        """Return the request's push config (or an empty URL) for log text."""
+        params = request.get("params") or {}
+        configuration = params.get("configuration") or {}
+        return configuration.get("push_notification_config") or ""
+
+    def _rejected_by_storage(self, request_id: Any, exc: BaseException) -> Any:
+        """Log a storage ``ValueError`` briefly; return a fixed invalid-params error."""
+        logger.warning(
+            f"Message rejected by storage: {type(exc).__name__}: "
+            f"{shown_for_log(str(exc))}"
+        )
+        return self.error_response_creator(
+            SendMessageResponse,
+            request_id,
+            InvalidParamsError,
+            STORAGE_REJECTED_MESSAGE,
+            INVALID_PARAMS_CODE,
+        )
 
     @staticmethod
     def _to_jsonable(value: Any) -> Any:
@@ -210,6 +303,14 @@ class MessageHandlers:
             task, _ = await self._submit_and_schedule_task(
                 request["params"], caller_did=caller_did
             )
+        except ReferenceLimitError as exc:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                f"Invalid params: {exc}",
+                INVALID_PARAMS_CODE,
+            )
         except MalformedContextIdError as exc:
             return self.error_response_creator(
                 SendMessageResponse,
@@ -225,6 +326,32 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
+            )
+        except InvalidPushConfigError as exc:
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
+            )
+        except StorageRejectedError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
         return SendMessageResponse(jsonrpc="2.0", id=request["id"], result=task)
 
     @trace_task_operation("stream_message")
@@ -247,6 +374,14 @@ class MessageHandlers:
             task, context_id = await self._submit_and_schedule_task(
                 request["params"], caller_did=caller_did
             )
+        except ReferenceLimitError as exc:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                f"Invalid params: {exc}",
+                INVALID_PARAMS_CODE,
+            )
         except MalformedContextIdError as exc:
             return self.error_response_creator(
                 SendMessageResponse,
@@ -262,6 +397,32 @@ class MessageHandlers:
                 ContextNotFoundError,
                 "Context not found",
             )
+        except WebhookBusyError:
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InternalError,
+                WEBHOOK_BUSY_MESSAGE,
+                WEBHOOK_BUSY_CODE,
+            )
+        except InvalidPushConfigError as exc:
+            logger.warning(
+                "Rejected push notification config to "
+                f"{describe_destination(self._push_config_of(request))}: "
+                f"{shown_for_log(str(exc))}"
+            )
+            return self.error_response_creator(
+                SendMessageResponse,
+                request["id"],
+                InvalidParamsError,
+                INVALID_PUSH_CONFIG_MESSAGE,
+                INVALID_PARAMS_CODE,
+            )
+        except StorageRejectedError as exc:
+            # Storage refusals (for example, continuing a task that already
+            # reached a terminal state). Their text can carry IDs or backend
+            # detail, so the client gets one fixed message.
+            return self._rejected_by_storage(request["id"], exc.__cause__ or exc)
 
         async def stream_generator():
             """Stream task status and artifact events from storage updates."""
@@ -275,6 +436,26 @@ class MessageHandlers:
                 0.0,
             )
             terminal_states = app_settings.agent.terminal_states
+
+            def new_artifact_events(current_task: Task) -> list[dict[str, Any]]:
+                """Build artifact-update events for artifacts not yet streamed."""
+                events = []
+                for artifact in current_task.get("artifacts", []):
+                    artifact_id = str(artifact["artifact_id"])
+                    if artifact_id in seen_artifact_ids:
+                        continue
+                    seen_artifact_ids.add(artifact_id)
+                    events.append(
+                        {
+                            "kind": "artifact-update",
+                            "task_id": str(task["id"]),
+                            "context_id": str(context_id),
+                            "artifact": artifact,
+                            "append": artifact.get("append", False),
+                            "last_chunk": artifact.get("last_chunk", False),
+                        }
+                    )
+                return events
 
             submitted_event = {
                 "kind": "status-update",
@@ -310,32 +491,30 @@ class MessageHandlers:
                         return
 
                     status = loaded_task["status"]["state"]
+                    status_event = None
                     if status != seen_status:
                         status_event = {
                             "kind": "status-update",
                             "task_id": str(task["id"]),
                             "context_id": str(context_id),
                             "status": loaded_task["status"],
-                            "final": status in app_settings.agent.terminal_states,
+                            "final": status in terminal_states,
                         }
-                        yield self._sse_event(status_event)
                         seen_status = status
 
-                    for artifact in loaded_task.get("artifacts", []):
-                        artifact_id = str(artifact["artifact_id"])
-                        if artifact_id in seen_artifact_ids:
-                            continue
-                        seen_artifact_ids.add(artifact_id)
+                    # A status that ends the stream (terminal, or paused for
+                    # input/auth) goes out after this poll's artifacts, so the
+                    # `final: true` event is always the last one a client reads.
+                    # A non-ending status (e.g. working) still precedes them.
+                    ends_stream = status in terminal_states or status in PAUSED_STATES
+                    if status_event is not None and not ends_stream:
+                        yield self._sse_event(status_event)
 
-                        artifact_event = {
-                            "kind": "artifact-update",
-                            "task_id": str(task["id"]),
-                            "context_id": str(context_id),
-                            "artifact": artifact,
-                            "append": artifact.get("append", False),
-                            "last_chunk": artifact.get("last_chunk", False),
-                        }
+                    for artifact_event in new_artifact_events(loaded_task):
                         yield self._sse_event(artifact_event)
+
+                    if status_event is not None and ends_stream:
+                        yield self._sse_event(status_event)
 
                     if status in terminal_states:
                         return
@@ -347,15 +526,24 @@ class MessageHandlers:
                         if latest_task:
                             latest_status = latest_task["status"]["state"]
                             if latest_status != seen_status:
-                                yield self._sse_event(
+                                is_final = latest_status in terminal_states
+                                latest_status_event = self._sse_event(
                                     {
                                         "kind": "status-update",
                                         "task_id": str(task["id"]),
                                         "context_id": str(context_id),
                                         "status": latest_task["status"],
-                                        "final": latest_status in terminal_states,
+                                        "final": is_final,
                                     }
                                 )
+                                # Same rule as the main loop: a final status
+                                # follows the artifacts, any other precedes them.
+                                if not is_final:
+                                    yield latest_status_event
+                                for artifact_event in new_artifact_events(latest_task):
+                                    yield self._sse_event(artifact_event)
+                                if is_final:
+                                    yield latest_status_event
                                 seen_status = latest_status
                                 if latest_status in terminal_states:
                                     return

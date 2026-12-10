@@ -21,6 +21,7 @@ from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket
 
 from bindu.auth.hydra.client import HydraClient
+from bindu.common.protocol.types import InvalidTokenError
 from bindu.utils.logging import get_logger
 from bindu.server.endpoints.utils import extract_error_fields, jsonrpc_error
 from bindu.utils.did import (
@@ -387,13 +388,19 @@ class HydraMiddleware(AuthMiddleware):
             user_info = self._extract_user_info(token_payload)
         except Exception as e:
             logger.error(f"Failed to extract user info for {path}: {e}")
-            from bindu.common.protocol.types import InvalidTokenError
+            await self._send_error(scope, receive, send, InvalidTokenError, 401)
+            return
 
+        # Fail closed on a token without a client_id. Downstream, an empty
+        # client_id becomes caller_did=None, which is the anonymous principal:
+        # it would see every row in tasks/list and contexts/list.
+        client_did = user_info.get("client_id")
+        if not isinstance(client_did, str) or not client_did.strip():
+            logger.warning(f"Rejecting token without client_id for {path}")
             await self._send_error(scope, receive, send, InvalidTokenError, 401)
             return
 
         # --- LAYER 2: ASGI Safe DID Verification ---
-        client_did = user_info.get("client_id")
         if scope["type"] == "http" and client_did and client_did.startswith("did:"):
             is_valid, signature_info, receive = await self._verify_did_signature_asgi(
                 receive, client_did, conn.headers

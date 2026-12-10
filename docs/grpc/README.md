@@ -72,11 +72,18 @@ Start the gRPC server and verify it's alive:
 ```bash
 uv run bindu serve --grpc
 
-# In another terminal:
-grpcurl -plaintext localhost:3774 list
-# → bindu.grpc.AgentHandler
-# → bindu.grpc.BinduService
+# In another terminal. The core does not enable gRPC reflection, so pass
+# the proto file. A heartbeat for an unknown agent proves the port answers:
+grpcurl -plaintext -emit-defaults \
+  -proto proto/agent_handler.proto \
+  -import-path proto \
+  -d '{"agent_id": "probe", "timestamp": 0}' \
+  127.0.0.1:3774 bindu.grpc.BinduService.Heartbeat
+
+# → {"acknowledged": false, "serverTimestamp": "..."}
 ```
+
+The core's port serves only `BinduService`. `AgentHandler` runs inside each SDK, on the callback port that SDK registers. If you started the core with `GRPC__TOKEN`, add `-H "authorization: Bearer $GRPC__TOKEN"` to every call.
 
 Register an agent from grpcurl:
 
@@ -87,9 +94,9 @@ grpcurl -plaintext -emit-defaults \
   -d '{
     "config_json": "{\"author\":\"test@example.com\",\"name\":\"test-agent\",\"description\":\"Test\",\"deployment\":{\"url\":\"http://localhost:3773\",\"expose\":true}}",
     "skills": [],
-    "grpc_callback_address": "localhost:50052"
+    "grpc_callback_address": "127.0.0.1:50052"
   }' \
-  localhost:3774 bindu.grpc.BinduService.RegisterAgent
+  127.0.0.1:3774 bindu.grpc.BinduService.RegisterAgent
 
 # → {"success": true, "agentId": "...", "did": "did:bindu:...", "agentUrl": "http://localhost:3773"}
 ```

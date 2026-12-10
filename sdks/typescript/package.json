@@ -7,7 +7,8 @@
   "scripts": {
     "build": "tsc",
     "generate-proto": "bash ../../scripts/generate_protos.sh typescript",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "test": "npm run build && node --test test/*.test.js"
   },
   "keywords": [
     "bindu",

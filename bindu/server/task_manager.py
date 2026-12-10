@@ -93,6 +93,7 @@ from bindu.common.protocol.types import (
     TaskFeedbackRequest,
     TaskFeedbackResponse,
 )
+from bindu.settings import app_settings
 
 from ..utils.logging import get_logger
 from .errors import MalformedContextIdError
@@ -116,6 +117,9 @@ class TaskManager:
     scheduler: Scheduler
     storage: Storage[Any]
     manifest: Any | None = None  # AgentManifest for creating workers
+    # Whether callers without an identity may use tasks/list and
+    # contexts/list. BinduApplication decides it at startup from its bind.
+    anonymous_list_allowed: bool = False
 
     _aexit_stack: AsyncExitStack | None = field(default=None, init=False)
     _workers: list[ManifestWorker] = field(default_factory=list, init=False)
@@ -146,6 +150,7 @@ class TaskManager:
                 storage=self.storage,
                 manifest=self.manifest,
                 lifecycle_notifier=self._push_manager.notify_lifecycle,
+                max_concurrent_tasks=app_settings.agent.max_concurrent_tasks,
             )
             self._workers.append(worker)
             await self._aexit_stack.enter_async_context(worker.run())
@@ -164,10 +169,13 @@ class TaskManager:
             scheduler=self.scheduler,
             storage=self.storage,
             error_response_creator=self._create_error_response,
+            anonymous_list_allowed=self.anonymous_list_allowed,
         )
         self._context_handlers = ContextHandlers(
             storage=self.storage,
             error_response_creator=self._create_error_response,
+            anonymous_list_allowed=self.anonymous_list_allowed,
+            push_manager=self._push_manager,
         )
 
         return self
@@ -181,8 +189,13 @@ class TaskManager:
         """Clean up resources and stop all components."""
         if self._aexit_stack is None:
             raise RuntimeError("TaskManager was not properly initialized.")
-        await self._aexit_stack.__aexit__(exc_type, exc_value, traceback)
-        self._aexit_stack = None
+        try:
+            await self._aexit_stack.__aexit__(exc_type, exc_value, traceback)
+        finally:
+            self._aexit_stack = None
+            # Workers have stopped; give queued final push events a short,
+            # bounded window, then drop the rest (logged as one line).
+            await self._push_manager.aclose()
 
     def _create_error_response(
         self,
@@ -344,5 +357,5 @@ class TaskManager:
     ) -> DeleteTaskPushNotificationConfigResponse:
         """Delete a push notification configuration for a task."""
         return await self._push_manager.delete_task_push_notification(
-            request, caller_did=caller_did
+            request, delete_from_storage=True, caller_did=caller_did
         )

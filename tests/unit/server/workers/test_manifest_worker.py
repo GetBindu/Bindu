@@ -1,19 +1,25 @@
 """Minimal tests for ManifestWorker."""
 
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 import pytest
 
 from bindu.common.protocol.types import Task, TaskSendParams
 from bindu.server.workers.manifest_worker import ManifestWorker
+from bindu.settings import app_settings
 
 
 class TestManifestWorker:
     """Test ManifestWorker functionality."""
 
-    def test_build_message_history_delegates_to_converter(self):
-        """Test building message history delegates to MessageConverter."""
+    def test_build_message_history_preserves_parts(self):
+        """A2A messages pass through verbatim — ``parts`` must survive.
+
+        Handlers read ``messages[-1]["parts"]`` directly (the A2A contract).
+        Flattening to {role, content} here dropped file bytes and broke every
+        file/vision handler ("No file part found in the message").
+        """
         mock_manifest = Mock()
         mock_scheduler = Mock()
         mock_storage = AsyncMock()
@@ -23,15 +29,73 @@ class TestManifestWorker:
         )
 
         messages = [
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi there"},
+            {
+                "role": "user",
+                "kind": "message",
+                "parts": [{"kind": "text", "text": "Extract this invoice"}],
+            },
+            {
+                "role": "user",
+                "kind": "message",
+                "parts": [
+                    {
+                        "kind": "file",
+                        "file": {
+                            "bytes": "JVBERi0xLjQ=",
+                            "mimeType": "application/pdf",
+                            "name": "invoice.pdf",
+                        },
+                    }
+                ],
+            },
         ]
 
-        # The method delegates to MessageConverter.to_chat_format
         result = worker.build_message_history(messages)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
 
-        # Result type depends on MessageConverter implementation
-        assert isinstance(result, list)
+        assert result == messages
+        # File bytes reach the handler untouched.
+        assert result[-1]["parts"][0]["file"]["bytes"] == "JVBERi0xLjQ="
+
+    def test_build_message_history_is_json_safe_and_isolated(self):
+        """Envelope UUIDs stringify; handler mutations can't reach the source.
+
+        The in-memory backend's list_tasks_by_context returns live stored
+        dicts, so the copy must be structural — and json.dumps(messages)
+        must work identically on every storage backend.
+        """
+        import json
+
+        mock_manifest = Mock()
+        mock_scheduler = Mock()
+        mock_storage = AsyncMock()
+
+        worker = ManifestWorker(
+            manifest=mock_manifest, scheduler=mock_scheduler, storage=mock_storage
+        )
+
+        message_id, task_id = uuid4(), uuid4()
+        messages = [
+            {
+                "role": "user",
+                "kind": "message",
+                "message_id": message_id,
+                "task_id": task_id,
+                "parts": [{"kind": "text", "text": "original"}],
+            }
+        ]
+
+        result = worker.build_message_history(messages)  # type: ignore[arg-type] # ty: ignore[invalid-argument-type]
+
+        # UUID envelope fields become strings — JSON-safe on any backend.
+        assert result[0]["message_id"] == str(message_id)
+        assert result[0]["task_id"] == str(task_id)
+        json.dumps(result)
+
+        # Nested containers are copies: mutating handler input must not
+        # touch the (potentially live-stored) source message.
+        result[0]["parts"][0]["text"] = "mutated"
+        result[0]["parts"].append({"kind": "text", "text": "injected"})
+        assert messages[0]["parts"] == [{"kind": "text", "text": "original"}]
 
     def test_build_artifacts(self):
         """Test building artifacts from result."""
@@ -194,7 +258,11 @@ class TestManifestWorker:
 
         await worker.cancel_task({"task_id": task_id})
 
-        mock_storage.update_task.assert_called_once_with(task_id, state="canceled")
+        mock_storage.update_task.assert_called_once_with(
+            task_id,
+            state="canceled",
+            expected_states=app_settings.agent.non_terminal_states,
+        )
 
     @pytest.mark.asyncio
     async def test_cancel_task_not_found(self):
@@ -246,7 +314,9 @@ class TestManifestWorker:
             "history": [{"role": "user", "content": "previous"}],
         }
 
-        mock_storage.load_task.return_value = ref_task
+        mock_storage.load_task_with_owner.side_effect = lambda tid: (
+            (ref_task, None) if tid == ref_task_id else (task, None)
+        )
 
         worker = ManifestWorker(
             manifest=mock_manifest, scheduler=mock_scheduler, storage=mock_storage
@@ -254,8 +324,8 @@ class TestManifestWorker:
 
         history = await worker._build_complete_message_history(task)
 
-        assert isinstance(history, list)
-        mock_storage.load_task.assert_called()
+        assert [m["content"] for m in history] == ["previous", "test"]
+        mock_storage.load_task_with_owner.assert_called_with(ref_task_id)
 
     @pytest.mark.asyncio
     async def test_build_complete_message_history_without_references(self):
@@ -687,6 +757,14 @@ class TestManifestWorker:
             await worker.run_task(params)
 
         mock_manifest.run.assert_called_once()
+        # The injected system prompt must be A2A-shaped like the rest of the
+        # history — one uniform contract, every message has `parts`.
+        sent_history = mock_manifest.run.call_args[0][0]
+        assert sent_history[0] == {
+            "role": "system",
+            "kind": "message",
+            "parts": [{"kind": "text", "text": "System prompt"}],
+        }
 
     @pytest.mark.asyncio
     async def test_run_task_with_context_based_history(self):
@@ -1068,3 +1146,146 @@ class TestManifestWorker:
         assert isinstance(history, list)
         # Should not call list_tasks_by_context when disabled
         mock_storage.list_tasks_by_context.assert_not_called()
+
+
+class TestReferencedHistoryOwnership:
+    """Explicit references only contribute history from same-owner tasks."""
+
+    @staticmethod
+    async def _submit(storage, owner, text):
+        from bindu.common.protocol.types import Message, TextPart
+
+        ctx, tid = uuid4(), uuid4()
+        await storage.submit_task(
+            ctx,
+            Message(
+                message_id=uuid4(),
+                task_id=tid,
+                context_id=ctx,
+                kind="message",
+                role="user",
+                parts=[TextPart(kind="text", text=text)],
+            ),
+            caller_did=owner,
+        )
+        return tid
+
+    @staticmethod
+    def _texts(history):
+        return [m["parts"][0]["text"] for m in history]
+
+    @staticmethod
+    def _worker(storage):
+        return ManifestWorker(manifest=Mock(), scheduler=Mock(), storage=storage)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["did:a", None])
+    async def test_reference_with_other_owner_skipped(self, owner):
+        from unittest.mock import patch
+
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        own = await self._submit(storage, owner, "own")
+        other = await self._submit(storage, "did:b", "other")
+        current = await self._submit(storage, owner, "current")
+        task = await storage.load_task(current)
+        assert task is not None
+        task["history"][0]["reference_task_ids"] = [other, own]
+
+        with patch("bindu.server.workers.manifest_worker.logger") as log:
+            history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["own", "current"]
+        log.warning.assert_called_once()
+        assert log.warning.call_args.kwargs["extra"] == {
+            "task_id": str(current),
+            "reference_task_id": str(other),
+        }
+
+    @pytest.mark.asyncio
+    async def test_each_reference_loaded_once_and_missing_skipped(self):
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        ref = await self._submit(storage, "did:a", "ref")
+        current = await self._submit(storage, "did:a", "current")
+        missing = uuid4()
+        task = await storage.load_task(current)
+        assert task is not None
+        cast(Any, task["history"][0])["reference_task_ids"] = [
+            ref,
+            str(ref),
+            missing,
+            ref,
+        ]
+
+        load_spy = AsyncMock(wraps=storage.load_task_with_owner)
+        setattr(storage, "load_task_with_owner", load_spy)
+
+        history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["ref", "current"]
+        loaded = [c.args[0] for c in load_spy.call_args_list]
+        assert loaded.count(ref) == 1
+        assert loaded.count(missing) == 1
+
+    @pytest.mark.asyncio
+    async def test_vanished_current_task_uses_no_references(self):
+        """With the current task gone its owner is unknown, so even a
+        reference that would match in dev mode (None == None) is dropped."""
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        ref = await self._submit(storage, None, "ref")
+        gone = cast(
+            Task,
+            {
+                "id": uuid4(),
+                "context_id": uuid4(),
+                "kind": "task",
+                "status": {"state": "working", "timestamp": "2024-01-01T00:00:00Z"},
+                "history": [
+                    {
+                        "message_id": uuid4(),
+                        "kind": "message",
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "current"}],
+                        "reference_task_ids": [ref],
+                    }
+                ],
+            },
+        )
+
+        load_spy = AsyncMock(wraps=storage.load_task_with_owner)
+        setattr(storage, "load_task_with_owner", load_spy)
+
+        history = await self._worker(storage)._build_complete_message_history(gone)
+
+        assert self._texts(history) == ["current"]
+        assert ref not in [c.args[0] for c in load_spy.call_args_list]
+
+    @pytest.mark.asyncio
+    async def test_owner_read_with_the_same_row_as_history(self):
+        """A reference deleted and re-created by another owner between two
+        reads must not pair the old owner's history with the new owner.
+
+        Separate ``load_task`` / ``get_task_owner`` calls are made to
+        disagree here; the worker must use only the combined read.
+        """
+        from bindu.server.storage.memory_storage import InMemoryStorage
+
+        storage = InMemoryStorage()
+        victim_ref = await self._submit(storage, "did:victim", "victim secret")
+        current = await self._submit(storage, "did:attacker", "current")
+        task = await storage.load_task(current)
+        assert task is not None
+        task["history"][0]["reference_task_ids"] = [victim_ref]
+
+        # The separate getters describe a row swap: the victim's history, but
+        # the attacker as owner (as if the id had been re-used in between).
+        setattr(storage, "get_task_owner", AsyncMock(return_value="did:attacker"))
+
+        history = await self._worker(storage)._build_complete_message_history(task)
+
+        assert self._texts(history) == ["current"]

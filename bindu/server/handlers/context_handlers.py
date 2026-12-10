@@ -26,9 +26,13 @@ from bindu.common.protocol.types import (
     ListContextsResponse,
 )
 
+from bindu.utils.logging import get_logger
 from bindu.utils.task_telemetry import trace_context_operation
 
+from bindu.server.handlers.task_handlers import anonymous_list_refusal
 from bindu.server.storage import Storage
+
+logger = get_logger("bindu.server.handlers.context_handlers")
 
 
 @dataclass
@@ -37,8 +41,11 @@ class ContextHandlers:
 
     storage: Storage[Any]
     error_response_creator: Any = None
+    # Whether a caller without an identity may list contexts. The
+    # application decides this once at startup from its bind URL.
+    anonymous_list_allowed: bool = False
+    push_manager: Any | None = None
 
-    @trace_context_operation("list_contexts")
     async def list_contexts(
         self,
         request: ListContextsRequest,
@@ -47,9 +54,26 @@ class ContextHandlers:
         """List contexts owned by the caller.
 
         When ``caller_did`` is non-None, storage filters by the owner index so
-        only the caller's contexts are returned. Unfiltered when None (auth
-        disabled).
+        only the caller's contexts are returned. A caller with no identity
+        would see every caller's contexts, so the call is refused unless
+        ``anonymous_list_allowed`` is set. The refusal is checked outside the
+        traced operation, so it is not counted as a successful list.
         """
+        if caller_did is None and not self.anonymous_list_allowed:
+            return anonymous_list_refusal(
+                self.error_response_creator,
+                ListContextsResponse,
+                request["id"],
+                "contexts/list",
+            )
+        return await self._list_contexts(request, caller_did=caller_did)
+
+    @trace_context_operation("list_contexts")
+    async def _list_contexts(
+        self,
+        request: ListContextsRequest,
+        caller_did: str | None = None,
+    ) -> ListContextsResponse:
         # Support both 'length' and 'history_length' for backwards compatibility
         params = request.get("params", {})
         length = params.get("length") or params.get("history_length")
@@ -92,12 +116,27 @@ class ContextHandlers:
             )
 
         try:
-            await self.storage.clear_context(context_id)
+            removed = await self.storage.clear_context(context_id)
         except ValueError as e:
             # Context not found (e.g. in-memory impl raises for missing ID)
             return self.error_response_creator(
                 ClearContextsResponse, request["id"], ContextNotFoundError, str(e)
             )
+
+        # Cleared tasks lose their webhooks too: config, stored copy, queue.
+        # The IDs come from the deletion itself, so a task submitted while
+        # the context was being cleared is covered too.
+        # The tasks are already gone, so a failure here doesn't fail the
+        # clear: it is logged, and the other tasks are still forgotten.
+        if self.push_manager is not None:
+            for task_id in removed or []:
+                try:
+                    await self.push_manager.forget_task(task_id)
+                except Exception as exc:  # noqa: BLE001 - logged, cleanup continues
+                    logger.warning(
+                        f"Could not remove the stored webhook of cleared task "
+                        f"{task_id}: {type(exc).__name__}"
+                    )
 
         # The declared response type is `JSONRPCResponse[Context, ...]` but
         # this endpoint returns a simple success message rather than a Context

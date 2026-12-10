@@ -4,6 +4,7 @@ This module provides utilities for starting uvicorn servers with proper
 signal handling and graceful shutdown.
 """
 
+import logging
 import signal
 import sys
 import threading
@@ -14,6 +15,51 @@ import uvicorn
 from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.utils.server_runner")
+
+_PAYMENT_STATUS_PREFIX = "/api/payment-status/"
+_PAYMENT_CAPTURE_SUFFIXES = ("/payment-capture", "/payment-capture/")
+
+
+class PaymentPathRedactor(logging.Filter):
+    """Redact payment identifiers from uvicorn access-log lines.
+
+    uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the path and query string
+    as the third argument. For ``/payment-capture`` the query string (session
+    id and the signed payment payload) is replaced; for
+    ``/api/payment-status/<id>`` the id segment is. Both match under a mount
+    prefix or ``root_path`` too (``/agent/payment-capture?...``), since
+    uvicorn logs the full path.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Rewrite the path argument of a matching record; never drop records."""
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 3:
+            return True
+        path = args[2]
+        if not isinstance(path, str):
+            return True
+        route, _, query = path.partition("?")
+        status_at = route.find(_PAYMENT_STATUS_PREFIX)
+        if status_at >= 0:
+            redacted = route[: status_at + len(_PAYMENT_STATUS_PREFIX)] + "[redacted]"
+        elif route.endswith(_PAYMENT_CAPTURE_SUFFIXES) and query:
+            redacted = route + "?[redacted]"
+        else:
+            return True
+        record.args = (*args[:2], redacted, *args[3:])
+        return True
+
+
+def install_access_log_redaction() -> None:
+    """Attach ``PaymentPathRedactor`` to the ``uvicorn.access`` logger once.
+
+    A logger-level filter survives uvicorn's own ``dictConfig`` call at
+    startup, which replaces handlers but keeps filters.
+    """
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, PaymentPathRedactor) for f in access_logger.filters):
+        access_logger.addFilter(PaymentPathRedactor())
 
 
 def setup_signal_handlers() -> None:
@@ -66,6 +112,7 @@ def run_server(
     """
     # Setup signal handlers (skips automatically if not in main thread)
     setup_signal_handlers()
+    install_access_log_redaction()
 
     scheme = "https" if ssl_kwargs else "http"
     if display_info:

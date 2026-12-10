@@ -24,6 +24,28 @@ UUID_PATTERN = re.compile(
 )
 NUMERIC_ID_PATTERN = re.compile(r"/\d+")
 
+# Routes with an id in the path, mapped to a fixed label. Labels are public
+# on /metrics, and a payment session id is enough to act on that session,
+# so the id never becomes part of a label. Anything under these prefixes
+# collapses, which also bounds label cardinality.
+_PATH_ID_ROUTES = (
+    (re.compile(r"^/api/payment-status/"), "/api/payment-status/{id}"),
+    (
+        re.compile(r"^/agent/skills/[^/]+/documentation/?$"),
+        "/agent/skills/{id}/documentation",
+    ),
+    (re.compile(r"^/agent/skills/."), "/agent/skills/{id}"),
+)
+
+
+def endpoint_label(path: str) -> str:
+    """Metrics label for a request path, with ids replaced by placeholders."""
+    for pattern, label in _PATH_ID_ROUTES:
+        if pattern.match(path):
+            return label
+    path = UUID_PATTERN.sub("/:id", path)
+    return NUMERIC_ID_PATTERN.sub("/:id", path)
+
 
 class MetricsMiddleware(BaseHTTPMiddleware):
     """Middleware to track HTTP request metrics for Prometheus."""
@@ -76,11 +98,9 @@ class MetricsMiddleware(BaseHTTPMiddleware):
             # Record metrics
             try:
                 method = request.method
-                # Sanitize endpoint to avoid high cardinality
-                # Replace UUIDs and numeric IDs with placeholders
-                endpoint = request.url.path
-                endpoint = UUID_PATTERN.sub("/:id", endpoint)
-                endpoint = NUMERIC_ID_PATTERN.sub("/:id", endpoint)
+                # Replace ids with placeholders: keeps them out of the
+                # public output and bounds label cardinality.
+                endpoint = endpoint_label(request.url.path)
 
                 status = str(response.status_code)
 

@@ -3,12 +3,14 @@
 This module defines the configuration settings for the application using pydantic models.
 """
 
+import ipaddress
+import json
 import re
 
 from pydantic import Field, computed_field, BaseModel, HttpUrl, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AliasChoices
-from typing import Literal
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic import AliasChoices, SecretStr
+from typing import Annotated, Literal
 
 
 class ExtraNetwork(BaseModel):
@@ -283,7 +285,10 @@ class LoggingSettings(BaseSettings):
 
     # Rich Console Settings
     traceback_width: int = 120
-    show_locals: bool = True
+    # LOGGING__SHOW_LOCALS=true prints every local variable's value in
+    # uncaught-exception tracebacks, including secrets such as tokens and key
+    # passwords. Unsafe outside local debugging; leave it off in deployments.
+    show_locals: bool = False
 
 
 class ObservabilitySettings(BaseSettings):
@@ -374,11 +379,45 @@ class X402Settings(BaseSettings):
     extension_uri: str = "https://github.com/google-a2a/a2a-x402/v0.1"
 
     # Protected methods that require payment
-    # Similar to auth's public_endpoints, this defines which JSON-RPC methods need payment
+    # Similar to auth's public_endpoints, this defines which JSON-RPC methods need payment.
+    # Every method that creates or runs a task must be listed: message/stream runs
+    # the same task as message/send and returns the same output over SSE.
+    # To make streaming free, set X402__PROTECTED_METHODS='["message/send"]'.
+    # Names must match exactly, and only task-creating methods may be listed;
+    # anything else is refused when settings load (see the validator below).
     protected_methods: list[str] = [
         "message/send",  # Creating new tasks requires payment
-        # "message/stream",  # Uncomment if streaming should require payment
+        "message/stream",  # Same task as message/send, delivered over SSE
     ]
+
+    @field_validator("protected_methods")
+    @classmethod
+    def _only_task_creating_methods(cls, value: list[str]) -> list[str]:
+        """Refuse entries that would charge nothing or never settle.
+
+        A name that is not an exact JSON-RPC method (case and spaces count)
+        protects nothing. A method that does not run a task cannot be settled,
+        because settlement happens when the task runs: its payment would be
+        verified, its authorization used up, and never collected.
+        """
+        handlers: dict[str, str] = AgentSettings.model_fields["method_handlers"].default
+        unknown = [m for m in value if m not in handlers]
+        if unknown:
+            raise ValueError(
+                f"X402__PROTECTED_METHODS lists unknown JSON-RPC method(s) {unknown!r}. "
+                f"Names must match exactly; known methods: {sorted(handlers)}"
+            )
+        chargeable = {
+            m for m, h in handlers.items() if h in ("send_message", "stream_message")
+        }
+        not_chargeable = [m for m in value if m not in chargeable]
+        if not_chargeable:
+            raise ValueError(
+                f"X402__PROTECTED_METHODS lists {not_chargeable!r}, which do not run a "
+                f"task, so a payment for them would never be settled. Only "
+                f"{sorted(chargeable)} can be charged."
+            )
+        return value
 
     # Metadata keys
     meta_status_key: str = "x402.payment.status"
@@ -467,6 +506,24 @@ class AgentSettings(BaseSettings):
             "canceled",  # Canceled by user
             "rejected",  # Rejected by agent
         }
+    )
+
+    # Worker Concurrency (env: AGENT__MAX_CONCURRENT_TASKS)
+    max_concurrent_tasks: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Maximum tasks a worker executes concurrently, per agent process. "
+            "1 (default) keeps strict serial execution. Tasks sharing a "
+            "context_id are always serialized in arrival order regardless of "
+            "this cap, so context-history agents stay correct. Cross-context "
+            "start order can differ from global submission order once "
+            "same-context tasks queue. Synchronous (def) handlers execute on "
+            "the event loop and never overlap, whatever the cap — only async "
+            "handlers benefit. The cap, context locks, and cancel interrupts "
+            "are per-process: replicas sharing one Redis queue are not "
+            "coordinated. See docs/worker-concurrency.md."
+        ),
     )
 
     # message/stream polling behavior
@@ -561,6 +618,51 @@ CRITICAL
     enable_structured_responses: bool = True
 
 
+class NotificationSettings(BaseSettings):
+    """Push notification (webhook) settings."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="NOTIFICATIONS__",
+        extra="allow",
+    )
+
+    # Internal networks that client-supplied webhooks may reach. By default a
+    # webhook from a client (message/send, tasks/pushNotificationConfig/set)
+    # may only point at public addresses: loopback, private, CGNAT and other
+    # non-global ranges are refused, at registration and on every delivery.
+    # List CIDRs here to allow some, e.g. a receiver on your private network:
+    #   NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS=10.20.0.0/16,192.168.1.10/32
+    # Cloud metadata addresses are refused whatever this says. The operator's
+    # own global webhook (WEBHOOK_URL / global_webhook_url) is not affected.
+    allowed_webhook_networks: Annotated[list[str], NoDecode] = []
+
+    @field_validator("allowed_webhook_networks", mode="before")
+    @classmethod
+    def _parse_networks(cls, value: object) -> object:
+        """Accept a comma-separated string or a JSON list; check each CIDR."""
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("["):
+                value = json.loads(text)
+            else:
+                value = [part for part in text.split(",") if part.strip()]
+        if not isinstance(value, list):
+            return value
+        networks = []
+        for item in value:
+            try:
+                networks.append(
+                    str(ipaddress.ip_network(str(item).strip(), strict=False))
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS: {item!r} is not a "
+                    "network (use CIDR form such as 10.0.0.0/8)"
+                ) from exc
+        return networks
+
+
 class AuthSettings(BaseSettings):
     """Authentication and authorization configuration settings.
 
@@ -575,6 +677,11 @@ class AuthSettings(BaseSettings):
 
     # Enable/disable authentication
     enabled: bool = False
+
+    # Let anonymous callers use tasks/list and contexts/list on an agent
+    # bound beyond loopback. Without an identity those calls return every
+    # caller's rows, so they are refused there unless this is true.
+    allow_anonymous_list: bool = False
 
     # Authentication provider
     provider: str = "hydra"
@@ -1154,10 +1261,30 @@ class GrpcSettings(BaseSettings):
         description="Enable gRPC server for language-agnostic SDK support",
     )
 
-    # gRPC server bind address
+    # gRPC server bind address. Loopback by default: the registration port
+    # lets a caller create agents and pick their DID key folder, so it must
+    # not be reachable from the network unless the operator opts in.
     host: str = Field(
-        default="0.0.0.0",
-        description="Host to bind the gRPC server to",
+        default="127.0.0.1",
+        description="Host to bind the gRPC server to (default: loopback only)",
+    )
+
+    # Shared bearer token for BinduService (RegisterAgent, Heartbeat,
+    # UnregisterAgent). When set, every call must carry
+    # ``authorization: Bearer <token>`` metadata. Optional on a loopback bind;
+    # required (at least 32 characters) on any other bind unless
+    # ``allow_insecure`` is set. Surrounding whitespace is ignored, and a
+    # blank value counts as unset. SecretStr keeps it out of reprs and logs.
+    token: SecretStr | None = Field(
+        default=None,
+        description="Bearer token required on every BinduService call",
+    )
+
+    # Escape hatch: start on a non-loopback host without a token. The server
+    # logs a loud warning at startup. Only for networks you fully control.
+    allow_insecure: bool = Field(
+        default=False,
+        description="Allow a non-loopback bind without GRPC__TOKEN (unsafe)",
     )
 
     # gRPC server port (separate from HTTP port 3773)
@@ -1182,6 +1309,21 @@ class GrpcSettings(BaseSettings):
     handler_timeout: float = Field(
         default=30.0,
         description="Timeout in seconds for calling SDK's HandleMessages",
+    )
+
+    # How long RegisterAgent waits for the agent's HTTP server to finish
+    # starting (bind + application startup) before failing the registration.
+    agent_server_startup_timeout: float = Field(
+        default=30.0,
+        gt=0,
+        description="Seconds to wait for an agent's HTTP server to start",
+    )
+
+    # How long stopping an agent's HTTP server may take before it is forced.
+    agent_server_stop_timeout: float = Field(
+        default=10.0,
+        gt=0,
+        description="Seconds for an agent's HTTP server to exit before it is forced",
     )
 
     # Health check interval for registered agents (seconds)
@@ -1209,6 +1351,7 @@ class Settings(BaseSettings):
     observability: ObservabilitySettings = ObservabilitySettings()
     x402: X402Settings = X402Settings()
     agent: AgentSettings = AgentSettings()
+    notifications: NotificationSettings = NotificationSettings()
     auth: AuthSettings = AuthSettings()
     hydra: HydraSettings = HydraSettings()
     mtls: MTLSSettings = MTLSSettings()

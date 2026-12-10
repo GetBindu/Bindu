@@ -96,6 +96,37 @@ Sometimes you want options — maybe you'll take USDC on Base, OR a small amount
 
 When a caller is unpaid, your agent's 402 response includes both options and they pick one. Same code, just more flexibility for the caller.
 
+## Streaming is paid too
+
+Your agent answers on two methods. `message/send` returns the finished task in one response. `message/stream` runs the *same* task, through the same worker and the same handler, and pushes the status updates and the result to the caller over Server-Sent Events as they happen. The caller gets exactly the same output either way, so it costs exactly the same.
+
+That's why both methods are on the paid list out of the box:
+
+```python
+# bindu/settings.py — X402Settings
+protected_methods: list[str] = ["message/send", "message/stream"]
+```
+
+If your agent charges 0.01 USDC, a caller who opens a stream without an `X-PAYMENT` header gets the same 402 as a caller who uses `message/send`. No task is created and your handler never runs. With a valid payment, the stream opens, Bindu settles the payment once before your handler runs, and the receipt lands in `task.metadata["x402.payment.receipts"]`, just like a `message/send` task.
+
+One payment buys one message, whichever method carries it. Every `message/send` or `message/stream` call needs its own fresh authorization, and that includes follow-ups: if your agent answers with `input-required` and the caller replies to continue the same task, the reply is a new message and needs a new payment. An authorization the caller already spent on `message/send` can't be reused to open a stream, and the reverse is also blocked. The second request gets `"Payment nonce already used (replay)"`.
+
+Reading results back is never charged. `tasks/get`, `tasks/list` and `contexts/list` stay free, so a caller who paid can poll as often as they like. Control methods are free too: `tasks/cancel`, `contexts/clear`, `tasks/feedback` and the push-notification config methods.
+
+Be clear about what that means. x402 decides who can *run* your agent, not who can *read* what it produced. With authentication off, anyone who can reach your agent and knows a task's id can call `tasks/get` and read its result, paid or not. (`tasks/list` and `contexts/list` refuse callers without an identity unless the agent is bound to loopback or you set `AUTH__ALLOW_ANONYMOUS_LIST=true`; with that set, they return every caller's tasks.) If your output is worth charging for, turn authentication on as well, so only callers you have given credentials to can read results. See [`docs/AUTHENTICATION.md`](./AUTHENTICATION.md).
+
+**Want streaming to be free?** Maybe you want to show off your agent live and only charge for the plain request. Set the list yourself with an environment variable:
+
+```bash
+X402__PROTECTED_METHODS='["message/send"]'
+```
+
+Do this only if you mean it. Your agent then runs `message/stream` requests without payment and returns the full output, so it only makes sense when that output is something you are happy to give away. Bindu logs a warning for each task-running method you leave off the list, so the choice shows up in your logs.
+
+Bindu checks the list when the agent starts. An empty list is refused while your agent has an `execution_cost`: to turn payments off, remove `execution_cost` instead. Names must match exactly: `"Message/Send"` or `" message/stream "` (with spaces) stop the agent from starting, with an error, instead of quietly charging nothing. Only `message/send` and `message/stream` can be on the list, because they are the only methods that run a task, and settlement happens when the task runs. Putting `tasks/get` on the list is refused too: the payment would be verified and used up, but never settled.
+
+> **Upgrading?** `message/stream` is now on the default paid list. Streaming callers need to send `X-PAYMENT` on `message/stream`, the same way they do on `message/send`. If you want streaming to stay free, set the variable above.
+
 ## Going beyond Base (SKALE, Polygon, anything else)
 
 Out of the box, Bindu's underlying x402 library only knows about Base mainnet and Base Sepolia. That's because Base is where Coinbase runs the default facilitator, and the SDK ships the asset info for Base USDC baked in.
@@ -435,6 +466,59 @@ Before you ship anything that actually charges money, point your agent at a real
 
 If you want to write code that produces a real (not fake) EIP-3009 authorization for testing, look at [`examples/hermes_agent/call.py`](../examples/hermes_agent/call.py) — it targets Base Sepolia, but the same signing flow works on any EVM chain.
 
+## Letting a person pay from a browser
+
+Sometimes the caller isn't the one with the wallet. Your script, or another agent, needs a payment, and a person with MetaMask has to make it. Bindu has a small flow for that: you start a payment session, send the person a link, and pick up the signed payment when they're done.
+
+**1. Start a session.**
+
+```bash
+curl -s -X POST https://agent.example.com/api/start-payment-session
+```
+
+```json
+{
+  "session_id": "Xq3…",
+  "poll_token": "b7F…",
+  "browser_url": "https://agent.example.com/payment-capture?session_id=Xq3…",
+  "expires_at": "2026-04-19T18:05:00+00:00",
+  "status": "pending"
+}
+```
+
+You get two values that do different jobs. `browser_url` is for the person who pays — send it to them. `poll_token` is for you, and only you: it's the only way to read the payment back, it's shown only in this response, and it never appears in the link. Treat it like a password.
+
+**2. The person pays.** They open the link, connect a wallet, and sign. The page sends the signed payment back to Bindu, and Bindu checks it before keeping it: it has to pay your agent's price, to your wallet, on your network, inside its validity window, and be signed by the wallet it claims to come from. Anything else is refused and the session simply stays pending, so a wrong or forged payment can't spoil it for the real payer. Once a session holds a payment, a different payment sent to the same link is turned away with "this payment link has already been used", so nobody is told they paid when they didn't.
+
+A signed payment doesn't last as long as the session. The paywall signs it for your agent's payment timeout, 60 seconds by default, and the facilitator refuses it after that. So once the payment's `validBefore` is 6 seconds away, Bindu drops it: `status` goes back to `pending`, the status call stops returning the stale `payment_token`, and the person can open the same link and pay again. Use `wait=true` and send the token on `message/send` as soon as you get it.
+
+Two details if you're building your own client. The page accepts the payment the way x402 clients send it — base64-encoded JSON in a `PAYMENT-SIGNATURE` or `X-PAYMENT` header — and raw JSON works too. And the signature check happens without talking to a blockchain, so it only understands ordinary wallet signatures; payments from smart-contract wallets are refused here. Those payers can send `X-PAYMENT` straight to `message/send` instead.
+
+**3. Pick up the payment.**
+
+```bash
+curl -s -H "X-Payment-Poll-Token: b7F…" \
+  "https://agent.example.com/api/payment-status/Xq3…?wait=true"
+```
+
+With `wait=true` the call holds for up to 5 minutes until the payment arrives. When `status` is `completed`, the response carries `payment_token`. Send that as the `X-PAYMENT` header on `message/send`, the same as any other x402 call; Bindu then verifies and settles it with the facilitator as usual. Without the right poll token, the status endpoint answers 404, exactly as if the session didn't exist — so if you get a 404 for a session you just created, check that you're sending the `X-Payment-Poll-Token` header.
+
+**How long things live.**
+
+| Session state | How long it lasts |
+|---|---|
+| Link not opened yet | 5 minutes from when you started the session |
+| Link opened (paid or not) | Still 5 minutes from when you started it. Opening the page doesn't add time. |
+| After you've picked up the payment | 60 seconds from the first status response that included `payment_token`. Poll again in that window and you get the same token; then the session is gone. The exception: if the payment's authorization lapses first (see above), the session reopens at that moment with its original 5-minute lifetime back, even if you only poll after the 60 seconds. |
+
+If the person opens the link after the 5 minutes are up, the page tells them it has expired and to ask for a new one. So send the link right away.
+
+**Limits.** Each client can hold 20 open sessions at once. When you hit 20, Bindu makes room by dropping your oldest session whose link nobody has opened and that is more than 60 seconds old. If there isn't one, you get `429` with a `Retry-After` telling you how many seconds to wait. Across all clients the agent holds at most 10,000 sessions (`503` with `Retry-After` beyond that).
+
+**Running behind a proxy or load balancer.** Bindu tells clients apart by the address their connection comes from (the whole /64 for IPv6). Behind a reverse proxy, Docker port-forwarding, a Kubernetes ingress or a cloud load balancer, every caller arrives from the proxy's address and shares those 20 sessions — and one busy or hostile caller can use them all up: 20 new sessions a minute is enough to keep everyone else at `429`. To limit each address separately, make sure the proxy sets `X-Forwarded-For` (most do by default) and tell uvicorn to trust it by setting `FORWARDED_ALLOW_IPS` to the proxy's address or network, for example `FORWARDED_ALLOW_IPS=10.0.0.0/8`. Out of the box Bindu trusts only `127.0.0.1`, which covers a proxy on the same machine. Don't use `FORWARDED_ALLOW_IPS=*` unless the agent can only be reached through the proxy, or anyone could claim any address.
+
+This gives each *address the proxy sees* its own limit, not each person. Callers who reach your proxy through the same NAT — an office network, a mobile carrier, a shared VPN exit — arrive with one public address, and they still share one limit of 20 sessions.
+
 ## Going to production
 
 When the mock-facilitator demo above feels obvious to you, you're almost there. The remaining work is real wallets, real money, and real verification. Here's the sequence:
@@ -470,9 +554,9 @@ That's it. Same code, same wallet, same payment shape — just real USDC on Base
 * **Test on Sepolia until you're bored of it.** The full code path on testnet is identical to mainnet. If something breaks on mainnet that worked on testnet, the problem is almost always wallet / funding / faucet related, not your code.
 * **Don't pick prices on a whim.** A penny per call sounds reasonable until you remember that an LLM call might cost you 5 cents. Math it out against your provider costs before you ship.
 * **Pay attention to the receipt.** Every settled task has `metadata["x402.payment.receipts"]` attached. That's your audit trail. If you ever need to dispute or refund, this is where you start.
-* **Each new task needs a new payment.** A finished task doesn't grant credit toward the next one. Within a single conversation, the same caller pays per task. If a task returns `"input_required"`, no new payment is needed to continue *that* task — but completing it and starting another is a fresh payment.
+* **Each message needs a new payment.** A finished task doesn't grant credit toward the next one, and neither does an unfinished one. If your agent answers with `input-required`, the caller's reply is a new `message/send` or `message/stream` call, so it needs a fresh `X-PAYMENT` like any other. Without one, the reply gets a 402. If your agent often asks follow-up questions, price each message with that in mind.
 * **Watch the facilitator.** If the facilitator goes down, your paid endpoints can't accept new requests. Either run your own, or accept the dependency consciously.
-* **Sessions expire.** A payment session — the browser flow where a caller clicks through MetaMask — expires after 60 seconds by default. Configurable.
+* **Browser payment sessions last 5 minutes.** Opening the link doesn't extend that, so send it as soon as you create it, and keep the `poll_token` to yourself. A session is removed 60 seconds after you first pick up its payment, unless the payment's authorization lapses first; then it reopens with its original lifetime. See [Letting a person pay from a browser](#letting-a-person-pay-from-a-browser).
 * **Bindu settles before it runs your agent.** Order of operations on a paid request: `/verify` (in middleware, ~100ms) → `/settle` (in the worker, ~2-5s) → your agent runs → artifact delivered. We settle *first* — before any LLM call — so a failed settlement costs you zero LLM tokens. Funds are debited on-chain before the agent does any work. Latency-wise this is a wash: settle takes 2-5s on Base, your agent typically takes 1-30s, and the user waits for the whole thing either way. This matches what [Google's A2A x402 extension](https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.2/spec.md) does for the same reason. Note that Coinbase's reference `x402-express` middleware uses the *opposite* order — that pattern is fine for fast API endpoints (sub-second) but not for agent workloads, where the verify-vs-settle gap is wide enough to drive a truck through.
 * **Work failure after a successful settle is an "orphan payment."** Because we settle first, if your agent raises mid-execution the payer has *already* been debited on-chain. x402 has no native refund primitive, so Bindu can't reverse the transfer automatically. The task ends in `failed` with `task.metadata["x402.payment.status"] = "payment-orphaned"`, and the EIP-3009 `nonce` + signed authorization + tx receipts are persisted. You — the operator — are responsible for issuing a manual USDC transfer back to the payer if you want to refund. Treat orphan payments as the rare bug they should be: each one is a hard signal that something failed inside your agent code that shouldn't have.
 
@@ -480,7 +564,11 @@ That's it. Same code, same wallet, same payment shape — just real USDC on Base
 
 * Caller gets 402 forever, never reaches the handler → check that `X-PAYMENT` is being sent. The 402 body tells you exactly what's missing.
 * `"error": "Payment verification failed"` → the facilitator said no. Either the signature is wrong, the chain is wrong, or your facilitator doesn't know the chain you're asking for. Check the agent's server logs for the underlying error.
-* `"error": "Payment nonce already used (replay)"` → the caller is sending the same authorization twice. They need to sign a fresh one for each request.
+* `"error": "Payment nonce already used (replay)"` → the caller is sending the same authorization twice. They need to sign a fresh one for each request. This includes reusing a `message/send` authorization on `message/stream`.
+* Streaming callers started getting 402 after an upgrade → `message/stream` is paid by default now. See [Streaming is paid too](#streaming-is-paid-too).
+* A request was refused after its payment was verified (for example, a 4xx from the agent, or a request that failed validation) → the caller was not charged, because settlement only happens when a task runs. But the authorization is used up: Bindu has recorded its nonce. Sign a fresh one and send the request again.
+* The agent won't start and says `X402__PROTECTED_METHODS lists unknown JSON-RPC method(s)`, `do not run a task` or `is empty` → fix the variable. See [Streaming is paid too](#streaming-is-paid-too) for what the list may hold.
+* `"error": "Payment payload nonce is malformed"` → the authorization's `nonce` must be `0x` followed by 64 hex characters (32 bytes), which is what the x402 SDK generates. Hand-built payloads usually trip this.
 * `"error": "No matching payment requirements found"` → the payment payload doesn't match anything in your `execution_cost`. Usually a network or asset mismatch.
 * Task ends in `failed` with message `Payment settlement failed; task not executed.` → verify passed but `/settle` did not, so we didn't run your agent. No LLM cost, no artifact. Look at `task.metadata` — `x402.payment.error` is the facilitator's reason; `x402_nonce`, `x402_authorization`, and `x402_network` are the fields you need if you want to ask the facilitator whether the on-chain transfer actually went through (rare facilitator-timeout / chain-confirmation race).
 * Task ends in `failed` with `metadata["x402.payment.status"] == "payment-orphaned"` → settle succeeded (the payer was debited), but your agent code raised. The tx hash is in `x402.payment.receipts`. If you want to refund the payer, issue a manual USDC transfer back to the address in `x402_authorization.from`.

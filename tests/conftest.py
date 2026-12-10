@@ -37,3 +37,21 @@ pytest_plugins = [
     "tests.fixtures.payment_fixtures",
     "tests.fixtures.mock_fixtures",
 ]
+
+
+@pytest.fixture
+def allow_test_webhook_networks(monkeypatch):
+    """Let client-supplied webhooks reach loopback and TEST-NET-3.
+
+    This is what an operator could allow with
+    NOTIFICATIONS__ALLOWED_WEBHOOK_NETWORKS. For tests whose webhook receiver is a local stub server, or a
+    203.0.113.0/24 placeholder that is never routed. By default a client's
+    webhook may only reach public addresses.
+    """
+    from bindu.settings import app_settings
+
+    monkeypatch.setattr(
+        app_settings.notifications,
+        "allowed_webhook_networks",
+        ["127.0.0.0/8", "::1/128", "203.0.113.0/24"],
+    )

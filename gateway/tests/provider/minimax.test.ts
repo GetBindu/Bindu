@@ -14,9 +14,10 @@ import { Part, toModelMessages } from "../../src/session/message"
 import { newMessageID, newSessionID, newPartID } from "../../src/session/schema"
 
 async function resolve(modelId = "minimax/", settings: Record<string, unknown> = {}) {
+  const credential = "test-key"
   const config = Config.parse({ gateway: {}, provider: {
-    minimax: { apiKey: "test-key", ...settings },
-    openrouter: { apiKey: "test-key" },
+    minimax: { apiKey: credential, ...settings },
+    openrouter: { apiKey: credential },
   } })
   return Effect.runPromise(
     Effect.gen(function* () { return yield* (yield* Service).model(modelId) }).pipe(
