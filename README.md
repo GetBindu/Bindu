@@ -32,7 +32,8 @@
         <a href="i18n/README.zh.md">中文</a> |
         <a href="i18n/README.nl.md">Nederlands</a> |
         <a href="i18n/README.id.md">Bahasa Indonesia</a> |
-        <a href="i18n/README.ta.md">தமிழ்</a>
+        <a href="i18n/README.ta.md">தமிழ்</a> |
+        <a href="i18n/README.vi.md">Tiếng Việt</a>
     </p>
 </h4>
 
