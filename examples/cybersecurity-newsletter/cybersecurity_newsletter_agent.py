@@ -6,6 +6,7 @@ from agno.agent import Agent
 from agno.models.openrouter import OpenRouter
 from agno.tools.duckduckgo import DuckDuckGoTools
 from bindu.penguin import bindufy
+from bindu.utils.worker import MessageConverter
 
 # Environment
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
@@ -62,7 +63,7 @@ config = {
 
 # Handler
 def handler(messages: list[dict[str, str]]):
-    return agent.run(input=messages)
+    return agent.run(input=MessageConverter.to_chat_format(messages))
 
 # Start
 bindufy(config, handler)
