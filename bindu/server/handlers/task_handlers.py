@@ -15,11 +15,13 @@ getting, listing, canceling tasks, and submitting feedback.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, get_args
 
 from bindu.common.protocol.types import (
+    AuthenticationRequiredError,
     CancelTaskRequest,
     CancelTaskResponse,
     GetTaskRequest,
@@ -32,11 +34,63 @@ from bindu.common.protocol.types import (
     TaskNotFoundError,
 )
 from bindu.settings import app_settings
+from bindu.utils.logging import get_logger
 
 from bindu.utils.task_telemetry import trace_task_operation, track_active_task
 
 from bindu.server.scheduler import Scheduler
 from bindu.server.storage import Storage
+
+logger = get_logger("bindu.server.handlers.task_handlers")
+
+_AUTH_REQUIRED_CODE: int = get_args(get_args(AuthenticationRequiredError)[0])[0]
+
+# One refusal per interval is logged at warning; the rest go to debug, so a
+# scanner repeating the call cannot flood the log.
+_REFUSAL_LOG_INTERVAL_SECONDS = 60.0
+_last_refusal_warning: float | None = None
+
+
+def _log_anonymous_list_refusal(method: str) -> None:
+    global _last_refusal_warning
+    message = (
+        f"Refused anonymous {method}: the caller has no identity, and this "
+        "agent lists anonymously only on a loopback bind or with "
+        "AUTH__ALLOW_ANONYMOUS_LIST=true."
+    )
+    now = time.monotonic()
+    if (
+        _last_refusal_warning is None
+        or now - _last_refusal_warning >= _REFUSAL_LOG_INTERVAL_SECONDS
+    ):
+        _last_refusal_warning = now
+        logger.warning(
+            f"{message} Further refusals in the next "
+            f"{_REFUSAL_LOG_INTERVAL_SECONDS:.0f} s are logged at debug."
+        )
+    else:
+        logger.debug(message)
+
+
+def anonymous_list_refusal(
+    error_response_creator: Any, response_class: type, request_id: Any, method: str
+) -> Any:
+    """Build the error for an anonymous list call that is not allowed.
+
+    Without a caller identity a list call returns every caller's rows, so it
+    is refused unless the agent is bound to loopback or the operator set
+    ``AUTH__ALLOW_ANONYMOUS_LIST=true``. Each refusal is logged, rate-limited.
+    """
+    _log_anonymous_list_refusal(method)
+    return error_response_creator(
+        response_class,
+        request_id,
+        AuthenticationRequiredError,
+        f"{method} requires an authenticated caller on this agent. The "
+        "operator can enable authentication (AUTH__ENABLED=true) or allow "
+        "anonymous listing (AUTH__ALLOW_ANONYMOUS_LIST=true).",
+        code=_AUTH_REQUIRED_CODE,
+    )
 
 
 @dataclass
@@ -46,6 +100,9 @@ class TaskHandlers:
     scheduler: Scheduler
     storage: Storage[Any]
     error_response_creator: Any = None
+    # Whether a caller without an identity may list tasks. The application
+    # decides this once at startup from its bind URL; False refuses.
+    anonymous_list_allowed: bool = False
 
     @trace_task_operation("get_task")
     async def get_task(
@@ -146,7 +203,6 @@ class TaskHandlers:
         assert task is not None
         return CancelTaskResponse(jsonrpc="2.0", id=request["id"], result=task)
 
-    @trace_task_operation("list_tasks", include_params=False)
     async def list_tasks(
         self,
         request: ListTasksRequest,
@@ -155,9 +211,27 @@ class TaskHandlers:
         """List tasks owned by the caller.
 
         When ``caller_did`` is non-None, the storage layer filters at the
-        index so only the caller's tasks are returned. When ``caller_did`` is
-        None (auth disabled), the current unfiltered behavior is preserved.
+        index so only the caller's tasks are returned. A caller with no
+        identity (``caller_did`` is None) would see every caller's tasks, so
+        the call is refused unless ``anonymous_list_allowed`` is set. The
+        refusal is checked outside the traced operation, so it is not logged
+        as a completed list.
         """
+        if caller_did is None and not self.anonymous_list_allowed:
+            return anonymous_list_refusal(
+                self.error_response_creator,
+                ListTasksResponse,
+                request["id"],
+                "tasks/list",
+            )
+        return await self._list_tasks(request, caller_did=caller_did)
+
+    @trace_task_operation("list_tasks", include_params=False)
+    async def _list_tasks(
+        self,
+        request: ListTasksRequest,
+        caller_did: str | None = None,
+    ) -> ListTasksResponse:
         tasks = await self.storage.list_tasks(
             request["params"].get("length"), owner_did=caller_did
         )

@@ -28,13 +28,33 @@ from bindu.extensions.x402.extension import (
     is_activation_requested as x402_is_requested,
     add_activation_header as x402_add_header,
 )
+from bindu.server.middleware.x402.x402_middleware import (
+    TASK_CREATING_METHODS as _TASK_CREATING_METHODS,
+)
 
 logger = get_logger("bindu.server.endpoints.a2a_protocol")
+
+_PAYMENT_CONTEXT_KEY = "_payment_context"
+
+
+def _drop_client_payment_context(a2a_request: Any) -> None:
+    """Remove any ``_payment_context`` the caller put in message metadata.
+
+    The worker settles whatever payment context it finds on the message, so
+    only X402Middleware may provide one. This runs for every method, whether
+    or not x402 is enabled.
+    """
+    params = a2a_request.get("params")
+    message = params.get("message") if isinstance(params, dict) else None
+    metadata = message.get("metadata") if isinstance(message, dict) else None
+    if isinstance(metadata, dict):
+        metadata.pop(_PAYMENT_CONTEXT_KEY, None)
 
 
 def _attach_payment_context(request: Request, a2a_request: Any, method: str) -> None:
     """Attach payment context to message metadata if available.
 
+    Any payment context already in the request body is dropped first.
     Payment context is passed through the metadata field in params.
     All three state fields are set atomically by X402Middleware only after
     successful payment validation. Use explicit ``is not None`` guards so
@@ -46,7 +66,9 @@ def _attach_payment_context(request: Request, a2a_request: Any, method: str) -> 
         a2a_request: A2A request dict to modify
         method: Request method name
     """
-    if method != "message/send":
+    _drop_client_payment_context(a2a_request)
+
+    if method not in _TASK_CREATING_METHODS:
         return
 
     # Extract payment state from request
@@ -72,7 +94,7 @@ def _attach_payment_context(request: Request, a2a_request: Any, method: str) -> 
     msg_obj.setdefault("metadata", {})
 
     try:
-        msg_obj["metadata"]["_payment_context"] = {
+        msg_obj["metadata"][_PAYMENT_CONTEXT_KEY] = {
             "payment_payload": _serialize_state_obj(payment_payload),
             "payment_requirements": _serialize_state_obj(payment_requirements),
             "verify_response": _serialize_state_obj(verify_response),

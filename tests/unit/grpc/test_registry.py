@@ -2,8 +2,13 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 
-from bindu.grpc.registry import AgentRegistry, RegisteredAgent
+from bindu.grpc.registry import (
+    AgentRegistry,
+    RegisteredAgent,
+    RegistrationConflictError,
+)
 
 
 class TestAgentRegistry:
@@ -113,3 +118,22 @@ class TestAgentRegistry:
         assert entry.grpc_callback_address == "localhost:50053"
         assert entry.manifest.name == "v2"
         assert len(registry) == 1
+
+    def test_register_same_id_other_author_while_live_is_refused(self):
+        """A live agent_id is not handed to an entry with a different author."""
+        registry = AgentRegistry()
+        registry.register(
+            "agent-1", "localhost:50052", self._make_mock_manifest(), author="a"
+        )
+
+        with pytest.raises(RegistrationConflictError):
+            registry.register(
+                "agent-1",
+                "localhost:50053",
+                self._make_mock_manifest("v2"),
+                author="b",
+            )
+
+        entry = registry.get("agent-1")
+        assert entry is not None
+        assert entry.grpc_callback_address == "localhost:50052"

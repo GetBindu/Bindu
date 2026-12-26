@@ -293,8 +293,11 @@ def create_manifest(
         description or inspect.getdoc(agent_function) or f"Agent: {manifest_name}"
     )
 
+    # Caller-supplied values (gRPC registrations included): log as bounded
+    # reprs so a line break cannot start a new log line.
     logger.info(
-        f"Creating agent manifest: name='{manifest_name}', version={version}, kind={kind}"
+        f"Creating agent manifest: name={manifest_name!r:.120}, "
+        f"version={version!r:.60}, kind={kind!r:.20}"
     )
 
     _agent_trust = (

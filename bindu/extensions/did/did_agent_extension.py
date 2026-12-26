@@ -45,6 +45,88 @@ from bindu.utils.logging import get_logger
 
 logger = get_logger("bindu.did_extension")
 
+#: Where SDK (gRPC-registered) agents keep their key folders, relative to the
+#: core's working directory: ``.bindu/agents/<agent name>/.bindu/``.
+SDK_AGENTS_ROOT = Path(".bindu") / "agents"
+
+
+def is_within(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves (symlinks followed) inside ``root``."""
+    resolved_root = root.resolve()
+    resolved = path.resolve()
+    return resolved == resolved_root or resolved_root in resolved.parents
+
+
+def _is_lexically_under_sdk_root(path: Path) -> bool:
+    """Check ``path`` was built under SDK_AGENTS_ROOT (``..`` not collapsed)."""
+    root_parts = (Path.cwd() / SDK_AGENTS_ROOT).parts
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    return absolute.parts[: len(root_parts)] == root_parts
+
+
+def ensure_sdk_key_dir_contained(key_dir: Path) -> None:
+    """Refuse a key folder built under ``.bindu/agents`` that escapes it.
+
+    SDK agents get ``.bindu/agents/<name>``. A name such as ``../../x`` or a
+    symlink planted inside the agents folder would make the key writer read
+    or overwrite keys somewhere else, so the resolved path must stay inside
+    the resolved agents root. Paths not built under that root (Python
+    ``bindufy()`` agents pick their own folder) are left alone.
+
+    Raises:
+        ValueError: The key folder resolves outside ``.bindu/agents``.
+    """
+    if _is_lexically_under_sdk_root(key_dir) and not is_within(
+        key_dir, SDK_AGENTS_ROOT
+    ):
+        raise ValueError(
+            f"Refusing DID key folder outside {SDK_AGENTS_ROOT}: {key_dir}"
+        )
+
+
+#: Added to os.open flags so the final path component is never a symlink
+#: (0 where the platform has no O_NOFOLLOW, e.g. Windows).
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _refuse_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to follow a symlink for a DID key file: {path}")
+
+
+def write_key_file(path: Path, data: bytes, mode: int) -> None:
+    """Write a key file without following a symlink at ``path``.
+
+    On POSIX the file is opened with O_NOFOLLOW (no window between check and
+    open) and gets ``mode`` even if it already existed. Windows, which has
+    no O_NOFOLLOW and does not enforce POSIX modes, checks then writes.
+
+    Raises:
+        OSError: ``path`` is a symlink, or the write failed.
+    """
+    _refuse_symlink(path)
+    if platform.system() == "Windows":
+        path.write_bytes(data)
+        return
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, mode)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(data)
+
+
+def read_key_file(path: Path) -> bytes:
+    """Read a key file without following a symlink at ``path``.
+
+    Raises:
+        OSError: ``path`` is a symlink, or the read failed.
+    """
+    _refuse_symlink(path)
+    if platform.system() == "Windows":
+        return path.read_bytes()
+    fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
 
 class DIDAgentExtension:
     """DID extension for agent identity management.
@@ -201,8 +283,14 @@ class DIDAgentExtension:
         Raises:
             OSError: If unable to write key files
         """
+        # SDK agents must never read or write keys outside .bindu/agents.
+        # Checked before and after mkdir: the second check catches a symlink
+        # swapped in between.
+        ensure_sdk_key_dir_contained(self._key_dir)
+
         # Ensure directory exists for the key files
         self._key_dir.mkdir(parents=True, exist_ok=True)
+        ensure_sdk_key_dir_contained(self._key_dir)
 
         # Skip generation if keys exist and we're not recreating
         if (
@@ -217,24 +305,10 @@ class DIDAgentExtension:
 
         private_pem, public_pem = self._generate_key_pair_data()
 
-        # Write keys using Path methods
-        if platform.system() == "Windows":
-            # Windows does not enforce POSIX permissions — write directly
-            self.private_key_path.write_bytes(private_pem)
-            self.public_key_path.write_bytes(public_pem)
-        else:
-            # POSIX: use os.open to set permissions atomically on creation
-            fd = os.open(
-                str(self.private_key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-            )
-            with os.fdopen(fd, "wb") as f:
-                f.write(private_pem)
-
-            fd = os.open(
-                str(self.public_key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644
-            )
-            with os.fdopen(fd, "wb") as f:
-                f.write(public_pem)
+        # Never through a symlink: a key file planted as a link would make
+        # the writer overwrite a file outside the key folder.
+        write_key_file(self.private_key_path, private_pem, 0o600)
+        write_key_file(self.public_key_path, public_pem, 0o644)
 
         return {
             "private_key_path": str(self.private_key_path),
@@ -258,7 +332,7 @@ class DIDAgentExtension:
             raise FileNotFoundError(
                 f"{key_type.capitalize()} key file not found: {key_path}"
             )
-        return key_path.read_bytes()
+        return read_key_file(key_path)
 
     @cached_property
     def private_key(self) -> ed25519.Ed25519PrivateKey:

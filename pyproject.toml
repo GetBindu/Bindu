@@ -18,13 +18,13 @@ classifiers = [
 dependencies = [
     # Core runtime
     "uvicorn>=0.35",
-    "starlette==1.0.0",
+    "starlette>=1.3.1,<2",
     "pydantic>=2.11.7",
     "pydantic-settings>=2.14.1,<3",
     "loguru>=0.7.3,<1",
     "rich>=14.3.2,<16",
     "orjson>=3.10.18,<4",
-    "cryptography>=46.0.5,<49",
+    "cryptography>=50.0.0,<51",
     "base58>=2.1.1,<3",
     "pyjwt[crypto]>=2.10.1,<3",
     "httpx>=0.28.1,<1",
@@ -38,12 +38,12 @@ dependencies = [
     "pypdf>=6.10.2,<7",
     "python-docx>=1.1.2,<2",
     # Telemetry
-    "opentelemetry-api==1.42.1",
-    "opentelemetry-sdk==1.42.1",
-    "opentelemetry-exporter-otlp==1.42.1",
-    "opentelemetry-exporter-otlp-proto-http==1.42.1",
-    "opentelemetry-instrumentation-fastapi==0.63b1",
-    "opentelemetry-instrumentation-httpx==0.63b1",
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-exporter-otlp==1.45.2",
+    "opentelemetry-exporter-otlp-proto-http==1.45.2",
+    "opentelemetry-instrumentation-fastapi==0.66b2",
+    "opentelemetry-instrumentation-httpx==0.66b2",
     "sentry-sdk>=2.41.0,<3",
     # x402 payments
     "x402>=2.3.0,<3",
@@ -95,7 +95,9 @@ grpc = [
 
 # Boxd runtime provider — agents-in-microVM (use: pip install bindu[runtime-boxd])
 runtime-boxd = [
-    "boxd>=0.1.1",
+    # 0.2 reshaped the client (Boxd/AsyncBoxd + machines.* namespaces);
+    # bindu/runtime/boxd_provider.py targets that surface.
+    "boxd>=0.2.7,<0.3",
     # boxd's generated gRPC stubs require grpcio>=1.80.0; bindu's main pin is
     # lower, so uv would otherwise pick a too-old grpcio for the boxd wheel.
     "grpcio>=1.80.0",
@@ -104,13 +106,13 @@ runtime-boxd = [
 # Minimal core only (use: pip install bindu[core] --only-deps)
 core = [
     "uvicorn>=0.35",
-    "starlette==1.0.0",
+    "starlette>=1.3.1,<2",
     "pydantic>=2.11.7",
     "pydantic-settings>=2.14.1,<3",
     "loguru>=0.7.3,<1",
     "rich>=14.3.2,<16",
     "orjson>=3.10.18,<4",
-    "cryptography>=46.0.5,<49",
+    "cryptography>=50.0.0,<51",
     "base58>=2.1.1,<3",
     "pyjwt[crypto]>=2.10.1,<3",
     "httpx>=0.28.1,<1",

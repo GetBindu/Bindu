@@ -378,20 +378,25 @@ async def restore_did_keys_from_vault(
         if not keys:
             return None
 
-        # Create key directory if it doesn't exist
+        from bindu.extensions.did.did_agent_extension import (
+            ensure_sdk_key_dir_contained,
+            write_key_file,
+        )
+
+        # Same confinement as key generation: an SDK agent's folder must stay
+        # inside .bindu/agents (checked before and after mkdir), and key
+        # files are never written through a symlink.
+        ensure_sdk_key_dir_contained(key_dir)
         key_dir.mkdir(parents=True, exist_ok=True)
+        ensure_sdk_key_dir_contained(key_dir)
 
         # Write private key using filename from settings
         private_key_path = key_dir / app_settings.did.private_key_filename
-        with open(private_key_path, "w") as f:
-            f.write(keys["private_key"])
-        private_key_path.chmod(0o600)
+        write_key_file(private_key_path, keys["private_key"].encode(), 0o600)
 
         # Write public key using filename from settings
         public_key_path = key_dir / app_settings.did.public_key_filename
-        with open(public_key_path, "w") as f:
-            f.write(keys["public_key"])
-        public_key_path.chmod(0o644)
+        write_key_file(public_key_path, keys["public_key"].encode(), 0o644)
 
         logger.info(f"✅ DID keys restored from Vault to {key_dir}")
         return keys["did"]

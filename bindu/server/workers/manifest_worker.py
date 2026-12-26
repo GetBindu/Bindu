@@ -32,6 +32,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from uuid import UUID
 
+import anyio
+
 from opentelemetry.trace import Status, StatusCode, get_current_span, get_tracer
 from x402.http import FacilitatorConfig, HTTPFacilitatorClient
 
@@ -49,7 +51,7 @@ from bindu.penguin.manifest import AgentManifest
 from bindu.server.workers.base import Worker
 from bindu.server.workers.helpers import ResponseDetector, ResultProcessor
 from bindu.utils.logging import get_logger
-from bindu.utils.retry import retry_worker_operation
+from bindu.utils.retry import TRANSIENT_EXCEPTIONS, retry_worker_operation
 from bindu.utils.worker import ArtifactBuilder, MessageConverter, TaskStateManager
 
 tracer = get_tracer("bindu.server.workers.manifest_worker")
@@ -57,9 +59,37 @@ logger = get_logger("bindu.server.workers.manifest_worker")
 
 # Constants
 TASK_NOT_FOUND_ERROR = "Task {task_id} not found"
+
+# Bound on the shielded orphan-payment metadata write: a storage row held by
+# another transaction must not be able to stall worker shutdown forever.
+ORPHAN_TAG_TIMEOUT_SECONDS = 5.0
+
+# Bound on the shielded settle-time receipt persist, for the same reason;
+# on timeout the run proceeds and later writes re-attach the receipt.
+RECEIPT_PERSIST_TIMEOUT_SECONDS = 5.0
 INVALID_TERMINAL_STATE_ERROR = (
     "Invalid terminal state '{state}'. Must be one of: {terminal_states}"
 )
+
+
+def _jsonable_copy(value: Any) -> Any:
+    """Structurally copy containers, stringifying UUID leaves.
+
+    Handler input must be (a) isolated — the in-memory backend's
+    list_tasks_by_context hands out live references to stored task dicts,
+    so without copying nested containers a handler mutating `parts` would
+    corrupt stored history — and (b) JSON-serializable with the same shape
+    on every storage backend (memory preserves UUID objects, Postgres loads
+    them differently). Leaf values (including large base64 payload strings)
+    are shared, not duplicated.
+    """
+    if isinstance(value, dict):
+        return {k: _jsonable_copy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_jsonable_copy(v) for v in value]
+    if isinstance(value, UUID):
+        return str(value)
+    return value
 
 
 @dataclass
@@ -121,6 +151,15 @@ class ManifestWorker(Worker):
         if task is None:
             raise ValueError(TASK_NOT_FOUND_ERROR.format(task_id=params["task_id"]))
 
+        # A cancel can now land while the run is still queued behind the
+        # concurrency gates. Skip silently — validate_task_state would raise
+        # and the failure guard would overwrite 'canceled' with 'failed'.
+        if task["status"]["state"] == "canceled":
+            logger.info(
+                f"Task {task['id']} canceled before execution started; skipping"
+            )
+            return
+
         # Extract payment context if available (from x402 middleware)
         payment_context = params.get("payment_context")
 
@@ -139,11 +178,38 @@ class ManifestWorker(Worker):
         # wall-clock is unchanged.
         settlement_metadata: dict[str, Any] | None = None
         if payment_context:
-            settlement_metadata = await self._settle_payment(payment_context)
-            settled_ok = (
-                settlement_metadata.get(app_settings.x402.meta_status_key)
-                == app_settings.x402.status_completed
-            )
+            # Shielded: a cancel landing mid-settle must not leave moved
+            # money known only to this coroutine's locals. The facilitator
+            # call is bounded by its own HTTP timeout; once it returns, the
+            # receipt is persisted on the task BEFORE any cancellation point,
+            # so an interrupted run can never drop a settled payment's
+            # reconciliation data.
+            with anyio.CancelScope(shield=True):
+                settlement_metadata = await self._settle_payment(payment_context)
+                settled_ok = (
+                    settlement_metadata.get(app_settings.x402.meta_status_key)
+                    == app_settings.x402.status_completed
+                )
+                if settled_ok:
+                    # Receipt durability: persist before any cancellation
+                    # point. Bounded — this write runs shielded, and a
+                    # contended storage row must not stall worker shutdown
+                    # behind the shield — and best-effort: on timeout or
+                    # failure the paid run still proceeds (aborting would
+                    # guarantee an orphan), and every later terminal/orphan
+                    # write re-attaches the receipt from
+                    # settlement_metadata. Settlement is never repeated.
+                    try:
+                        with anyio.fail_after(RECEIPT_PERSIST_TIMEOUT_SECONDS):
+                            await self.storage.update_task(
+                                task["id"], metadata=settlement_metadata
+                            )
+                    except Exception as e:  # noqa: BLE001 - best-effort upfront persist
+                        logger.warning(
+                            f"Could not persist settlement receipt for task "
+                            f"{task['id']} upfront: {e}; continuing — later "
+                            "writes re-attach it"
+                        )
             if not settled_ok:
                 # No state transition to "working", no LLM call — just record
                 # the failure and exit. Reconciliation metadata is already in
@@ -151,29 +217,64 @@ class ManifestWorker(Worker):
                 await self._handle_settlement_failure(task, settlement_metadata)
                 return
 
-        # Add span event for state transition
-        self._add_state_change_event(to_state="working")
-
-        # Transition to working
-        await self.storage.update_task(task["id"], state="working")
-        await self._notify_lifecycle(task["id"], task["context_id"], "working", False)
-
-        # Step 2: Build conversation history (A2A Protocol)
-        message_history = await self._build_complete_message_history(task)
-
+        # Everything after settlement runs inside the try so the
+        # cancellation handler below covers EVERY post-settlement
+        # checkpoint — the working update, the lifecycle notification, and
+        # the history build, not just handler execution. A cancel deferred
+        # by the shielded settle block above is delivered at the first of
+        # these awaits, and a paid run interrupted there must still be
+        # tagged as orphaned. pre_handler_phase keeps transient
+        # infrastructure errors in this region retryable (see the
+        # exception handler below).
+        pre_handler_phase = True
         try:
+            # Add span event for state transition
+            self._add_state_change_event(to_state="working")
+
+            # Transition to working — guarded: only from 'submitted'. A
+            # cancel can CAS the task away between the queued-state check
+            # above and here; the guard makes this write lose that race
+            # instead of resurrecting the task (any settled receipt is
+            # already persisted).
+            updated = await self.storage.update_task(
+                task["id"], state="working", expected_states=("submitted",)
+            )
+            if updated is None:
+                # A cancel won between the queued-state check and here. If
+                # the payment already settled (shielded block above), record
+                # the orphan — money moved, nothing will be produced.
+                if settlement_metadata:
+                    await self._record_orphaned_payment(task["id"], settlement_metadata)
+                logger.info(
+                    f"Task {task['id']} left 'submitted' before execution; skipping run"
+                )
+                return
+            await self._notify_lifecycle(
+                task["id"], task["context_id"], "working", False
+            )
+
+            # Step 2: Build conversation history (A2A Protocol)
+            message_history = await self._build_complete_message_history(task)
+            pre_handler_phase = False
+
             # Step 3: Execute manifest with system prompt (if enabled)
             if (
                 self.manifest.enable_system_message
                 and app_settings.agent.enable_structured_responses
             ):
-                # Inject structured response system prompt as first message
+                # Inject structured response system prompt as first message.
+                # A2A-shaped like the rest of the history — handlers see one
+                # uniform contract (every message has `parts`), and the gRPC
+                # boundary maps role "system" through unchanged via ROLE_MAP.
                 system_prompt = app_settings.agent.structured_response_system_prompt
                 if system_prompt:
+                    system_message = {
+                        "role": "system",
+                        "kind": "message",
+                        "parts": [{"kind": "text", "text": system_prompt}],
+                    }
                     # Create new list to avoid mutating original message_history
-                    message_history = [{"role": "system", "content": system_prompt}] + (
-                        message_history or []
-                    )
+                    message_history = [system_message] + (message_history or [])
 
             # Step 3.1: Execute agent with tracing
             with tracer.start_as_current_span("agent.execute") as agent_span:
@@ -235,7 +336,9 @@ class ManifestWorker(Worker):
                 # Hybrid Pattern: Return Message only, keep task open
                 # Add span event for state transition
                 self._add_state_change_event(from_state="working", to_state=state)
-                await self._handle_intermediate_state(task, state, message_content)
+                await self._handle_intermediate_state(
+                    task, state, message_content, settlement_metadata
+                )
             else:
                 # Hybrid Pattern: Task complete - generate Message + Artifacts
                 # Add span event for state transition
@@ -244,7 +347,40 @@ class ManifestWorker(Worker):
                     task, results, state, settlement_metadata=settlement_metadata
                 )
 
+        except anyio.get_cancelled_exc_class():
+            # tasks/cancel (or shutdown) interrupted the run. If the payer
+            # was already debited (settle-first), re-tag the persisted
+            # receipt so operators can find canceled-but-paid tasks for
+            # reconciliation — money moved, no artifact was delivered. The
+            # helper's guard keeps an interrupt that lands AFTER the
+            # completion write committed (e.g. during the notification
+            # awaits) from re-tagging a task whose deliverable exists.
+            if settlement_metadata:
+                await self._record_orphaned_payment(task["id"], settlement_metadata)
+            raise
         except Exception as e:
+            if (
+                pre_handler_phase
+                and settlement_metadata is None
+                and isinstance(e, TRANSIENT_EXCEPTIONS)
+            ):
+                # A retryable infrastructure error before any handler work
+                # on an UNPAID run: re-raise untouched so the retry
+                # decorator re-runs the task while it is still 'submitted'
+                # — a failure write here would make the retry a no-op (the
+                # working guard would reject it). Paid runs are excluded:
+                # re-running would re-enter settlement, and a second settle
+                # of the same nonce fails, so the failure path below
+                # (which records the orphan) is the safer outcome.
+                # If the working transition already landed, step it back so
+                # the retry's validation and guard see 'submitted' again.
+                try:
+                    await self.storage.update_task_state_if(
+                        task["id"], "working", "submitted"
+                    )
+                except Exception:  # noqa: BLE001 - best-effort revert
+                    pass
+                raise
             # Handle task failure with error message
             # Add span event for failure
             self._add_state_change_event(
@@ -262,32 +398,80 @@ class ManifestWorker(Worker):
 
     @retry_worker_operation(max_attempts=2)
     async def cancel_task(self, params: TaskIdParams) -> None:
-        """Cancel a running task.
+        """Cancel a task — and actually stop its in-flight execution.
+
+        Interrupting the run comes FIRST, unconditionally: the API handler
+        (task_handlers.cancel_task) CAS-flips the task to 'canceled' before
+        signaling the scheduler, so by the time this operation arrives the
+        storage row usually already reads 'canceled' — the provider call it
+        is paying for is still running until the scope here is cancelled.
 
         Args:
             params: Task identification parameters containing task_id
         """
         task = await self.storage.load_task(params["task_id"])
-        if task:
-            # Add span event for cancellation
-            self._add_state_change_event(
-                from_state=task["status"]["state"], to_state="canceled"
-            )
-            await self.storage.update_task(params["task_id"], state="canceled")
+        if not task:
+            return
+
+        interrupted = self._cancel_in_flight(params["task_id"])
+        if interrupted:
+            logger.info(f"Task {task['id']} execution interrupted by cancel")
+
+        current_state = task["status"]["state"]
+        if current_state == "canceled":
+            # The API handler already claimed the state transition; this
+            # operation still owed the interrupt above and the lifecycle
+            # notification below.
             await self._notify_lifecycle(
                 params["task_id"], task["context_id"], "canceled", True
             )
+            return
 
-    def build_message_history(self, history: list[Message]) -> list[dict[str, str]]:
-        """Convert A2A protocol messages to chat format for manifest execution.
+        if current_state in app_settings.agent.terminal_states:
+            # completed/failed/rejected: immutable per A2A, nothing ran.
+            logger.debug(
+                f"Task {task['id']} already terminal ({current_state}); cancel ignored"
+            )
+            return
+
+        # Direct scheduler-path cancel (no API CAS): record and notify.
+        # Guarded — if another writer made the task terminal between the
+        # load above and this write, that transition wins (and notified).
+        self._add_state_change_event(from_state=current_state, to_state="canceled")
+        updated = await self.storage.update_task(
+            params["task_id"],
+            state="canceled",
+            expected_states=app_settings.agent.non_terminal_states,
+        )
+        if updated is None:
+            return
+        await self._notify_lifecycle(
+            params["task_id"], task["context_id"], "canceled", True
+        )
+
+    def build_message_history(self, history: list[Message]) -> list[dict[str, Any]]:
+        """Pass A2A protocol messages through — each keeps its ``parts``.
+
+        Handlers read ``messages[-1]["parts"]`` (text / file / data parts)
+        directly; that is the A2A contract agents are written against. Do NOT
+        flatten to ``{role, content}`` here: it discards ``parts``, and the
+        file interceptor cannot represent binary (PDF/image) bytes as text,
+        so every file/vision handler receives an empty message. Chat-format
+        flattening happens only at the gRPC boundary
+        (``GrpcAgentClient._build_request``), whose proto requires it.
+
+        Messages are structurally copied (see ``_jsonable_copy``) so handler
+        mutations cannot reach stored task history, and envelope UUIDs are
+        stringified so the input is JSON-serializable and shaped identically
+        on every storage backend. ``parts`` content is untouched.
 
         Args:
             history: List of A2A protocol Message objects
 
         Returns:
-            List of dicts with 'role' and 'content' keys for LLM consumption
+            The same messages as plain JSON-safe dicts, ``parts`` intact.
         """
-        return MessageConverter.to_chat_format(history)
+        return [_jsonable_copy(m) for m in history]
 
     def build_artifacts(self, result: Any) -> list[Artifact]:
         """Convert manifest execution result to A2A protocol artifacts.
@@ -304,7 +488,7 @@ class ManifestWorker(Worker):
         did_extension = self.manifest.did_extension
         return ArtifactBuilder.from_result(result, did_extension=did_extension)
 
-    async def _build_complete_message_history(self, task: Task) -> list[dict[str, str]]:
+    async def _build_complete_message_history(self, task: Task) -> list[dict[str, Any]]:
         """Build complete conversation history following A2A Protocol.
 
         A2A Protocol Strategy:
@@ -320,7 +504,7 @@ class ManifestWorker(Worker):
             task: Current task being executed
 
         Returns:
-            List of chat-formatted messages for agent execution
+            List of A2A protocol messages (``parts`` intact) for agent execution
         """
         # Extract referenceTaskIds from current task message
         current_message = task.get("history", [])[0] if task.get("history") else None
@@ -331,11 +515,36 @@ class ManifestWorker(Worker):
 
         if reference_task_ids:
             # Strategy 1: Explicit references (A2A refinement pattern)
+            # Only history from tasks with the same owner as this task is
+            # used (None == None in dev mode). Storage refuses foreign
+            # references at submit time; this covers rows stored before that
+            # check existed and ids that were unused at submit time. If the
+            # current task is gone, its owner is unknown: use no references.
+            # Each task is read together with its owner, so a task deleted
+            # and re-created under the same id in between cannot mix them.
+            current = await self.storage.load_task_with_owner(task["id"])
+            task_owner = current[1] if current is not None else None
+            if current is None:
+                reference_task_ids = []
+            # Load each referenced task once, in the order first listed.
+            unique_ids = dict.fromkeys(
+                UUID(ref) if isinstance(ref, str) else ref for ref in reference_task_ids
+            )
             referenced_messages: list[Message] = []
-            for task_id in reference_task_ids:
-                # Ensure task_id is UUID object
-                task_id_uuid = UUID(task_id) if isinstance(task_id, str) else task_id
-                ref_task = await self.storage.load_task(task_id_uuid)
+            for task_id_uuid in unique_ids:
+                loaded = await self.storage.load_task_with_owner(task_id_uuid)
+                if loaded is None:
+                    continue
+                ref_task, ref_owner = loaded
+                if ref_owner != task_owner:
+                    logger.warning(
+                        "Skipping referenced task with a different owner",
+                        extra={
+                            "task_id": str(task["id"]),
+                            "reference_task_id": str(task_id_uuid),
+                        },
+                    )
+                    continue
                 if ref_task and ref_task.get("history"):
                     referenced_messages.extend(ref_task["history"])
 
@@ -426,7 +635,11 @@ class ManifestWorker(Worker):
     # -------------------------------------------------------------------------
 
     async def _handle_intermediate_state(
-        self, task: Task, state: TaskState, message_content: Any
+        self,
+        task: Task,
+        state: TaskState,
+        message_content: Any,
+        settlement_metadata: dict[str, Any] | None = None,
     ) -> None:
         """Handle intermediate task states (input-required, auth-required).
 
@@ -439,6 +652,9 @@ class ManifestWorker(Worker):
             task: Current task
             state: Task state to set
             message_content: Content for agent message (any type: str, dict, list, etc.)
+            settlement_metadata: Pre-settled payment metadata, if the run was
+                paid — used to record an orphan when the guarded write loses
+                to a cancel and the prompt is discarded
         """
         # Render message content for user; for structured, prefer 'prompt' field
         content = (
@@ -450,12 +666,35 @@ class ManifestWorker(Worker):
             content, task["id"], task["context_id"]
         )
 
-        metadata: dict[str, Any] | None = None
-
-        # Update task with state and append agent messages to history
-        await self.storage.update_task(
-            task["id"], state=state, new_messages=agent_messages, metadata=metadata
+        # Re-attach the settlement receipt (idempotent merge): if the
+        # bounded upfront persist failed, this committed write is the
+        # recovery point for a paid run that pauses on input/auth —
+        # otherwise the receipt would exist only in run_task's locals
+        # once the run returns.
+        metadata: dict[str, Any] | None = (
+            dict(settlement_metadata) if settlement_metadata else None
         )
+
+        # Update task with state and append agent messages to history.
+        # Guarded: a cancel that landed mid-run must not be overwritten by
+        # a late input-required/auth-required transition.
+        updated = await self.storage.update_task(
+            task["id"],
+            state=state,
+            new_messages=agent_messages,
+            metadata=metadata,
+            expected_states=("working",),
+        )
+        if updated is None:
+            # A cancel won the race: the prompt is discarded, so a paid run
+            # delivered nothing — record the orphan (a committed intermediate
+            # prompt never reaches this branch and keeps payment-completed).
+            if settlement_metadata:
+                await self._record_orphaned_payment(task["id"], settlement_metadata)
+            logger.info(
+                f"Task {task['id']} no longer 'working'; {state} update discarded"
+            )
+            return
         # Forward the rendered prompt to the operator inbox via the
         # lifecycle webhook. Coerce to a string conservatively — if the
         # handler returned a structured value without a "prompt" key,
@@ -529,13 +768,31 @@ class ManifestWorker(Worker):
             # If a notification fires before the DB write and then the process crashes,
             # clients receive an artifact webhook but the task is still "working" in the
             # DB — an inconsistent state.  Write first, then notify.
-            await self.storage.update_task(
+            #
+            # Guarded ('working' only): if a cancel won the race while the
+            # handler was finishing, the task is already terminal — per A2A
+            # immutability the late result is discarded, with no artifact or
+            # completion notifications. A settled payment receipt was
+            # persisted at settle time, so nothing is lost with it.
+            updated = await self.storage.update_task(
                 task["id"],
                 state=state,
                 new_artifacts=artifacts,
                 new_messages=agent_messages,
                 metadata=additional_metadata,
+                expected_states=("working",),
             )
+            if updated is None:
+                # A cancel won the race (e.g. the scheduler interrupt never
+                # reached this worker): the late result is discarded with no
+                # artifacts committed, so a settled payment is an orphan —
+                # money moved, nothing delivered.
+                if settlement_metadata:
+                    await self._record_orphaned_payment(task["id"], settlement_metadata)
+                logger.info(
+                    f"Task {task['id']} already terminal; completed result discarded"
+                )
+                return
 
             # Send artifact notifications after the DB is committed
             for artifact in artifacts:
@@ -548,17 +805,29 @@ class ManifestWorker(Worker):
             error_message = MessageConverter.to_protocol_messages(
                 results, task["id"], task["context_id"]
             )
-            await self.storage.update_task(
+            updated = await self.storage.update_task(
                 task["id"],
                 state=state,
                 new_messages=error_message,
                 metadata=additional_metadata,
+                expected_states=("working",),
             )
+            if updated is None:
+                logger.info(
+                    f"Task {task['id']} already terminal; {state} result discarded"
+                )
+                return
             await self._notify_lifecycle(task["id"], task["context_id"], state, True)
 
         elif state == "canceled":
             # Canceled: State change only, NO new content
-            await self.storage.update_task(task["id"], state=state)
+            updated = await self.storage.update_task(
+                task["id"],
+                state=state,
+                expected_states=app_settings.agent.non_terminal_states,
+            )
+            if updated is None:
+                return
             await self._notify_lifecycle(task["id"], task["context_id"], state, True)
 
     async def _handle_settlement_failure(
@@ -584,12 +853,21 @@ class ManifestWorker(Worker):
         self._add_state_change_event(
             from_state="submitted", to_state="failed", error="settlement_failed"
         )
-        await self.storage.update_task(
+        # Guarded: settle-first runs before the working transition, so this
+        # write only lands while the task is still 'submitted'. If a cancel
+        # got there first, nothing moved (the settle failed) — skip.
+        updated = await self.storage.update_task(
             task["id"],
             state="failed",
             new_messages=error_message,
             metadata=settlement_metadata,
+            expected_states=("submitted",),
         )
+        if updated is None:
+            logger.info(
+                f"Task {task['id']} no longer 'submitted'; settlement failure not recorded"
+            )
+            return
         await self._notify_lifecycle(task["id"], task["context_id"], "failed", True)
 
     async def _handle_task_failure(
@@ -630,10 +908,61 @@ class ManifestWorker(Worker):
                 **settlement_metadata,
                 app_settings.x402.meta_status_key: "payment-orphaned",
             }
-        await self.storage.update_task(
-            task["id"], state="failed", new_messages=error_message, metadata=metadata
+        updated = await self.storage.update_task(
+            task["id"],
+            state="failed",
+            new_messages=error_message,
+            metadata=metadata,
+            expected_states=app_settings.agent.non_terminal_states,
         )
+        if updated is None:
+            # The task went terminal (canceled) while failing. Keep the
+            # orphan-payment reconciliation data without touching the state.
+            if settlement_metadata:
+                await self._record_orphaned_payment(task["id"], settlement_metadata)
+            return
         await self._notify_lifecycle(task["id"], task["context_id"], "failed", True)
+
+    async def _record_orphaned_payment(
+        self, task_id: UUID, settlement_metadata: dict[str, Any]
+    ) -> None:
+        """Tag a settled payment whose run ended without a committed deliverable.
+
+        Shielded, so an in-flight cancellation cannot drop the
+        reconciliation record, and bounded, so a contended storage row
+        cannot stall shutdown behind the shield. The guarded write excludes
+        exactly 'completed' — the one state that proves a deliverable was
+        committed — so a late interrupt never re-tags a delivered task,
+        while canceled and independently failed paid runs (e.g. a stream
+        error marked the task failed before the worker's own write) stay
+        reconcilable. Best-effort: on timeout or storage failure the task
+        still carries its settle-time receipt; only the orphan re-tag is
+        lost, and the loss is logged for the operator.
+        """
+        allowed = tuple(app_settings.agent.non_terminal_states) + (
+            "canceled",
+            "failed",
+            "rejected",
+        )
+        try:
+            with anyio.CancelScope(shield=True):
+                with anyio.fail_after(ORPHAN_TAG_TIMEOUT_SECONDS):
+                    await self.storage.update_task(
+                        task_id,
+                        metadata={
+                            **settlement_metadata,
+                            app_settings.x402.meta_status_key: "payment-orphaned",
+                        },
+                        expected_states=allowed,
+                    )
+        except Exception as e:  # noqa: BLE001 - best-effort reconciliation tag
+            logger.error(
+                f"Could not record orphaned payment for task {task_id}: {e}; "
+                "the settle-time receipt usually remains on the task, but its "
+                "bounded write is best-effort too — if both writes failed, "
+                "this log line is the reconciliation record: "
+                f"{settlement_metadata}"
+            )
 
     async def _settle_payment(self, payment_context: dict[str, Any]) -> dict[str, Any]:
         """Settle payment after successful task completion.

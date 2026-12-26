@@ -60,13 +60,35 @@ That's it. Your agent is now a microservice at `http://localhost:3773` with DID,
 
 When you call `bindufy(config, handler)`, the SDK:
 
-1. **Launches the Bindu Python core** as a child process (gRPC on `:3774`)
+1. **Launches the Bindu Python core** as a child process (gRPC on `127.0.0.1:3774`), handing it a fresh random token
 2. **Starts a gRPC server** for your handler (dynamic port)
 3. **Reads skill files** from your project directory
-4. **Registers your agent** with the core via `RegisterAgent` gRPC call
+4. **Registers your agent** with the core via `RegisterAgent` gRPC call, sending the token
 5. **Core runs full bindufy logic**: DID key generation, auth setup, x402 payments, manifest creation
 6. **Core starts HTTP/A2A server** on the configured port (`:3773`)
 7. **Returns** your agent ID, DID, and A2A URL
+8. **On Ctrl+C / SIGTERM**, unregisters the agent and stops the core
+
+## The core token
+
+The core's registration port (`:3774`) can register, re-register and remove agents, so it only answers callers that know its token. You don't have to do anything about this: on every launch the SDK generates a 256-bit random token, gives it to the core it spawns through the `GRPC__TOKEN` environment variable (never on the command line, where `ps` would show it), and sends it as `authorization: Bearer <token>` on every call.
+
+The SDK always talks to a local core on `127.0.0.1`: if you set `coreAddress: "localhost:3774"` (or `localhost.`, `dns:///localhost:3774`, ...), it dials `127.0.0.1:3774`, because `localhost` can resolve to `::1`, which may belong to a different process. Any loopback address (`[::1]`, `127.0.0.2`, ...) is dialed as `127.0.0.1` too, the address the SDK starts and probes the core on. If `coreAddress` points at another machine, the SDK starts no local core and needs `GRPC__TOKEN` set to that core's token, and `callbackHost` set to an address of this machine that the core can reach (for example its private IP; not a loopback address), because the core sends tasks there. Without either, `bindufy()` fails before starting anything, with a message saying which is missing.
+
+**Two agents on one machine.** When `bindufy()` starts a core and that core is up, it writes the core's token and process id to `~/.bindu/core-<port>.token`. The file is mode 0600 (only you can read it), and the `~/.bindu` folder is created with mode 0700 if it does not exist yet. The SDK never follows a symlink there and never logs the token, and the file is removed when that agent or its core exits. A second agent of yours with the default settings finds the core already on the port, reads the token from that file and registers with the same core, as on earlier releases. This also works when both agents start at the same moment: one core wins the port, and the other agent uses it. The file is ignored if the core it names is no longer running (a crash), and it is never written when you set `GRPC__TOKEN` yourself. If there is no usable file (another user started the core, or it was started by hand), `bindufy()` stops with a message giving the two options: set the same `GRPC__TOKEN` for both agents (and the core), or give this agent another `coreAddress`.
+
+**When the agent that started the core exits**, the core stops with it. An agent that was sharing it waits up to 10 seconds for a new core of yours on that port (for example the first agent restarting), reads its token from the file and registers again; if none comes, it exits with code 1 and says so. A heartbeat that fails while the same core is still running (same token in the file) is only reported; the agent does not register again until the core forgets it or a new core takes its place. Start it again then, and it starts its own core.
+
+**Starting the same agent twice.** A new process of the same agent (same author and name) takes over from the old one. The old process notices at its next heartbeat (within 30 seconds) and stops serving; if you stop it before that, its unregister is refused, so it never takes the new one down. The core remembers for 10 minutes that it was replaced, so it does not take the agent back even if the new process has stopped in the meantime. An old process that started the core other agents use keeps running (it says so) so that core stays up; stop it with Ctrl+C when they no longer need it. If the core forgets the agent (for example, it restarted), the SDK registers again once, and exits with code 1 if that fails.
+
+You only set `GRPC__TOKEN` yourself in two cases:
+
+- **You run the core yourself** (`bindu serve --grpc`), for example to share one core between agents. Start the core with `GRPC__TOKEN=<secret>` and run your agent with the same `GRPC__TOKEN`. The SDK sees the port is taken, starts no second core, and registers with yours. Without the right token you get `Registration failed: ... UNAUTHENTICATED`.
+- **The core is on another machine.** The core requires a token of at least 32 characters there (for example `openssl rand -base64 32`). The token travels unencrypted, so keep that link on a private network.
+
+Anyone who has the token can register and remove every agent on that core, so treat it like an admin password. If you start a core by hand on loopback without a token, any user on the machine can do that; the core prints a warning saying so.
+
+Only agent-level config reaches the core: `author`, `name`, `description`, `version`, `deployment`, `kind`, `capabilities`, `execution_cost`, `extra_metadata`, `debug_mode`, `telemetry`, `num_history_sessions`. Core settings such as storage, vault or auth come from the core's own environment. `extra_metadata` is shown in the agent card's `extra_data` and nothing else. If the core is busy registering other agents, the SDK keeps retrying for about 30 seconds before `bindufy()` fails; each registration call gives up after 60 seconds (`BINDU_REGISTER_TIMEOUT_MS`) if the core never answers; on Ctrl+C, SIGTERM, SIGHUP or SIGQUIT it unregisters the agent and stops the core it started.
 
 When a message arrives via A2A HTTP, the core's worker calls your handler over gRPC. Your handler runs, returns a response, and the core sends it back to the client. You never touch gRPC, HTTP, or A2A — it's all handled internally.
 
@@ -108,8 +130,9 @@ interface BinduConfig {
   capabilities?: Capabilities;       // Streaming, push notifications, etc.
   kind?: "agent" | "team" | "workflow"; // Default: "agent"
   execution_cost?: ExecutionCost;    // x402 payment configuration
-  coreAddress?: string;              // Core gRPC address (default: "localhost:3774")
+  coreAddress?: string;              // Core gRPC address (default: "127.0.0.1:3774")
   callbackPort?: number;             // Handler port (default: auto-assigned)
+  callbackHost?: string;             // Host the core dials back (default: "127.0.0.1"; required for a remote core)
   extra_metadata?: Record<string, string>;
   debug_mode?: boolean;
   telemetry?: boolean;               // Default: true

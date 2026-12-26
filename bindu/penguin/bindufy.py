@@ -12,6 +12,7 @@
 
 import inspect
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict
 from urllib.parse import urlparse
@@ -55,15 +56,8 @@ DEFAULT_NETWORK = "base-sepolia"
 DEFAULT_PROTOCOL_VERSION = "1.0.0"
 
 
-def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
-    """Generate deterministic agent ID from author + name.
-
-    Args:
-        validated_config: Validated configuration dictionary
-
-    Returns:
-        UUID: Deterministic agent ID
-    """
+def _deterministic_agent_id(validated_config: Dict[str, Any]) -> UUID:
+    """Return the deterministic agent ID for author + name (no logging)."""
     import hashlib
 
     author = validated_config.get("author", "")
@@ -73,7 +67,19 @@ def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
     deterministic_string = f"{author}:{agent_name}"
     agent_id_hex = hashlib.sha256(deterministic_string.encode()).hexdigest()[:32]
     # Convert to UUID for type compatibility
-    agent_id = UUID(agent_id_hex)
+    return UUID(agent_id_hex)
+
+
+def _generate_agent_id(validated_config: Dict[str, Any]) -> UUID:
+    """Generate deterministic agent ID from author + name.
+
+    Args:
+        validated_config: Validated configuration dictionary
+
+    Returns:
+        UUID: Deterministic agent ID
+    """
+    agent_id = _deterministic_agent_id(validated_config)
     logger.info(f"Generated deterministic agent_id from author+name: {agent_id}")
     return agent_id
 
@@ -345,6 +351,142 @@ def _create_deployment_config(
     )
 
 
+class BackgroundServer:
+    """An agent's uvicorn server running in a daemon thread (gRPC path).
+
+    The gRPC service keeps this handle with the registry entry so it can stop
+    the server when the agent is unregistered or registered again.
+    """
+
+    def __init__(self, server: Any, thread: Any, host: str, port: int) -> None:
+        """Wrap a started ``uvicorn.Server`` and the thread running it."""
+        self.server = server
+        self.thread = thread
+        self.host = host
+        self.port = port
+
+    def stop(self, timeout: float | None = None) -> bool:
+        """Ask the server to exit and wait, bounded, until its port is free.
+
+        Args:
+            timeout: Seconds for a graceful exit (default
+                ``app_settings.grpc.agent_server_stop_timeout``); after that the server is
+                forced to exit and given 2 more seconds.
+
+        Returns:
+            True if the server thread ended and the port no longer accepts
+            connections.
+        """
+        import socket
+
+        wait = (
+            app_settings.grpc.agent_server_stop_timeout if timeout is None else timeout
+        )
+        self.server.should_exit = True
+        self.thread.join(wait)
+        if self.thread.is_alive():
+            self.server.force_exit = True
+            self.thread.join(2.0)
+        probe_host = (
+            "127.0.0.1" if self.host in ("0.0.0.0", "", "localhost") else self.host
+        )
+        port_free = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((probe_host, self.port), timeout=0.2):
+                    pass
+            except OSError:
+                port_free = True
+                break
+            time.sleep(0.05)
+        stopped = not self.thread.is_alive() and port_free
+        if stopped:
+            logger.info(f"Stopped agent HTTP server on {self.host}:{self.port}")
+        else:
+            logger.warning(
+                f"Agent HTTP server on {self.host}:{self.port} did not stop in time"
+            )
+        return stopped
+
+
+def _start_background_server(
+    app: Any,
+    host: str,
+    port: int,
+    ssl_kwargs: dict[str, Any] | None,
+    thread_name: str,
+    timeout: float | None = None,
+) -> Any:
+    """Start uvicorn in a daemon thread and wait until it is serving.
+
+    Used only by the gRPC registration path, so RegisterAgent can tell the
+    SDK whether the agent's HTTP server really came up. Success is uvicorn's
+    own ``Server.started`` flag (set after the socket is bound and the app's
+    startup completed). Failure is the thread ending first: a bind error, a
+    lifespan startup error, or any exception.
+
+    Args:
+        app: ASGI application to serve.
+        host: Bind host.
+        port: Bind port.
+        ssl_kwargs: Optional uvicorn TLS arguments.
+        thread_name: Name of the server thread.
+        timeout: Seconds to wait (default
+            ``app_settings.grpc.agent_server_startup_timeout``).
+
+    Returns:
+        A BackgroundServer handle for the running server.
+
+    Raises:
+        RuntimeError: The server stopped before it started, or did not start
+            within the timeout (it is then told to exit).
+    """
+    import threading
+
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, **(ssl_kwargs or {}))
+    )
+    finished = threading.Event()
+    failure: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            server.run()
+        except BaseException as exc:  # SystemExit on a bind error, too
+            failure.append(exc)
+        finally:
+            finished.set()
+
+    scheme = "https" if ssl_kwargs else "http"
+    logger.info(f"Starting uvicorn server at {scheme}://{host}:{port}...")
+    thread = threading.Thread(target=serve, daemon=True, name=thread_name)
+    thread.start()
+
+    wait = (
+        app_settings.grpc.agent_server_startup_timeout if timeout is None else timeout
+    )
+    deadline = time.monotonic() + wait
+    while not server.started and not finished.is_set():
+        if time.monotonic() >= deadline:
+            server.should_exit = True
+            raise RuntimeError(
+                f"Agent HTTP server on {host}:{port} did not start within {wait:g}s"
+            )
+        finished.wait(0.05)
+
+    if server.started and not finished.is_set():
+        logger.info(f"HTTP server started in background thread on {host}:{port}")
+        return BackgroundServer(server, thread, host, port)
+    reason = f" ({type(failure[0]).__name__})" if failure else ""
+    raise RuntimeError(
+        f"Agent HTTP server on {host}:{port} failed to start{reason}; "
+        "see the core log for the cause"
+    )
+
+
 def _bindufy_core(
     config: Dict[str, Any],
     handler_callable: Callable,
@@ -355,6 +497,9 @@ def _bindufy_core(
     skills_override: list | None = None,
     skip_handler_validation: bool = False,
     run_server_in_background: bool = False,
+    extra_metadata_as_attributes: bool = True,
+    on_server_started: Callable[[BackgroundServer], None] | None = None,
+    before_server_start: Callable[[str, int], None] | None = None,
 ) -> AgentManifest:
     """Core bindufy logic shared by both Python and gRPC registration paths.
 
@@ -377,7 +522,22 @@ def _bindufy_core(
         skip_handler_validation: If True, skip validate_agent_function().
             Used for gRPC path where handler is a GrpcAgentClient.
         run_server_in_background: If True, start uvicorn in a background thread
-            instead of blocking. Used by gRPC service so RegisterAgent can return.
+            instead of blocking, and return once it is serving (raise if it
+            fails to start). Used by gRPC service so RegisterAgent can return.
+        extra_metadata_as_attributes: If True (Python path), each
+            ``extra_metadata`` key is also set as a manifest attribute, as
+            create_manifest always did. The gRPC path passes False: the
+            registrant's metadata then lives only in ``manifest.extra_data``
+            (shown in the agent card) and never becomes an attribute.
+        on_server_started: With run_server_in_background, called with the
+            BackgroundServer handle once the server is serving, so the
+            caller can stop it later.
+        before_server_start: With run_server_in_background, called after
+            everything else succeeded (config validated, keys loaded,
+            manifest and application built) and right before the server
+            starts, with the host and port it will bind. The gRPC path stops
+            a previous registration of the same agent on that port here, so
+            a bad new config never stops a running agent.
 
     Returns:
         AgentManifest: The manifest for the bindufied agent.
@@ -433,6 +593,12 @@ def _bindufy_core(
     # Update app_settings.auth based on config
     if auth_config is not None:
         update_auth_settings(auth_config)
+
+    # Refuse auth/mTLS settings that cannot serve A2A calls before any DID
+    # key, Hydra client or certificate is created.
+    from bindu.server.applications import check_auth_mtls_settings
+
+    check_auth_mtls_settings()
 
     # Validate handler if required (skipped for gRPC path)
     if not skip_handler_validation:
@@ -539,18 +705,24 @@ def _bindufy_core(
         ),
         negotiation=validated_config.get("negotiation"),
         documentation_url=validated_config["documentation_url"],
-        extra_metadata=validated_config["extra_metadata"],
+        extra_metadata=(
+            validated_config["extra_metadata"] if extra_metadata_as_attributes else None
+        ),
         global_webhook_url=validated_config.get("global_webhook_url"),
         global_webhook_token=validated_config.get("global_webhook_token"),
         private_skills=private_skills_list,
         allowed_dids=allowed_dids_list,
     )
 
+    if not extra_metadata_as_attributes:
+        _manifest.extra_data = dict(validated_config.get("extra_metadata") or {})
+
     # Log manifest creation
     skill_count = len(_manifest.skills) if _manifest.skills else 0
     logger.info(f"Agent '{did_extension.did}' successfully bindufied!")
     logger.debug(
-        f"Manifest: {_manifest.name} v{_manifest.version} | {_manifest.kind} | {skill_count} skills | {_manifest.url}"
+        f"Manifest: {_manifest.name!r} v{_manifest.version!r} | {_manifest.kind} | "
+        f"{skill_count} skills | {_manifest.url!r}"
     )
 
     # Register agent in Hydra if authentication is enabled with Hydra provider
@@ -648,23 +820,20 @@ def _bindufy_core(
             )
 
         if run_server_in_background:
-            # Start uvicorn in a background thread (used by gRPC service)
-            import threading
-
-            server_thread = threading.Thread(
-                target=start_uvicorn_server,
-                args=(bindu_app,),
-                kwargs={
-                    "host": host,
-                    "port": port,
-                    "display_info": True,
-                    "ssl_kwargs": ssl_kwargs,
-                },
-                daemon=True,
-                name=f"uvicorn-{validated_config['name']}",
+            # gRPC path: start uvicorn in a background thread and wait until
+            # it is actually serving, so a failed start fails the
+            # registration instead of being reported as success.
+            if before_server_start is not None:
+                before_server_start(host, port)
+            handle = _start_background_server(
+                bindu_app,
+                host=host,
+                port=port,
+                ssl_kwargs=ssl_kwargs,
+                thread_name=f"uvicorn-{validated_config['name']}",
             )
-            server_thread.start()
-            logger.info(f"HTTP server started in background thread on {host}:{port}")
+            if on_server_started is not None:
+                on_server_started(handle)
         else:
             # Run server blocking (normal Python bindufy path)
             start_uvicorn_server(
@@ -684,7 +853,7 @@ def _bindufy_core(
 
 def bindufy(
     config: Dict[str, Any],
-    handler: Callable[[list[dict[str, str]]], Any],
+    handler: Callable[[list[dict[str, Any]]], Any],
     run_server: bool = True,
     key_dir: str | Path | None = None,
     launch: bool = False,
@@ -721,7 +890,13 @@ def bindufy(
             - global_webhook_url: Default webhook URL for all tasks (optional)
             - global_webhook_token: Authentication token for global webhook (optional)
         handler: The handler function that processes messages and returns responses.
-                Must have signature: (messages: list[dict[str, str]]) -> Any
+                Must have signature: (messages: list[dict[str, Any]]) -> Any.
+                Each message is an A2A protocol message: {"role": "user" |
+                "agent" | "system", "kind": "message", "parts": [...]} where
+                parts are {"kind": "text", "text": ...}, {"kind": "file",
+                "file": {"bytes", "mimeType", "name"}}, or {"kind": "data",
+                "data": {...}}. Read text via the message's parts, and file
+                bytes via part["file"]["bytes"] (base64).
         run_server: If True, starts the uvicorn server (blocking). If False, returns manifest
                    immediately for testing/programmatic usage (default: True)
         key_dir: Directory for storing DID keys. If None, attempts to detect from caller's
@@ -733,8 +908,14 @@ def bindufy(
         AgentManifest: The manifest for the bindufied agent
 
     Example:
-        def my_handler(messages: list[dict[str, str]]) -> str:
-            result = agent.run(input=messages)
+        def my_handler(messages: list[dict[str, Any]]) -> str:
+            # A2A contract: message text lives in parts.
+            user_text = " ".join(
+                p.get("text", "")
+                for p in messages[-1].get("parts", [])
+                if p.get("kind") == "text"
+            )
+            result = agent.run(input=user_text)
             return result.to_dict()["content"]
 
         config = {
@@ -776,11 +957,21 @@ def bindufy(
         )
         return None
 
-    return _bindufy_core(
-        config=config,
-        handler_callable=handler,
-        run_server=run_server,
-        key_dir=key_dir,
-        launch=launch,
-        caller_dir=caller_dir,
-    )
+    from bindu.server.applications import AuthConfigurationError
+
+    try:
+        return _bindufy_core(
+            config=config,
+            handler_callable=handler,
+            run_server=run_server,
+            key_dir=key_dir,
+            launch=launch,
+            caller_dir=caller_dir,
+        )
+    except AuthConfigurationError as exc:
+        if not run_server:
+            raise
+        # A settings mistake, not a crash: exit with one line instead of a
+        # traceback, whose locals panels would print the config and its
+        # secrets. SystemExit with a string writes it to stderr, exit status 1.
+        raise SystemExit(f"bindu: refusing to start: {exc}") from None

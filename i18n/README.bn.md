@@ -24,7 +24,8 @@
         <b>বাংলা</b> |
         <a href="README.zh.md">中文</a> |
         <a href="README.nl.md">Nederlands</a> |
-        <a href="README.ta.md">தமிழ்</a>
+        <a href="README.ta.md">தமிழ்</a> |
+        <a href="README.vi.md">Tiếng Việt</a>
     </p>
 </h4>
 

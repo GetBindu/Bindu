@@ -131,7 +131,7 @@ class TestBinduServiceImpl:
         service = BinduServiceImpl(registry)
         context = MagicMock()
 
-        config = {"name": "bad-agent"}
+        config = {"name": "bad-agent", "author": "dev@example.com"}
         request = agent_handler_pb2.RegisterAgentRequest(
             config_json=json.dumps(config),
             grpc_callback_address="localhost:50052",

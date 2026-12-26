@@ -105,11 +105,18 @@ def handle_endpoint_errors(endpoint_name: str) -> Callable:
             try:
                 return await func(*args, **kwargs)
             except Exception as e:
+                # Arguments, not an f-string: loguru str.format()s the
+                # template, and exception text may contain "{...}". The
+                # detail stays in the log; the client gets a generic error.
                 logger.error(
-                    f"Error serving {endpoint_name} to {client_ip}: {e}", exc_info=True
+                    "Error serving {} to {}: {}: {}",
+                    endpoint_name,
+                    client_ip,
+                    type(e).__name__,
+                    repr(str(e))[:500],
                 )
                 code, message = extract_error_fields(InternalError)
-                return jsonrpc_error(code, message, str(e), status=500)
+                return jsonrpc_error(code, message, status=500)
 
         return wrapper
 
@@ -282,15 +289,11 @@ def get_skill_or_error(app: Any, skill_id: str) -> tuple[Any, JSONResponse | Non
     return skill, None
 
 
-def validate_payment_manager(
-    app: Any, use_html: bool = False, error_html_generator: Any = None
-) -> Response | None:
+def validate_payment_manager(app: Any) -> Response | None:
     """Validate payment session manager exists.
 
     Args:
         app: BinduApplication instance
-        use_html: Whether to return HTML response
-        error_html_generator: Function to generate error HTML (for HTML responses)
 
     Returns:
         None if manager exists, error response otherwise
@@ -298,16 +301,6 @@ def validate_payment_manager(
     if app._payment_session_manager is not None:
         return None
 
-    if use_html:
-        from starlette.responses import HTMLResponse
-
-        error_content = (
-            error_html_generator("Payment sessions not enabled")
-            if error_html_generator
-            else "Payment sessions not enabled"
-        )
-        return HTMLResponse(content=error_content, status_code=503)
-    else:
-        return JSONResponse(
-            content={"error": "Payment sessions not enabled"}, status_code=503
-        )
+    return JSONResponse(
+        content={"error": "Payment sessions not enabled"}, status_code=503
+    )
