@@ -216,7 +216,13 @@ async def test_payment_context_injection(mock_app, mock_settings):
     mock_request.state = MockState()
 
     # Call endpoint
-    await agent_run_endpoint(mock_app, mock_request)
+    response = await agent_run_endpoint(mock_app, mock_request)
+    assert response.status_code == 200
+    assert json.loads(bytes(response.body)) == {
+        "jsonrpc": "2.0",
+        "result": "success",
+        "id": body["id"],
+    }
 
     # Verify handler called with modified request
     call_args = mock_app.task_manager.mock_handler.call_args[0][0]
