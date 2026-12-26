@@ -185,51 +185,45 @@ async def test_internal_error(mock_app, mock_settings):
 
 
 @pytest.mark.asyncio
-async def test_payment_context_injection(mock_app):
+async def test_payment_context_injection(mock_app, mock_settings):
     """Test injection of payment context into message metadata."""
-    # Mock settings specifically for this test to ensure handler is found
-    with patch("bindu.server.endpoints.a2a_protocol.app_settings") as mock_settings:
-        mock_settings.agent.method_handlers = {"message/send": "mock_handler"}
-        mock_settings.auth.enabled = False
-        mock_settings.auth.require_permissions = False
-
-        body = {
-            "jsonrpc": "2.0",
-            "method": "message/send",
-            "params": {
-                "configuration": {"acceptedOutputModes": ["text"]},
-                "message": {
-                    "messageId": "123e4567-e89b-12d3-a456-426614174000",
-                    "contextId": "123e4567-e89b-12d3-a456-426614174001",
-                    "taskId": "123e4567-e89b-12d3-a456-426614174002",
-                    "kind": "message",
-                    "role": "user",
-                    "parts": [{"kind": "text", "text": "hello"}],
-                },
+    body = {
+        "jsonrpc": "2.0",
+        "method": "message/send",
+        "params": {
+            "configuration": {"acceptedOutputModes": ["text"]},
+            "message": {
+                "messageId": "123e4567-e89b-12d3-a456-426614174000",
+                "contextId": "123e4567-e89b-12d3-a456-426614174001",
+                "taskId": "123e4567-e89b-12d3-a456-426614174002",
+                "kind": "message",
+                "role": "user",
+                "parts": [{"kind": "text", "text": "hello"}],
             },
-            "id": str(uuid.uuid4()),
-        }
+        },
+        "id": str(uuid.uuid4()),
+    }
 
-        mock_request = MagicMock(spec=Request)
-        mock_request.body = AsyncMock(return_value=json.dumps(body).encode())
+    mock_request = MagicMock(spec=Request)
+    mock_request.body = AsyncMock(return_value=json.dumps(body).encode())
 
-        # Setup payment context in request state
-        class MockState:
-            payment_payload = {"amount": 100}
-            payment_requirements = {"token": "USDC"}
-            verify_response = {"status": "verified"}
+    # Setup payment context in request state
+    class MockState:
+        payment_payload = {"amount": 100}
+        payment_requirements = {"token": "USDC"}
+        verify_response = {"status": "verified"}
 
-        mock_request.state = MockState()
+    mock_request.state = MockState()
 
-        # Call endpoint
-        await agent_run_endpoint(mock_app, mock_request)
+    # Call endpoint
+    await agent_run_endpoint(mock_app, mock_request)
 
-        # Verify handler called with modified request
-        call_args = mock_app.task_manager.mock_handler.call_args[0][0]
-        metadata = call_args["params"]["message"]["metadata"]
+    # Verify handler called with modified request
+    call_args = mock_app.task_manager.mock_handler.call_args[0][0]
+    metadata = call_args["params"]["message"]["metadata"]
 
-        assert "_payment_context" in metadata
-        context = metadata["_payment_context"]
-        assert context["payment_payload"] == {"amount": 100}
-        assert context["payment_requirements"] == {"token": "USDC"}
-        assert context["verify_response"] == {"status": "verified"}
+    assert "_payment_context" in metadata
+    context = metadata["_payment_context"]
+    assert context["payment_payload"] == {"amount": 100}
+    assert context["payment_requirements"] == {"token": "USDC"}
+    assert context["verify_response"] == {"status": "verified"}
