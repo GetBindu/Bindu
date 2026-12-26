@@ -32,7 +32,10 @@ def mock_app():
 @pytest.fixture
 def mock_settings():
     """Mock app settings."""
-    with patch("bindu.server.endpoints.a2a_protocol.app_settings") as mock:
+    with (
+        patch("bindu.server.endpoints.a2a_protocol.app_settings") as mock,
+        patch("bindu.server.endpoints.utils.app_settings", mock),
+    ):
         mock.agent.method_handlers = {
             "tasks/list": "mock_handler",
             "message/send": "mock_handler",
@@ -73,7 +76,7 @@ async def test_valid_request(mock_app, mock_settings):
     # Verify response
     assert isinstance(response, Response)
     assert response.status_code == 200
-    content = json.loads(response.body)
+    content = json.loads(bytes(response.body))
     assert content["jsonrpc"] == "2.0"
     assert content["result"] == "success"
     assert content["id"] == body["id"]
@@ -91,7 +94,7 @@ async def test_invalid_json(mock_app):
         response = await agent_run_endpoint(mock_app, mock_request)
 
     assert response.status_code == 400
-    content = json.loads(response.body)
+    content = json.loads(bytes(response.body))
     assert "error" in content
     assert content["error"]["code"] == -32700
     assert "message" in content["error"]
@@ -115,7 +118,7 @@ async def test_unsupported_method_schema_validation_error(mock_app, mock_setting
         response = await agent_run_endpoint(mock_app, mock_request)
 
     assert response.status_code == 400
-    content = json.loads(response.body)
+    content = json.loads(bytes(response.body))
     assert "error" in content
     assert content["error"]["code"] == -32700
     assert "message" in content["error"]
@@ -146,7 +149,7 @@ async def test_method_not_found_error(mock_app, mock_settings):
         response = await agent_run_endpoint(mock_app, mock_request)
 
     assert response.status_code == 404
-    content = json.loads(response.body)
+    content = json.loads(bytes(response.body))
     assert "error" in content
     assert content["error"]["code"] == -32601
     assert "message" in content["error"]
@@ -176,7 +179,7 @@ async def test_internal_error(mock_app, mock_settings):
     response = await agent_run_endpoint(mock_app, mock_request)
 
     assert response.status_code == 500
-    content = json.loads(response.body)
+    content = json.loads(bytes(response.body))
     assert "error" in content
     assert content["error"]["code"] == -32603  # Internal error
 

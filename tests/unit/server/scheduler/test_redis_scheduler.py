@@ -6,7 +6,7 @@ import uuid
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from bindu.common.protocol.types import TaskSendParams
+from bindu.common.protocol.types import TaskIdParams, TaskSendParams
 from bindu.server.scheduler.redis_scheduler import RedisScheduler
 
 
@@ -30,7 +30,7 @@ def scheduler(mock_redis_client):
     with patch("redis.asyncio.from_url", return_value=mock_redis_client):
         # We start with a scheduler instance.
         # Note: We rely on the async context manager in tests to initialize connections.
-        sched = RedisScheduler(redis_url="redis://localhost:6379", poll_timeout=0.1)
+        sched = RedisScheduler(redis_url="redis://localhost:6379", poll_timeout=1)
         yield sched
 
 
@@ -40,11 +40,11 @@ async def test_connection(scheduler, mock_redis_client):
     # Test context manager entry (connect & ping)
     async with scheduler as s:
         assert s._redis_client == mock_redis_client
-        mock_redis_client.ping.assert_called_once()
+        mock_redis_client.ping.assert_awaited_once()
         assert await s.health_check() is True
 
     # Test context manager exit (close)
-    mock_redis_client.aclose.assert_called_once()
+    mock_redis_client.aclose.assert_awaited_once()
     assert await scheduler.health_check() is False
 
 
@@ -52,21 +52,21 @@ async def test_connection(scheduler, mock_redis_client):
 async def test_push_task(scheduler, mock_redis_client):
     """Test pushing a task to Redis."""
     async with scheduler:
-        params = TaskSendParams(to="agent-id", input={"text": "hello"})
+        params = TaskSendParams(task_id=uuid.uuid4(), context_id=uuid.uuid4())
 
         # Test run_task
         await scheduler.run_task(params)
 
         # Verify rpush was called
-        assert mock_redis_client.rpush.call_count == 1
-        args = mock_redis_client.rpush.call_args[0]
+        mock_redis_client.rpush.assert_awaited_once()
+        args = mock_redis_client.rpush.await_args[0]
         assert args[0] == "bindu:tasks"  # queue name
 
         # Verify serialization
         payload = json.loads(args[1])
         assert payload["operation"] == "run"
-        assert payload["params"]["to"] == "agent-id"
-        assert payload["params"]["input"] == {"text": "hello"}
+        assert payload["params"]["task_id"] == str(params["task_id"])
+        assert payload["params"]["context_id"] == str(params["context_id"])
         # Span ID and trace ID might be null or present depending on OpenTelemetry mock state,
         # checking structure is enough.
         assert "span_id" in payload
@@ -77,32 +77,35 @@ async def test_push_task(scheduler, mock_redis_client):
 async def test_push_task_calls(scheduler, mock_redis_client):
     """Test other push operations (cancel, pause, resume)."""
     async with scheduler:
-        task_id = str(uuid.uuid4())
-        params = {"taskId": task_id}
+        task_id = uuid.uuid4()
+        params = TaskIdParams(task_id=task_id)
 
         # Cancel
         await scheduler.cancel_task(params)
-        assert mock_redis_client.rpush.call_count == 1
-        payload = json.loads(mock_redis_client.rpush.call_args[0][1])
+        mock_redis_client.rpush.assert_awaited_once()
+        payload = json.loads(mock_redis_client.rpush.await_args[0][1])
         assert payload["operation"] == "cancel"
+        assert payload["params"]["task_id"] == str(task_id)
         assert "span_id" in payload
         assert "trace_id" in payload
         mock_redis_client.rpush.reset_mock()
 
         # Pause
         await scheduler.pause_task(params)
-        assert mock_redis_client.rpush.call_count == 1
-        payload = json.loads(mock_redis_client.rpush.call_args[0][1])
+        mock_redis_client.rpush.assert_awaited_once()
+        payload = json.loads(mock_redis_client.rpush.await_args[0][1])
         assert payload["operation"] == "pause"
+        assert payload["params"]["task_id"] == str(task_id)
         assert "span_id" in payload
         assert "trace_id" in payload
         mock_redis_client.rpush.reset_mock()
 
         # Resume
         await scheduler.resume_task(params)
-        assert mock_redis_client.rpush.call_count == 1
-        payload = json.loads(mock_redis_client.rpush.call_args[0][1])
+        mock_redis_client.rpush.assert_awaited_once()
+        payload = json.loads(mock_redis_client.rpush.await_args[0][1])
         assert payload["operation"] == "resume"
+        assert payload["params"]["task_id"] == str(task_id)
         assert "span_id" in payload
         assert "trace_id" in payload
 
@@ -115,7 +118,7 @@ async def test_receive_task(scheduler, mock_redis_client):
         # blpop returns (queue_name, data)
         task_data = {
             "operation": "run",
-            "params": {"to": "agent-id", "input": {"text": "hello"}},
+            "params": {"task_id": str(uuid.uuid4()), "context_id": str(uuid.uuid4())},
             "span_id": None,
             "trace_id": None,
         }
@@ -127,7 +130,7 @@ async def test_receive_task(scheduler, mock_redis_client):
         operations = scheduler.receive_task_operations()
         operation = await asyncio.wait_for(anext(operations), timeout=1)
         assert operation["operation"] == "run"
-        assert operation["params"]["to"] == "agent-id"
+        assert isinstance(operation["params"]["task_id"], uuid.UUID)
         await operations.aclose()
 
         mock_redis_client.blpop.assert_called()
@@ -140,7 +143,7 @@ async def test_receive_task_uuids(scheduler, mock_redis_client):
         task_id = str(uuid.uuid4())
         task_data = {
             "operation": "cancel",
-            "params": {"taskId": task_id},
+            "params": {"task_id": task_id},
             "span_id": None,
             "trace_id": None,
         }
@@ -152,7 +155,7 @@ async def test_receive_task_uuids(scheduler, mock_redis_client):
         operations = scheduler.receive_task_operations()
         operation = await asyncio.wait_for(anext(operations), timeout=1)
         assert operation["operation"] == "cancel"
-        received_id = operation["params"]["taskId"]
+        received_id = operation["params"]["task_id"]
         assert isinstance(received_id, uuid.UUID)
         assert str(received_id) == task_id
         await operations.aclose()
@@ -169,7 +172,7 @@ async def test_receive_error_handling(scheduler, mock_redis_client):
 
         valid_task = {
             "operation": "run",
-            "params": {"to": "agent", "input": {}},
+            "params": {"task_id": str(uuid.uuid4()), "context_id": str(uuid.uuid4())},
             "span_id": None,
             "trace_id": None,
         }
@@ -189,7 +192,7 @@ async def test_receive_error_handling(scheduler, mock_redis_client):
             op = await asyncio.wait_for(anext(operations), timeout=1)
             assert op["operation"] == "run"
             await operations.aclose()
-            mock_sleep.assert_called_once()
+            mock_sleep.assert_awaited_once()
 
         # Verify it called blpop multiple times despite errors
         assert mock_redis_client.blpop.call_count >= 3
